@@ -1,0 +1,72 @@
+/-
+Copyright (c) 2026 polyfun-server Contributors. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+
+module
+
+/-!
+# Closed scalar universe for wire data
+
+This module defines `PolyFunServer.Schema.Scalar`, the atomic scalar types
+supported in URL path captures, query parameters, headers, and JSON primitives,
+together with their `Type 0` denotation `Scalar.Denote`.
+
+## Main definitions
+
+* `PolyFunServer.Schema.Scalar`: atomic wire scalar descriptors.
+* `PolyFunServer.Schema.Scalar.Denote`: Lean `Type 0` interpretation.
+* `PolyFunServer.Schema.Scalar.decEq`: computable decidable equality.
+-/
+
+@[expose] public section
+
+namespace PolyFunServer.Schema
+
+/-- Atomic scalar types that serialize to and from a single URL segment, query
+parameter, header string, or JSON primitive. -/
+inductive Scalar : Type where
+  /-- The unit value (`Unit`). -/
+  | unit
+  /-- A Boolean value (`Bool`). -/
+  | bool
+  /-- An arbitrary-precision natural number (`Nat`). -/
+  | nat
+  /-- An arbitrary-precision integer (`Int`). -/
+  | int
+  /-- A UTF-8 string (`String`). -/
+  | string
+  /-- Arbitrary raw bytes (`ByteArray`), base64url-encoded in text and JSON. -/
+  | bytes
+  deriving DecidableEq, Repr, BEq, Inhabited
+
+/-- Denotation of a `Scalar` descriptor into `Type 0`. -/
+@[reducible] def Scalar.Denote : Scalar → Type
+  | .unit   => Unit
+  | .bool   => Bool
+  | .nat    => Nat
+  | .int    => Int
+  | .string => String
+  | .bytes  => ByteArray
+
+/-- Descriptive name of a scalar type for error reporting and documentation. -/
+def Scalar.label : Scalar → String
+  | .unit   => "unit"
+  | .bool   => "bool"
+  | .nat    => "nat"
+  | .int    => "int"
+  | .string => "string"
+  | .bytes  => "bytes"
+
+/-- Computable decidable equality on the denotation of any scalar. -/
+def Scalar.decEq : (s : Scalar) → DecidableEq s.Denote
+  | .unit   => inferInstanceAs (DecidableEq Unit)
+  | .bool   => inferInstanceAs (DecidableEq Bool)
+  | .nat    => inferInstanceAs (DecidableEq Nat)
+  | .int    => inferInstanceAs (DecidableEq Int)
+  | .string => inferInstanceAs (DecidableEq String)
+  | .bytes  => inferInstanceAs (DecidableEq ByteArray)
+
+instance (s : Scalar) : DecidableEq s.Denote := s.decEq
+
+end PolyFunServer.Schema

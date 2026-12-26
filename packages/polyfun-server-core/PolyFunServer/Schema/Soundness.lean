@@ -1,0 +1,571 @@
+/-
+Copyright (c) 2026 polyfun-server Contributors. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+
+module
+
+public import Init.Data.Nat.ToString
+public import Init.Data.String.Lemmas.Intercalate
+public import Std.Data.TreeMap.Raw.Lemmas
+public import Std.Data.TreeMap.Raw.WF
+public import PolyFunServer.Schema.Classes
+
+/-!
+# Codec round-trip and injectivity soundness theorems
+
+This module proves kernel-checked round-trip and injectivity theorems for:
+
+* RFC 3986 percent-encoding (`percentDecode_percentEncode`)
+* Exact path-segment rendering/parsing (`parsePathSegments_renderPathSegments`)
+* Unpadded RFC 4648 §5 base64url (`base64UrlDecode_base64UrlEncode`)
+* Scalar text and JSON codecs (`Scalar.decodeText_encodeText`,
+  `Scalar.decodeJson_encodeJson`)
+* Structured `Schema` JSON codecs (`Schema.decodeJson_encodeJson`), including
+  arbitrary nested `Option`s and `Option Unit`
+* `LawfulHasAtom` and `LawfulHasSchema` round-trip and `toWire` injectivity
+-/
+
+@[expose] public section
+
+namespace PolyFunServer.Schema
+
+open Lean
+
+/-! ## Hexadecimal and RFC 3986 percent-encoding soundness -/
+
+private theorem char_ofNat_toNat_lt_128 (n : Nat) (hn : n < 128) :
+    (Char.ofNat n).toNat = n := by
+  have : ∀ k : Fin 128, (Char.ofNat k.val).toNat = k.val := by decide
+  exact this ⟨n, hn⟩
+
+theorem hexVal_hexDigit (n : Nat) (hn : n < 16) : hexVal? (hexDigit n) = some n := by
+  have : ∀ k : Fin 16, hexVal? (hexDigit k.val) = some k.val := by decide
+  exact this ⟨n, hn⟩
+
+theorem isUnreserved_spec (b : UInt8) (h : isUnreserved b = true) :
+    b.toNat < 128 ∧ Char.ofNat b.toNat ≠ '%' ∧ Char.ofNat b.toNat ≠ '/' := by
+  unfold isUnreserved at h
+  have hnat : b.toNat < 128 ∧ b.toNat ≠ 37 ∧ b.toNat ≠ 47 := by
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    omega
+  refine ⟨hnat.1, ?_, ?_⟩
+  · intro heq
+    have hv := congrArg Char.toNat heq
+    rw [char_ofNat_toNat_lt_128 b.toNat hnat.1] at hv
+    exact hnat.2.1 hv
+  · intro heq
+    have hv := congrArg Char.toNat heq
+    rw [char_ofNat_toNat_lt_128 b.toNat hnat.1] at hv
+    exact hnat.2.2 hv
+
+private theorem percentDecodeChars_unreserved (c : Char) (rest : List Char)
+    (h1 : c ≠ '%') (h2 : c.toNat < 128) :
+    percentDecodeChars (c :: rest) =
+      (percentDecodeChars rest).map (UInt8.ofNat c.toNat :: ·) := by
+  cases rest with
+  | nil => simp [percentDecodeChars, h2]
+  | cons c₁ rest₁ =>
+      cases rest₁ with
+      | nil => simp [percentDecodeChars, h2]
+      | cons c₂ rest₂ => simp [percentDecodeChars, h1, h2]
+
+theorem percentDecodeChars_percentEncodeBytes :
+    ∀ bs : List UInt8, percentDecodeChars (percentEncodeBytes bs) = .ok bs
+  | [] => rfl
+  | b :: bs => by
+      simp only [percentEncodeBytes]
+      by_cases hu : isUnreserved b = true
+      · obtain ⟨hlt, hne, _⟩ := isUnreserved_spec b hu
+        have hc : (Char.ofNat b.toNat).toNat = b.toNat := char_ofNat_toNat_lt_128 b.toNat hlt
+        simp only [hu, ↓reduceIte]
+        rw [percentDecodeChars_unreserved _ _ hne (hc.symm ▸ hlt),
+          percentDecodeChars_percentEncodeBytes bs, hc]
+        simp [Except.map, UInt8.ofNat_toNat]
+      · have huf : isUnreserved b = false := Bool.eq_false_iff.mpr hu
+        have hb : b.toNat < 256 := b.toNat_lt
+        have hhi : b.toNat / 16 < 16 := by omega
+        have hlo : b.toNat % 16 < 16 := by omega
+        simp only [huf, Bool.false_eq_true, ↓reduceIte, percentDecodeChars,
+          hexVal_hexDigit _ hhi, hexVal_hexDigit _ hlo,
+          percentDecodeChars_percentEncodeBytes bs]
+        have hrec : (b.toNat / 16) * 16 + b.toNat % 16 = b.toNat := by omega
+        simp [Except.map, hrec, UInt8.ofNat_toNat]
+
+private theorem fromUTF8?_toByteArray (s : String) :
+    String.fromUTF8? s.toByteArray = some s := by
+  simp only [String.fromUTF8?, s.isValidUTF8, ↓reduceDIte]
+  rfl
+
+/-- RFC 3986 percent-decoding is a left inverse of percent-encoding on all strings. -/
+@[simp] theorem percentDecode_percentEncode (s : String) :
+    percentDecode (percentEncode s) = .ok s := by
+  simp only [percentDecode, percentEncode, String.toList_ofList, String.toUTF8_eq_toByteArray,
+    percentDecodeChars_percentEncodeBytes, bind, Except.bind]
+  have harr : ({ data := s.toByteArray.data.toList.toArray } : ByteArray) = s.toByteArray := by
+    cases s.toByteArray; simp
+  rw [harr, fromUTF8?_toByteArray]
+
+/-! ## Path-segment bijection soundness -/
+
+private theorem hexDigit_ne_slash (n : Nat) : hexDigit n ≠ '/' := by
+  by_cases h : n < 16
+  · have : ∀ k : Fin 16, hexDigit k.val ≠ '/' := by decide
+    exact this ⟨n, h⟩
+  · unfold hexDigit
+    have h1 : ¬ n < 10 := by omega
+    simp [h1, h]
+
+theorem slash_not_mem_percentEncodeBytes :
+    ∀ bs : List UInt8, '/' ∉ percentEncodeBytes bs
+  | [] => by simp [percentEncodeBytes]
+  | b :: bs => by
+      have ih := slash_not_mem_percentEncodeBytes bs
+      simp only [percentEncodeBytes]
+      by_cases hu : isUnreserved b = true
+      · obtain ⟨_, _, hneSlash⟩ := isUnreserved_spec b hu
+        simp only [hu, ↓reduceIte, List.mem_cons, not_or]
+        exact ⟨hneSlash.symm, ih⟩
+      · have huf : isUnreserved b = false := Bool.eq_false_iff.mpr hu
+        simp only [huf, Bool.false_eq_true, ↓reduceIte, List.mem_cons, not_or]
+        exact ⟨by decide, (hexDigit_ne_slash _).symm, (hexDigit_ne_slash _).symm, ih⟩
+
+private theorem splitOnChar_append_single (sep : Char) (xs ys : List Char)
+    (hx : sep ∉ xs) :
+    splitOnChar sep (xs ++ sep :: ys) = xs :: splitOnChar sep ys := by
+  induction xs with
+  | nil => simp [splitOnChar]
+  | cons c cs ih =>
+      simp only [List.mem_cons, not_or] at hx
+      have hne : (c == sep) = false := by
+        simp [beq_eq_false_iff_ne, Ne.symm hx.1]
+      simp [List.cons_append, splitOnChar, hne, ih hx.2]
+
+private theorem splitOnChar_of_not_mem (sep : Char) (xs : List Char) (hx : sep ∉ xs) :
+    splitOnChar sep xs = [xs] := by
+  induction xs with
+  | nil => rfl
+  | cons c cs ih =>
+      simp only [List.mem_cons, not_or] at hx
+      have hne : (c == sep) = false := by
+        simp [beq_eq_false_iff_ne, Ne.symm hx.1]
+      simp [splitOnChar, hne, ih hx.2]
+
+private theorem splitOnChar_intercalate (sep : Char) :
+    ∀ (xss : List (List Char)),
+      xss ≠ [] →
+      (∀ xs ∈ xss, sep ∉ xs) →
+      splitOnChar sep (List.intercalate [sep] xss) = xss
+  | [], hne, _ => absurd rfl hne
+  | [xs], _, h => by
+      simp [List.intercalate, splitOnChar_of_not_mem sep xs (h xs (by simp))]
+  | xs :: y :: ys, _, h => by
+      have hxs : sep ∉ xs := h xs (by simp)
+      have hrest : ∀ zs ∈ y :: ys, sep ∉ zs := fun zs hz ↦ h zs (by simp [hz])
+      have hih := splitOnChar_intercalate sep (y :: ys) (by simp) hrest
+      have hcat : List.intercalate [sep] (xs :: y :: ys) =
+          xs ++ sep :: List.intercalate [sep] (y :: ys) := by
+        simp [List.intercalate]
+      rw [hcat, splitOnChar_append_single sep xs _ hxs, hih]
+
+private theorem mapM_percentDecode_percentEncode :
+    ∀ (segs : List String),
+      (segs.map (fun s ↦ (percentEncode s).toList)).mapM
+        (fun cs ↦ percentDecode (String.ofList cs)) = .ok segs
+  | [] => rfl
+  | s :: ss => by
+      simp [List.mapM_cons, String.ofList_toList, percentDecode_percentEncode,
+        mapM_percentDecode_percentEncode ss, bind, Except.bind, pure, Except.pure]
+
+/-- `parsePathSegments` is an exact left inverse of `renderPathSegments` on all
+lists of strings (including `[]`, `[""]`, and strings containing `'/'` or `'%'`). -/
+@[simp] theorem parsePathSegments_renderPathSegments (segs : List String) :
+    parsePathSegments (renderPathSegments segs) = .ok segs := by
+  cases segs with
+  | nil => rfl
+  | cons s ss =>
+      unfold parsePathSegments renderPathSegments
+      have hlist : ("/" ++ String.intercalate "/" ((s :: ss).map percentEncode)).toList =
+          '/' :: List.intercalate ['/'] (((s :: ss).map percentEncode).map String.toList) := by
+        rw [String.toList_append, String.toList_intercalate]
+        simp
+      rw [hlist]
+      have hnoSlash : ∀ xs ∈ ((s :: ss).map percentEncode).map String.toList, '/' ∉ xs := by
+        intro xs hx
+        simp only [List.mem_map] at hx
+        rcases hx with ⟨str, ⟨orig, _, rfl⟩, rfl⟩
+        simpa [percentEncode] using slash_not_mem_percentEncodeBytes orig.toUTF8.data.toList
+      have hsplit := splitOnChar_intercalate '/'
+        (((s :: ss).map percentEncode).map String.toList) (by simp) hnoSlash
+      change List.mapM (fun segChars => percentDecode (String.ofList segChars))
+        (splitOnChar '/'
+          (List.intercalate ['/'] (((s :: ss).map percentEncode).map String.toList))) =
+        Except.ok (s :: ss)
+      rw [hsplit]
+      simpa [List.map_map, Function.comp_def] using mapM_percentDecode_percentEncode (s :: ss)
+
+/-! ## Unpadded base64url soundness -/
+
+theorem b64UrlVal_b64UrlChar (n : Nat) (hn : n < 64) :
+    b64UrlVal? (b64UrlChar n) = some n := by
+  have : ∀ k : Fin 64, b64UrlVal? (b64UrlChar k.val) = some k.val := by decide
+  exact this ⟨n, hn⟩
+
+private theorem uint8_ofNat_eq {n : Nat} {b : UInt8} (h : n = b.toNat) :
+    UInt8.ofNat n = b := by
+  rw [h, UInt8.ofNat_toNat]
+
+theorem base64UrlDecodeChars_base64UrlEncodeBytes :
+    ∀ bs : List UInt8, base64UrlDecodeChars (base64UrlEncodeBytes bs) = .ok bs
+  | [] => rfl
+  | [b₀] => by
+      have h0 : b₀.toNat < 256 := b₀.toNat_lt
+      simp only [base64UrlEncodeBytes, base64UrlDecodeChars,
+        b64UrlVal_b64UrlChar (b₀.toNat / 4) (by omega),
+        b64UrlVal_b64UrlChar ((b₀.toNat % 4) * 16) (by omega)]
+      have hp : ((b₀.toNat % 4) * 16) % 16 = 0 := by omega
+      rw [hp]
+      simp only [beq_self_eq_true, ↓reduceIte]
+      apply congrArg Except.ok
+      simp only [List.cons.injEq, and_true]
+      exact uint8_ofNat_eq (by omega)
+  | [b₀, b₁] => by
+      have h0 : b₀.toNat < 256 := b₀.toNat_lt
+      have h1 : b₁.toNat < 256 := b₁.toNat_lt
+      simp only [base64UrlEncodeBytes, base64UrlDecodeChars,
+        b64UrlVal_b64UrlChar (b₀.toNat / 4) (by omega),
+        b64UrlVal_b64UrlChar ((b₀.toNat % 4) * 16 + b₁.toNat / 16) (by omega),
+        b64UrlVal_b64UrlChar ((b₁.toNat % 16) * 4) (by omega)]
+      have hp : ((b₁.toNat % 16) * 4) % 4 = 0 := by omega
+      rw [hp]
+      simp only [beq_self_eq_true, ↓reduceIte]
+      apply congrArg Except.ok
+      simp only [List.cons.injEq, and_true]
+      exact ⟨uint8_ofNat_eq (by omega), uint8_ofNat_eq (by omega)⟩
+  | b₀ :: b₁ :: b₂ :: rest => by
+      have h0 : b₀.toNat < 256 := b₀.toNat_lt
+      have h1 : b₁.toNat < 256 := b₁.toNat_lt
+      have h2 : b₂.toNat < 256 := b₂.toNat_lt
+      simp only [base64UrlEncodeBytes, base64UrlDecodeChars,
+        b64UrlVal_b64UrlChar (b₀.toNat / 4) (by omega),
+        b64UrlVal_b64UrlChar ((b₀.toNat % 4) * 16 + b₁.toNat / 16) (by omega),
+        b64UrlVal_b64UrlChar ((b₁.toNat % 16) * 4 + b₂.toNat / 64) (by omega),
+        b64UrlVal_b64UrlChar (b₂.toNat % 64) (by omega),
+        base64UrlDecodeChars_base64UrlEncodeBytes rest, Except.map]
+      apply congrArg Except.ok
+      simp only [List.cons.injEq, and_true]
+      exact ⟨uint8_ofNat_eq (by omega), uint8_ofNat_eq (by omega), uint8_ofNat_eq (by omega)⟩
+
+/-- Unpadded base64url decoding is a left inverse of encoding on all `ByteArray`s. -/
+@[simp] theorem base64UrlDecode_base64UrlEncode (bs : ByteArray) :
+    base64UrlDecode (base64UrlEncode bs) = .ok bs := by
+  simp only [base64UrlDecode, base64UrlEncode, String.toList_ofList,
+    base64UrlDecodeChars_base64UrlEncodeBytes, Except.map]
+
+/-! ## Scalar text and JSON codec soundness -/
+
+private theorem toDigits_all_isDigit (n : Nat) :
+    (Nat.toDigits 10 n).all Char.isDigit = true := by
+  rw [List.all_eq_true]
+  intro c hc
+  exact Nat.isDigit_of_mem_toDigits (b := 10) (by decide) (by decide) hc
+
+private theorem toDigits_head_ne_dash (n : Nat) :
+    ∃ c cs, Nat.toDigits 10 n = c :: cs ∧ c ≠ '-' := by
+  cases h : Nat.toDigits 10 n with
+  | nil => exact absurd h Nat.toDigits_ne_nil
+  | cons c cs =>
+      refine ⟨c, cs, rfl, ?_⟩
+      have hd : c.isDigit = true :=
+        Nat.isDigit_of_mem_toDigits (b := 10) (by decide) (by decide) (h ▸ List.mem_cons_self)
+      intro heq
+      subst heq
+      simp [Char.isDigit] at hd
+
+private theorem parseStrictNat_repr (n : Nat) :
+    parseStrictNat (Nat.repr n) = .ok n := by
+  unfold parseStrictNat
+  rw [Nat.toList_repr]
+  simp [Nat.toDigits_ne_nil, toDigits_all_isDigit, Nat.ofDigitChars_ten_toDigits]
+
+private theorem parseStrictInt_encodeIntText (i : Int) :
+    parseStrictInt (encodeIntText i) = .ok i := by
+  cases i with
+  | ofNat m =>
+      obtain ⟨c, cs, hcons, hne⟩ := toDigits_head_ne_dash m
+      unfold parseStrictInt encodeIntText
+      dsimp only
+      rw [Nat.toList_repr, hcons]
+      split
+      · rename_i heq; exact absurd (List.cons.inj heq).1 hne
+      · rw [← hcons]
+        simp [toDigits_all_isDigit, Nat.ofDigitChars_ten_toDigits]
+  | negSucc m =>
+      unfold parseStrictInt encodeIntText
+      have hrep : ("-" ++ Nat.repr (m + 1)).toList = '-' :: Nat.toDigits 10 (m + 1) := by
+        rw [String.toList_append, Nat.toList_repr]
+        rfl
+      rw [hrep]
+      simp [Nat.toDigits_ne_nil, toDigits_all_isDigit, Nat.ofDigitChars_ten_toDigits,
+        Int.negSucc_eq]
+
+/-- `Scalar.decodeText` is a left inverse of `Scalar.encodeText` on all scalars. -/
+@[simp] theorem Scalar.decodeText_encodeText (s : Scalar) (v : s.Denote) :
+    s.decodeText (s.encodeText v) = .ok v := by
+  cases s with
+  | unit => cases v; rfl
+  | bool => cases v <;> rfl
+  | nat => exact parseStrictNat_repr v
+  | int => exact parseStrictInt_encodeIntText v
+  | string => rfl
+  | bytes => simp [Scalar.encodeText, Scalar.decodeText]
+
+/-- `Scalar.decodeJson` is a left inverse of `Scalar.encodeJson` on all scalars. -/
+@[simp] theorem Scalar.decodeJson_encodeJson (s : Scalar) (v : s.Denote) :
+    s.decodeJson (s.encodeJson v) = .ok v := by
+  cases s with
+  | unit => cases v; rfl
+  | bool => rfl
+  | nat => simp [Scalar.encodeJson, Scalar.decodeJson]
+  | int => simp [Scalar.encodeJson, Scalar.decodeJson]
+  | string => rfl
+  | bytes => simp [Scalar.encodeJson, Scalar.decodeJson]
+
+/-! ## Structured `Schema` JSON codec soundness -/
+
+private theorem variants_encodeJson_ne_null :
+    ∀ (vs : Variants) (v : vs.Denote), vs.encodeJson v ≠ Json.null
+  | .nil, v => nomatch v
+  | .cons _ _ _ _, .inl _ => by simp [Variants.encodeJson, mkPairObj]
+  | .cons _ _ _ r, .inr vr => variants_encodeJson_ne_null r vr
+
+/-- A schema whose `canBeNull` flag is `false` never encodes to `Json.null`. -/
+theorem Schema.encodeJson_ne_null_of_not_canBeNull :
+    ∀ (s : Schema), s.canBeNull = false → ∀ (v : s.Denote), s.encodeJson v ≠ Json.null
+  | .scalar .unit, h, _ => by simp [Schema.canBeNull] at h
+  | .scalar .bool, _, _ => by simp [Schema.encodeJson, Scalar.encodeJson]
+  | .scalar .nat, _, _ => by simp [Schema.encodeJson, Scalar.encodeJson]
+  | .scalar .int, _, _ => by simp [Schema.encodeJson, Scalar.encodeJson]
+  | .scalar .string, _, _ => by simp [Schema.encodeJson, Scalar.encodeJson]
+  | .scalar .bytes, _, _ => by simp [Schema.encodeJson, Scalar.encodeJson]
+  | .option _, h, _ => by simp [Schema.canBeNull] at h
+  | .array _, _, _ => by simp [Schema.encodeJson]
+  | .record _, _, _ => by simp [Schema.encodeJson]
+  | .tagged vars, _, v => variants_encodeJson_ne_null vars v
+  | .named _ _ body, h, v =>
+      Schema.encodeJson_ne_null_of_not_canBeNull body h v
+
+private theorem decodeJsonList_map {α : Type}
+    (enc : α → Json) (dec : Json → Except DecodeError α)
+    (h : ∀ x, dec (enc x) = .ok x) :
+    ∀ xs : List α, decodeJsonList dec (xs.map enc) = .ok xs
+  | [] => rfl
+  | x :: xs => by
+      simp [decodeJsonList, h x, decodeJsonList_map enc dec h xs, bind, Except.bind, pure,
+        Except.pure]
+
+private theorem fields_encodeJsonMap_wf :
+    ∀ (fs : Fields) (v : fs.Denote), (fs.encodeJsonMap v).WF
+  | .nil, _ => Std.TreeMap.Raw.WF.empty
+  | .cons _ _ _ r, (_, vr) => Std.TreeMap.Raw.WF.insert (fields_encodeJsonMap_wf r vr)
+
+private theorem fields_get?_eq_none_of_not_mem :
+    ∀ (fs : Fields) (v : fs.Denote) (k : String),
+      k ∉ fs.names → (fs.encodeJsonMap v).get? k = none
+  | .nil, _, _, _ => by
+      simp [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
+  | .cons name _ _ r, (_, vr), k, hnot => by
+      simp only [Fields.names, List.mem_cons, not_or] at hnot
+      simp only [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
+      rw [Std.TreeMap.Raw.getElem?_insert (fields_encodeJsonMap_wf r vr)]
+      have hne : compare name k ≠ .eq := fun hc ↦ hnot.1 (Std.LawfulEqCmp.eq_of_compare hc).symm
+      rw [ite_eq_right hne]
+      simpa [Std.TreeMap.Raw.get?_eq_getElem?] using
+        fields_get?_eq_none_of_not_mem r vr k hnot.2
+
+private theorem variants_encodeJson_tag_mem :
+    ∀ (vs : Variants) (v : vs.Denote) (tag : String) (j : Json),
+      vs.encodeJson v = mkPairObj "tag" (Json.str tag) "value" j →
+      tag ∈ vs.tags
+  | .nil, v, _, _, _ => nomatch v
+  | .cons vtag _ _ _, .inl _, tag, j, henc => by
+      simp only [Variants.encodeJson, mkPairObj, Json.obj.injEq] at henc
+      have hm := congrArg (fun m ↦ m.get? "tag") henc
+      simp only [Std.TreeMap.Raw.get?_eq_getElem?,
+        Std.TreeMap.Raw.getElem?_insert_self
+          (Std.TreeMap.Raw.WF.insert Std.TreeMap.Raw.WF.empty)] at hm
+      injection hm with hj
+      injection hj with ht
+      simp [Variants.tags, ht]
+  | .cons _ _ _ r, .inr vr, tag, j, henc => by
+      simp [Variants.tags, variants_encodeJson_tag_mem r vr tag j henc]
+
+private theorem decodeJson_encodeJson_fields :
+    ∀ (fs : Fields),
+      (∀ (f : Schema), sizeOf f < sizeOf fs → f.WF = true → ∀ vf,
+        f.decodeJson (f.encodeJson vf) = .ok vf) →
+      ∀ (v : fs.Denote) (m : Std.TreeMap.Raw String Json compare),
+        allDistinct fs.names = true → fs.WF = true →
+        (∀ k j, (fs.encodeJsonMap v).get? k = some j → m.get? k = some j) →
+        fs.decodeJsonMap m = .ok v
+  | .nil, _, (), _, _, _, _ => rfl
+  | .cons name _ f r, hsub, (vf, vr), m, hd, hwf, hmap => by
+      simp only [Fields.names, allDistinct_cons] at hd
+      simp only [Fields.WF, Bool.and_eq_true] at hwf
+      have hget : m.get? name = some (f.encodeJson vf) := by
+        apply hmap
+        simp only [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
+        exact Std.TreeMap.Raw.getElem?_insert_self (fields_encodeJsonMap_wf r vr)
+      have hsub_r : ∀ k j, (r.encodeJsonMap vr).get? k = some j → m.get? k = some j := by
+        intro k j hk
+        have hkne : k ≠ name := by
+          intro heq; subst heq
+          rw [fields_get?_eq_none_of_not_mem r vr k hd.1] at hk; cases hk
+        apply hmap
+        simp only [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
+        rw [Std.TreeMap.Raw.getElem?_insert (fields_encodeJsonMap_wf r vr)]
+        have hne : compare name k ≠ .eq := fun hc ↦ hkne (Std.LawfulEqCmp.eq_of_compare hc).symm
+        rw [ite_eq_right hne]
+        simpa [Std.TreeMap.Raw.get?_eq_getElem?] using hk
+      have hf := hsub f (by simp_wf; omega) hwf.1.2 vf
+      have hr := decodeJson_encodeJson_fields r
+        (fun g hg ↦ hsub g (by simp_wf; omega)) vr m hd.2 hwf.2 hsub_r
+      simp only [Fields.decodeJsonMap, hget, hf, hr, bind, Except.bind, pure, Except.pure]
+
+private theorem decodeJson_encodeJson_variants :
+    ∀ (vs : Variants),
+      (∀ (p : Schema), sizeOf p < sizeOf vs → p.WF = true → ∀ vp,
+        p.decodeJson (p.encodeJson vp) = .ok vp) →
+      allDistinct vs.tags = true → vs.WF = true → ∀ (v : vs.Denote),
+        ∃ tag j, vs.encodeJson v = mkPairObj "tag" (Json.str tag) "value" j ∧
+          vs.decodeJsonTag tag j = .ok v
+  | .nil, _, _, _, v => nomatch v
+  | .cons vtag _ p r, hsub, _, hwf, .inl vp => by
+      simp only [Variants.WF, Bool.and_eq_true] at hwf
+      refine ⟨vtag, p.encodeJson vp, rfl, ?_⟩
+      simp [Variants.decodeJsonTag, hsub p (by simp_wf; omega) hwf.1.2 vp, Except.map]
+  | .cons vtag _ _ r, hsub, hd, hwf, .inr vr => by
+      simp only [Variants.tags, allDistinct_cons] at hd
+      simp only [Variants.WF, Bool.and_eq_true] at hwf
+      obtain ⟨tag, j, henc, hdec⟩ := decodeJson_encodeJson_variants r
+        (fun g hg ↦ hsub g (by simp_wf; omega)) hd.2 hwf.2 vr
+      have htag_in := variants_encodeJson_tag_mem r vr tag j henc
+      have hne : tag ≠ vtag := fun heq ↦ hd.1 (heq ▸ htag_in)
+      refine ⟨tag, j, henc, ?_⟩
+      simp [Variants.decodeJsonTag, beq_eq_false_iff_ne.mpr hne, hdec, Except.map]
+
+/-- Decoding a canonically encoded JSON value under any well-formed `Schema`
+recovers the original value, including arbitrary nested `Option`s and `Option Unit`. -/
+theorem Schema.decodeJson_encodeJson :
+    ∀ (s : Schema), s.WF = true → ∀ (v : s.Denote), s.decodeJson (s.encodeJson v) = .ok v
+  | .scalar _, _, _ => by
+      simp [Schema.encodeJson, Schema.decodeJson]
+  | .option _, _, none => by
+      simp [Schema.encodeJson, Schema.decodeJson]
+  | .option inner, hwf, some v => by
+      simp only [Schema.WF] at hwf
+      by_cases hn : inner.canBeNull = true
+      · simp only [Schema.encodeJson, hn, ↓reduceIte, mkSingleObj, Schema.decodeJson]
+        have hget : ((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert
+            "some" (inner.encodeJson v)).get? "some" = some (inner.encodeJson v) := by
+          rw [Std.TreeMap.Raw.get?_eq_getElem?]
+          exact Std.TreeMap.Raw.getElem?_insert_self Std.TreeMap.Raw.WF.empty
+        change (match ((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert
+            "some" (inner.encodeJson v)).get? "some" with
+          | some w => (inner.decodeJson w).map some
+          | none => .error (.missingField "some")) = .ok (some v)
+        rw [hget]
+        dsimp only
+        rw [Schema.decodeJson_encodeJson inner hwf v]
+        rfl
+      · have hnf : inner.canBeNull = false := Bool.eq_false_iff.mpr hn
+        have hne := Schema.encodeJson_ne_null_of_not_canBeNull inner hnf v
+        simp only [Schema.encodeJson, hnf, Bool.false_eq_true, ↓reduceIte]
+        cases hj : inner.encodeJson v with
+        | null => exact absurd hj hne
+        | bool _ | num _ | str _ | arr _ | obj _ =>
+            simp only [Schema.decodeJson, hnf, Bool.false_eq_true, ↓reduceIte]
+            rw [← hj, Schema.decodeJson_encodeJson inner hwf v]; rfl
+  | .array elem, hwf, xs => by
+      simp only [Schema.WF] at hwf
+      simp only [Schema.encodeJson, Schema.decodeJson]
+      rw [decodeJsonList_map elem.encodeJson elem.decodeJson
+        (fun x ↦ Schema.decodeJson_encodeJson elem hwf x) xs.toList]
+      simp [Except.map]
+  | .record fields, hwf, v => by
+      simp only [Schema.WF, Bool.and_eq_true] at hwf
+      simp only [Schema.encodeJson, Schema.decodeJson]
+      exact decodeJson_encodeJson_fields fields
+        (fun f _ hfwf vf ↦ Schema.decodeJson_encodeJson f hfwf vf)
+        v (fields.encodeJsonMap v) hwf.1 hwf.2 (fun _ _ h ↦ h)
+  | .tagged vars, hwf, v => by
+      simp only [Schema.WF, Bool.and_eq_true] at hwf
+      obtain ⟨tag, j, henc, hdec⟩ := decodeJson_encodeJson_variants vars
+        (fun p _ hpwf vp ↦ Schema.decodeJson_encodeJson p hpwf vp)
+        hwf.1.2 hwf.2 v
+      simp only [Schema.encodeJson, henc, mkPairObj, Schema.decodeJson]
+      have htag : (((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert
+          "value" j).insert "tag" (Json.str tag)).get? "tag" = some (Json.str tag) := by
+        rw [Std.TreeMap.Raw.get?_eq_getElem?]
+        exact Std.TreeMap.Raw.getElem?_insert_self
+          (Std.TreeMap.Raw.WF.insert Std.TreeMap.Raw.WF.empty)
+      have hval : (((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert
+          "value" j).insert "tag" (Json.str tag)).get? "value" = some j := by
+        rw [Std.TreeMap.Raw.get?_eq_getElem?]
+        rw [Std.TreeMap.Raw.getElem?_insert (Std.TreeMap.Raw.WF.insert Std.TreeMap.Raw.WF.empty)]
+        have hcmp : compare "tag" "value" ≠ .eq := by decide
+        rw [ite_eq_right hcmp]
+        exact Std.TreeMap.Raw.getElem?_insert_self Std.TreeMap.Raw.WF.empty
+      change (match (((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert
+            "value" j).insert "tag" (Json.str tag)).get? "tag",
+          (((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert
+            "value" j).insert "tag" (Json.str tag)).get? "value" with
+        | some (Json.str t), some val => vars.decodeJsonTag t val
+        | none, _ => .error (.missingField "tag")
+        | some _, none => .error (.missingField "value")
+        | some tj, _ => .error (.parseError "string tag" tj.compress)) = .ok v
+      rw [htag, hval]
+      dsimp only
+      exact hdec
+  | .named _ _ body, hwf, v => by
+      simp only [Schema.WF, Bool.and_eq_true] at hwf
+      exact Schema.decodeJson_encodeJson body hwf.2 v
+termination_by s => sizeOf s
+decreasing_by
+  all_goals simp_wf
+  all_goals omega
+
+/-! ## Typeclass round-trip and injectivity corollaries -/
+
+/-- Decoding text encoded via `LawfulHasAtom` recovers the original value. -/
+theorem LawfulHasAtom.decodeText_encodeText {α : Type} [inst : HasAtom α]
+    [law : LawfulHasAtom α] (x : α) :
+    HasAtom.decodeText (HasAtom.encodeText x) = .ok x := by
+  simp [HasAtom.decodeText, HasAtom.encodeText, law.ofScalar_toScalar, bind, Except.bind]
+
+/-- `HasAtom.toScalar` is injective for any `LawfulHasAtom` type. -/
+theorem LawfulHasAtom.toScalar_injective {α : Type} [inst : HasAtom α]
+    [law : LawfulHasAtom α] : Function.Injective inst.toScalar := by
+  intro x y h
+  have hx := law.ofScalar_toScalar x
+  have hy := law.ofScalar_toScalar y
+  rw [h] at hx
+  exact Except.ok.inj (hx.symm.trans hy)
+
+/-- Decoding JSON encoded via `LawfulHasSchema` recovers the original value. -/
+theorem LawfulHasSchema.decodeJson_encodeJson {α : Type} [inst : HasSchema α]
+    [law : LawfulHasSchema α] (x : α) :
+    HasSchema.decodeJson (HasSchema.encodeJson x) = .ok x := by
+  simp [HasSchema.decodeJson, HasSchema.encodeJson,
+    Schema.decodeJson_encodeJson inst.schema law.wf, law.ofWire_toWire, bind, Except.bind]
+
+/-- `HasSchema.toWire` is injective for any `LawfulHasSchema` type. -/
+theorem LawfulHasSchema.toWire_injective {α : Type} [inst : HasSchema α]
+    [law : LawfulHasSchema α] : Function.Injective inst.toWire := by
+  intro x y h
+  have hx := law.ofWire_toWire x
+  have hy := law.ofWire_toWire y
+  rw [h] at hx
+  exact Except.ok.inj (hx.symm.trans hy)
+
+end PolyFunServer.Schema
