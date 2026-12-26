@@ -3,23 +3,19 @@ module
 public import PolyFunServer.Schema.JsonCodec
 
 /-!
-# Codec typeclasses and built-in instances
+# Codec typeclasses, smart constructors, and built-in instances
 
 This module defines the two-tier codec interface:
 
-* `HasAtom α` / `LawfulHasAtom α` / `AtomCodec α` for single URL path
-  segments, query parameters, and headers over `Scalar`.
-* `HasSchema α` / `LawfulHasSchema α` / `BodyCodec α` for structured JSON
-  bodies and signed token payloads over `Schema`.
+* `HasAtom α` / `LawfulHasAtom α` for single URL path segments, query
+  parameters, and headers over `Scalar`.
+* `HasSchema α` / `LawfulHasSchema α` for structured JSON bodies and signed
+  token payloads over `Schema`.
 
-Instances are provided for primitives, fixed-width unsigned integers, `Fin k`,
-arbitrary decidable subtype refinements `{ x : α // p x }`, `Option`, `Array`,
-`List`, `Prod`, `Sum`, and `Except`.
-
-## Main definitions
-
-* `PolyFunServer.Schema.HasAtom`, `LawfulHasAtom`, `AtomCodec`
-* `PolyFunServer.Schema.HasSchema`, `LawfulHasSchema`, `BodyCodec`
+Smart constructors `ofPrism` and `ofRetraction` (and their `Lawful*`
+counterparts) eliminate boilerplate for refined types, fixed-width integers, and
+domain newtypes without depending on `Mathlib`. List and array instances reuse
+`Init`'s `List.mapM`, `Array.map`, and `Array.mapM`.
 -/
 
 @[expose] public section
@@ -47,18 +43,38 @@ class LawfulHasAtom (α : Type) [inst : HasAtom α] : Prop where
   /-- Decoding an encoded value recovers the original value. -/
   ofScalar_toScalar : ∀ x : α, inst.ofScalar (inst.toScalar x) = .ok x
 
-/-- First-class bundled atomic codec value. -/
-structure AtomCodec (α : Type) where
-  /-- Underlying wire scalar descriptor. -/
-  scalar : Scalar
-  /-- Encode a domain value to the scalar wire representation. -/
-  toScalar : α → scalar.Denote
-  /-- Decode (and validate) a domain value from the scalar representation. -/
-  ofScalar : scalar.Denote → Except DecodeError α
+/-- Construct `HasAtom β` by pulling back `HasAtom α` along a partial inverse
+(prism) `toBase : β → α` / `ofBase : α → Except DecodeError β`. -/
+@[instance_reducible] def HasAtom.ofPrism {α β : Type} [inst : HasAtom α]
+    (toBase : β → α) (ofBase : α → Except DecodeError β) : HasAtom β where
+  scalar := inst.scalar
+  toScalar x := inst.toScalar (toBase x)
+  ofScalar w := inst.ofScalar w >>= ofBase
 
-/-- Build an `AtomCodec α` from its `[HasAtom α]` instance. -/
-def AtomCodec.ofHasAtom (α : Type) [inst : HasAtom α] : AtomCodec α :=
-  ⟨inst.scalar, inst.toScalar, inst.ofScalar⟩
+/-- Lawfulness of `HasAtom.ofPrism` whenever `ofBase` is a left inverse of `toBase`. -/
+theorem LawfulHasAtom.ofPrism {α β : Type} [inst : HasAtom α] [law : LawfulHasAtom α]
+    (toBase : β → α) (ofBase : α → Except DecodeError β)
+    (hinv : ∀ x, ofBase (toBase x) = .ok x) :
+    letI := HasAtom.ofPrism toBase ofBase
+    LawfulHasAtom β := by
+  letI := HasAtom.ofPrism toBase ofBase
+  exact ⟨fun x ↦ by
+    change (inst.ofScalar (inst.toScalar (toBase x)) >>= ofBase) = .ok x
+    rw [law.ofScalar_toScalar, show (Except.ok (toBase x) >>= ofBase) = ofBase (toBase x) from rfl,
+      hinv]⟩
+
+/-- Construct `HasAtom β` by pulling back `HasAtom α` along a retraction
+`(toBase : β → α, ofBase : α → β)`. -/
+@[instance_reducible] def HasAtom.ofRetraction {α β : Type} [HasAtom α]
+    (toBase : β → α) (ofBase : α → β) : HasAtom β :=
+  HasAtom.ofPrism toBase (fun a ↦ .ok (ofBase a))
+
+/-- Lawfulness of `HasAtom.ofRetraction` whenever `ofBase ∘ toBase = id`. -/
+theorem LawfulHasAtom.ofRetraction {α β : Type} [HasAtom α] [LawfulHasAtom α]
+    (toBase : β → α) (ofBase : α → β) (hinv : ∀ x, ofBase (toBase x) = x) :
+    letI := HasAtom.ofRetraction toBase ofBase
+    LawfulHasAtom β :=
+  LawfulHasAtom.ofPrism toBase (fun a ↦ .ok (ofBase a)) (fun x ↦ by simp [hinv])
 
 /-- Encode a domain value directly to canonical text via `HasAtom`. -/
 def HasAtom.encodeText {α : Type} [inst : HasAtom α] (x : α) : String :=
@@ -88,20 +104,38 @@ class LawfulHasSchema (α : Type) [inst : HasSchema α] : Prop where
   /-- Decoding an encoded wire value recovers the original value. -/
   ofWire_toWire : ∀ x : α, inst.ofWire (inst.toWire x) = .ok x
 
-/-- First-class bundled body codec value. -/
-structure BodyCodec (α : Type) where
-  /-- HTTP media type header value. -/
-  contentType : String := "application/json"
-  /-- Underlying wire schema descriptor. -/
-  schema : Schema
-  /-- Convert a domain value into the schema's wire representation. -/
-  toWire : α → schema.Denote
-  /-- Convert (and validate) a wire representation into a domain value. -/
-  ofWire : schema.Denote → Except DecodeError α
+/-- Construct `HasSchema β` by pulling back `HasSchema α` along a partial inverse
+(prism) `toBase : β → α` / `ofBase : α → Except DecodeError β`. -/
+@[instance_reducible] def HasSchema.ofPrism {α β : Type} [inst : HasSchema α]
+    (toBase : β → α) (ofBase : α → Except DecodeError β) : HasSchema β where
+  schema := inst.schema
+  toWire x := inst.toWire (toBase x)
+  ofWire w := inst.ofWire w >>= ofBase
 
-/-- Build a JSON `BodyCodec α` from its `[HasSchema α]` instance. -/
-def BodyCodec.json (α : Type) [inst : HasSchema α] : BodyCodec α :=
-  { schema := inst.schema, toWire := inst.toWire, ofWire := inst.ofWire }
+/-- Lawfulness of `HasSchema.ofPrism` whenever `ofBase` is a left inverse of `toBase`. -/
+theorem LawfulHasSchema.ofPrism {α β : Type} [inst : HasSchema α] [law : LawfulHasSchema α]
+    (toBase : β → α) (ofBase : α → Except DecodeError β)
+    (hinv : ∀ x, ofBase (toBase x) = .ok x) :
+    letI := HasSchema.ofPrism toBase ofBase
+    LawfulHasSchema β := by
+  letI := HasSchema.ofPrism toBase ofBase
+  refine ⟨law.wf, fun x ↦ ?_⟩
+  change (inst.ofWire (inst.toWire (toBase x)) >>= ofBase) = .ok x
+  rw [law.ofWire_toWire, show (Except.ok (toBase x) >>= ofBase) = ofBase (toBase x) from rfl,
+    hinv]
+
+/-- Construct `HasSchema β` by pulling back `HasSchema α` along a retraction
+`(toBase : β → α, ofBase : α → β)`. -/
+@[instance_reducible] def HasSchema.ofRetraction {α β : Type} [HasSchema α]
+    (toBase : β → α) (ofBase : α → β) : HasSchema β :=
+  HasSchema.ofPrism toBase (fun a ↦ .ok (ofBase a))
+
+/-- Lawfulness of `HasSchema.ofRetraction` whenever `ofBase ∘ toBase = id`. -/
+theorem LawfulHasSchema.ofRetraction {α β : Type} [HasSchema α] [LawfulHasSchema α]
+    (toBase : β → α) (ofBase : α → β) (hinv : ∀ x, ofBase (toBase x) = x) :
+    letI := HasSchema.ofRetraction toBase ofBase
+    LawfulHasSchema β :=
+  LawfulHasSchema.ofPrism toBase (fun a ↦ .ok (ofBase a)) (fun x ↦ by simp [hinv])
 
 /-- Encode a domain value directly to canonical `Lean.Json` via `HasSchema`. -/
 def HasSchema.encodeJson {α : Type} [inst : HasSchema α] (x : α) : Json :=
@@ -111,7 +145,7 @@ def HasSchema.encodeJson {α : Type} [inst : HasSchema α] (x : α) : Json :=
 def HasSchema.decodeJson {α : Type} [inst : HasSchema α] (j : Json) : Except DecodeError α :=
   inst.schema.decodeJson j >>= inst.ofWire
 
-/-! ## Primitive `HasAtom` instances -/
+/-! ## Primitive and refined `HasAtom` instances -/
 
 instance : HasAtom Unit := ⟨.unit, id, .ok⟩
 instance : HasAtom Bool := ⟨.bool, id, .ok⟩
@@ -128,93 +162,63 @@ instance : LawfulHasAtom String := ⟨fun _ ↦ rfl⟩
 instance : LawfulHasAtom ByteArray := ⟨fun _ ↦ rfl⟩
 
 /-- `HasAtom` instance for `Fin k` rejecting out-of-range natural numbers. -/
-instance (k : Nat) : HasAtom (Fin k) where
-  scalar := .nat
-  toScalar i := i.val
-  ofScalar n :=
+instance (k : Nat) : HasAtom (Fin k) :=
+  HasAtom.ofPrism Fin.val fun n ↦
     if h : n < k then .ok ⟨n, h⟩
     else .error (.invalidValue s!"expected < {k}, got {n}")
 
-instance (k : Nat) : LawfulHasAtom (Fin k) where
-  ofScalar_toScalar i := by
-    change (if h : i.val < k then Except.ok (⟨i.val, h⟩ : Fin k)
-      else Except.error (DecodeError.invalidValue s!"expected < {k}, got {i.val}")) = Except.ok i
-    simp [i.isLt]
+instance (k : Nat) : LawfulHasAtom (Fin k) :=
+  LawfulHasAtom.ofPrism Fin.val _ fun i ↦ by simp [i.isLt]
 
 /-- Generic `HasAtom` instance for decidable subtype refinements. -/
-instance {α : Type} [inst : HasAtom α] (p : α → Prop) [DecidablePred p] :
-    HasAtom { x : α // p x } where
-  scalar := inst.scalar
-  toScalar x := inst.toScalar x.val
-  ofScalar w := do
-    let v ← inst.ofScalar w
+instance {α : Type} [HasAtom α] (p : α → Prop) [DecidablePred p] :
+    HasAtom { x : α // p x } :=
+  HasAtom.ofPrism Subtype.val fun v ↦
     if h : p v then .ok ⟨v, h⟩
     else .error (.invalidValue "refinement predicate failed")
 
-instance {α : Type} [inst : HasAtom α] [law : LawfulHasAtom α]
-    (p : α → Prop) [DecidablePred p] : LawfulHasAtom { x : α // p x } where
-  ofScalar_toScalar x := by
-    change (inst.ofScalar (inst.toScalar x.val) >>= fun v ↦
-      if h : p v then .ok ⟨v, h⟩ else .error (.invalidValue "refinement predicate failed")) =
-      .ok x
-    rw [law.ofScalar_toScalar]
-    simp [bind, Except.bind, x.property]
+instance {α : Type} [HasAtom α] [LawfulHasAtom α]
+    (p : α → Prop) [DecidablePred p] : LawfulHasAtom { x : α // p x } :=
+  LawfulHasAtom.ofPrism Subtype.val _ fun x ↦ by simp [x.property]
 
-instance : HasAtom UInt8 where
-  scalar := .nat
-  toScalar x := x.toNat
-  ofScalar n :=
-    if n < UInt8.size then .ok (UInt8.ofNat n)
-    else .error (.invalidValue s!"expected UInt8, got {n}")
+/-- Helper constructing a bounded-unsigned-integer `HasAtom` instance from `toNat`/`ofNat`. -/
+@[instance_reducible] def hasAtomBoundedNat {β : Type} (label : String) (bound : Nat)
+    (toNat : β → Nat) (ofNat : Nat → β) : HasAtom β :=
+  HasAtom.ofPrism toNat fun n ↦
+    if n < bound then .ok (ofNat n)
+    else .error (.invalidValue s!"expected {label}, got {n}")
 
-instance : LawfulHasAtom UInt8 where
-  ofScalar_toScalar x := by
-    change (if x.toNat < UInt8.size then Except.ok (UInt8.ofNat x.toNat)
-      else Except.error (DecodeError.invalidValue s!"expected UInt8, got {x.toNat}")) =
-      Except.ok x
-    simp [UInt8.toNat_lt_size, UInt8.ofNat_toNat]
+/-- Lawfulness helper matching `hasAtomBoundedNat`. -/
+theorem lawfulHasAtomBoundedNat {β : Type} (label : String) (bound : Nat)
+    (toNat : β → Nat) (ofNat : Nat → β)
+    (hlt : ∀ x, toNat x < bound) (hinv : ∀ x, ofNat (toNat x) = x) :
+    @LawfulHasAtom β (hasAtomBoundedNat label bound toNat ofNat) :=
+  LawfulHasAtom.ofPrism toNat _ fun x ↦ by simp [hlt x, hinv x]
 
-instance : HasAtom UInt16 where
-  scalar := .nat
-  toScalar x := x.toNat
-  ofScalar n :=
-    if n < UInt16.size then .ok (UInt16.ofNat n)
-    else .error (.invalidValue s!"expected UInt16, got {n}")
+instance : HasAtom UInt8 := hasAtomBoundedNat "UInt8" UInt8.size UInt8.toNat UInt8.ofNat
+instance : LawfulHasAtom UInt8 :=
+  lawfulHasAtomBoundedNat "UInt8" UInt8.size UInt8.toNat UInt8.ofNat
+    UInt8.toNat_lt_size (fun _ ↦ UInt8.ofNat_toNat)
 
-instance : LawfulHasAtom UInt16 where
-  ofScalar_toScalar x := by
-    change (if x.toNat < UInt16.size then Except.ok (UInt16.ofNat x.toNat)
-      else Except.error (DecodeError.invalidValue s!"expected UInt16, got {x.toNat}")) =
-      Except.ok x
-    simp [UInt16.toNat_lt_size, UInt16.ofNat_toNat]
+instance : HasAtom UInt16 := hasAtomBoundedNat "UInt16" UInt16.size UInt16.toNat UInt16.ofNat
+instance : LawfulHasAtom UInt16 :=
+  lawfulHasAtomBoundedNat "UInt16" UInt16.size UInt16.toNat UInt16.ofNat
+    UInt16.toNat_lt_size (fun _ ↦ UInt16.ofNat_toNat)
 
-instance : HasAtom UInt32 where
-  scalar := .nat
-  toScalar x := x.toNat
-  ofScalar n :=
-    if n < UInt32.size then .ok (UInt32.ofNat n)
-    else .error (.invalidValue s!"expected UInt32, got {n}")
+instance : HasAtom UInt32 := hasAtomBoundedNat "UInt32" UInt32.size UInt32.toNat UInt32.ofNat
+instance : LawfulHasAtom UInt32 :=
+  lawfulHasAtomBoundedNat "UInt32" UInt32.size UInt32.toNat UInt32.ofNat
+    UInt32.toNat_lt_size (fun _ ↦ UInt32.ofNat_toNat)
 
-instance : LawfulHasAtom UInt32 where
-  ofScalar_toScalar x := by
-    change (if x.toNat < UInt32.size then Except.ok (UInt32.ofNat x.toNat)
-      else Except.error (DecodeError.invalidValue s!"expected UInt32, got {x.toNat}")) =
-      Except.ok x
-    simp [UInt32.toNat_lt_size, UInt32.ofNat_toNat]
+instance : HasAtom UInt64 := hasAtomBoundedNat "UInt64" UInt64.size UInt64.toNat UInt64.ofNat
+instance : LawfulHasAtom UInt64 :=
+  lawfulHasAtomBoundedNat "UInt64" UInt64.size UInt64.toNat UInt64.ofNat
+    UInt64.toNat_lt_size (fun _ ↦ UInt64.ofNat_toNat)
 
-instance : HasAtom UInt64 where
-  scalar := .nat
-  toScalar x := x.toNat
-  ofScalar n :=
-    if n < UInt64.size then .ok (UInt64.ofNat n)
-    else .error (.invalidValue s!"expected UInt64, got {n}")
-
-instance : LawfulHasAtom UInt64 where
-  ofScalar_toScalar x := by
-    change (if x.toNat < UInt64.size then Except.ok (UInt64.ofNat x.toNat)
-      else Except.error (DecodeError.invalidValue s!"expected UInt64, got {x.toNat}")) =
-      Except.ok x
-    simp [UInt64.toNat_lt_size, UInt64.ofNat_toNat]
+instance : HasAtom USize := hasAtomBoundedNat "USize" USize.size USize.toNat USize.ofNat
+instance : LawfulHasAtom USize :=
+  lawfulHasAtomBoundedNat "USize" USize.size USize.toNat USize.ofNat
+    USize.toNat_lt_size (fun _ ↦ USize.ofNat_toNat)
 
 /-! ## `HasSchema` instances -/
 
@@ -228,6 +232,21 @@ instance (priority := low) lawfulHasSchemaOfHasAtom
     {α : Type} [HasAtom α] [law : LawfulHasAtom α] : LawfulHasSchema α where
   wf := rfl
   ofWire_toWire := law.ofScalar_toScalar
+
+instance : HasSchema PEmpty where
+  schema := .tagged .nil
+  toWire e := nomatch e
+  ofWire e := nomatch e
+
+instance : LawfulHasSchema PEmpty where
+  wf := by decide
+  ofWire_toWire e := nomatch e
+
+instance : HasSchema Empty :=
+  HasSchema.ofPrism (fun e : Empty ↦ nomatch e) (fun e : PEmpty ↦ nomatch e)
+
+instance : LawfulHasSchema Empty :=
+  LawfulHasSchema.ofPrism _ _ fun e ↦ nomatch e
 
 instance {α : Type} [inst : HasSchema α] : HasSchema (Option α) where
   schema := .option inst.schema
@@ -243,53 +262,50 @@ instance {α : Type} [inst : HasSchema α] [law : LawfulHasSchema α] :
   wf := law.wf
   ofWire_toWire
     | none   => rfl
-    | some x => by
-        change (inst.ofWire (inst.toWire x)).map some = .ok (some x)
-        rw [law.ofWire_toWire]
-        rfl
+    | some x => by simp [HasSchema.ofWire, HasSchema.toWire, law.ofWire_toWire, Except.map]
 
-/-- Decode a list of wire values sequentially through `f`. -/
-def mapExcept {α β : Type} (f : α → Except DecodeError β) :
-    List α → Except DecodeError (List β)
-  | []      => .ok []
-  | x :: xs => do
-      let y ← f x
-      let ys ← mapExcept f xs
-      pure (y :: ys)
+/-- Helper proving membership-scoped `List.mapM` over `Except` recovers inputs. -/
+theorem except_list_mapM_map_ok {α β ε : Type}
+    (enc : α → β) (dec : β → Except ε α) {xs : List α}
+    (h : ∀ x ∈ xs, dec (enc x) = .ok x) :
+    (xs.map enc).mapM dec = .ok xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+      have hx := h x List.mem_cons_self
+      have hxs := ih fun y hy ↦ h y (List.mem_cons_of_mem x hy)
+      simp [List.mapM_cons, hx, hxs, bind, Except.bind, pure, Except.pure]
 
-theorem mapExcept_map_of_left_inv {α β : Type}
-    (g : α → β) (f : β → Except DecodeError α)
-    (h : ∀ x, f (g x) = .ok x) :
-    ∀ xs : List α, mapExcept f (xs.map g) = .ok xs
-  | []      => rfl
-  | x :: xs => by
-      simp [mapExcept, h x, mapExcept_map_of_left_inv g f h xs, bind, Except.bind,
-        pure, Except.pure]
+/-- Helper proving membership-scoped `Array.mapM` over `Except` recovers inputs. -/
+theorem except_array_mapM_map_ok {α β ε : Type}
+    (enc : α → β) (dec : β → Except ε α) {xs : Array α}
+    (h : ∀ x ∈ xs, dec (enc x) = .ok x) :
+    (xs.map enc).mapM dec = .ok xs := by
+  rw [Array.mapM_eq_mapM_toList, Array.toList_map,
+    except_list_mapM_map_ok enc dec (fun x hx ↦ h x (by simpa using hx))]
+  rfl
 
 instance {α : Type} [inst : HasSchema α] : HasSchema (List α) where
   schema := .array inst.schema
   toWire xs := (xs.map inst.toWire).toArray
-  ofWire arr := mapExcept inst.ofWire arr.toList
+  ofWire arr := arr.toList.mapM inst.ofWire
 
 instance {α : Type} [inst : HasSchema α] [law : LawfulHasSchema α] :
     LawfulHasSchema (List α) where
   wf := law.wf
-  ofWire_toWire xs := by
-    change mapExcept inst.ofWire (xs.map inst.toWire).toArray.toList = .ok xs
-    simp [mapExcept_map_of_left_inv inst.toWire inst.ofWire law.ofWire_toWire]
+  ofWire_toWire _ :=
+    except_list_mapM_map_ok inst.toWire inst.ofWire fun x _ ↦ law.ofWire_toWire x
 
 instance {α : Type} [inst : HasSchema α] : HasSchema (Array α) where
   schema := .array inst.schema
-  toWire arr := (arr.toList.map inst.toWire).toArray
-  ofWire arr := (mapExcept inst.ofWire arr.toList).map List.toArray
+  toWire arr := arr.map inst.toWire
+  ofWire arr := arr.mapM inst.ofWire
 
 instance {α : Type} [inst : HasSchema α] [law : LawfulHasSchema α] :
     LawfulHasSchema (Array α) where
   wf := law.wf
-  ofWire_toWire arr := by
-    change (mapExcept inst.ofWire (arr.toList.map inst.toWire).toArray.toList).map List.toArray =
-      .ok arr
-    simp [mapExcept_map_of_left_inv inst.toWire inst.ofWire law.ofWire_toWire, Except.map]
+  ofWire_toWire _ :=
+    except_array_mapM_map_ok inst.toWire inst.ofWire fun x _ ↦ law.ofWire_toWire x
 
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (α × β) where
   schema := .record (.cons "fst" none ia.schema (.cons "snd" none ib.schema .nil))
@@ -302,12 +318,10 @@ instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (α 
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β]
     [la : LawfulHasSchema α] [lb : LawfulHasSchema β] : LawfulHasSchema (α × β) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Fields.WF, Fields.names, allDistinct, la.wf, lb.wf]
+    simp [HasSchema.schema, Schema.WF, Fields.WF, Fields.names, la.wf, lb.wf]
   ofWire_toWire p := by
-    change (ia.ofWire (ia.toWire p.1) >>= fun a ↦
-      ib.ofWire (ib.toWire p.2) >>= fun b ↦ pure (a, b)) = .ok p
-    rw [la.ofWire_toWire, lb.ofWire_toWire]
-    rfl
+    simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, lb.ofWire_toWire,
+      bind, Except.bind, pure, Except.pure]
 
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (Sum α β) where
   schema := .tagged (.cons "inl" none ia.schema (.cons "inr" none ib.schema .nil))
@@ -315,22 +329,17 @@ instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (Sum
     | .inl a => .inl (ia.toWire a)
     | .inr b => .inr (.inl (ib.toWire b))
   ofWire
-    | .inl wa      => (ia.ofWire wa).map .inl
+    | .inl wa        => (ia.ofWire wa).map .inl
     | .inr (.inl wb) => (ib.ofWire wb).map .inr
     | .inr (.inr e)  => nomatch e
 
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β]
     [la : LawfulHasSchema α] [lb : LawfulHasSchema β] : LawfulHasSchema (Sum α β) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Variants.WF, Variants.tags, Variants.isEmpty,
-      allDistinct, la.wf, lb.wf]
+    simp [HasSchema.schema, Schema.WF, Variants.WF, Variants.tags, la.wf, lb.wf]
   ofWire_toWire
-    | .inl a => by
-        change (ia.ofWire (ia.toWire a)).map Sum.inl = .ok (Sum.inl a)
-        rw [la.ofWire_toWire]; rfl
-    | .inr b => by
-        change (ib.ofWire (ib.toWire b)).map Sum.inr = .ok (Sum.inr b)
-        rw [lb.ofWire_toWire]; rfl
+    | .inl a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]
+    | .inr b => by simp [HasSchema.ofWire, HasSchema.toWire, lb.ofWire_toWire, Except.map]
 
 instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α] : HasSchema (Except ε α) where
   schema := .tagged (.cons "error" none ie.schema (.cons "ok" none ia.schema .nil))
@@ -345,34 +354,20 @@ instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α] : HasSchema (Exc
 instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α]
     [le : LawfulHasSchema ε] [la : LawfulHasSchema α] : LawfulHasSchema (Except ε α) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Variants.WF, Variants.tags, Variants.isEmpty,
-      allDistinct, le.wf, la.wf]
+    simp [HasSchema.schema, Schema.WF, Variants.WF, Variants.tags, le.wf, la.wf]
   ofWire_toWire
-    | .error e => by
-        change (ie.ofWire (ie.toWire e)).map Except.error = .ok (Except.error e)
-        rw [le.ofWire_toWire]; rfl
-    | .ok a => by
-        change (ia.ofWire (ia.toWire a)).map Except.ok = .ok (Except.ok a)
-        rw [la.ofWire_toWire]; rfl
+    | .error e => by simp [HasSchema.ofWire, HasSchema.toWire, le.ofWire_toWire, Except.map]
+    | .ok a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]
 
 /-- Generic `HasSchema` instance for decidable subtype refinements. -/
-instance (priority := default + 1) {α : Type} [inst : HasSchema α]
-    (p : α → Prop) [DecidablePred p] : HasSchema { x : α // p x } where
-  schema := inst.schema
-  toWire x := inst.toWire x.val
-  ofWire w := do
-    let v ← inst.ofWire w
+instance (priority := default + 1) {α : Type} [HasSchema α]
+    (p : α → Prop) [DecidablePred p] : HasSchema { x : α // p x } :=
+  HasSchema.ofPrism Subtype.val fun v ↦
     if h : p v then .ok ⟨v, h⟩
     else .error (.invalidValue "refinement predicate failed")
 
-instance (priority := default + 1) {α : Type} [inst : HasSchema α] [law : LawfulHasSchema α]
-    (p : α → Prop) [DecidablePred p] : LawfulHasSchema { x : α // p x } where
-  wf := law.wf
-  ofWire_toWire x := by
-    change (inst.ofWire (inst.toWire x.val) >>= fun v ↦
-      if h : p v then .ok ⟨v, h⟩ else .error (.invalidValue "refinement predicate failed")) =
-      .ok x
-    rw [law.ofWire_toWire]
-    simp [bind, Except.bind, x.property]
+instance (priority := default + 1) {α : Type} [HasSchema α] [LawfulHasSchema α]
+    (p : α → Prop) [DecidablePred p] : LawfulHasSchema { x : α // p x } :=
+  LawfulHasSchema.ofPrism Subtype.val _ fun x ↦ by simp [x.property]
 
 end PolyFunServer.Schema

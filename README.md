@@ -8,14 +8,17 @@ Servant-style web and session-typed protocol library in Lean 4 built on
 - `packages/polyfun-server-core` (`PolyFunServerCore`):
   - `PolyFunServer.Core`: `TokenUsage` (`borrow` / `spawn` / `consume`),
     general `IPFunctor.focus` optics (`focusSigmaLens`, `focusReindexing`,
-    `sumSigmaLens`), `TransitionSpec`, `Protocol`, zero-`FreeM` polynomial
-    effect capabilities (`SubEffect`, `HasEffect`), `Server` coalgebras,
-    `Client` aliases, and `runSession`.
+    `Lens.sigmaLens`, `Reindexing.sigmaLens`, `sumSigmaEquiv`), universe-polymorphic
+    `TransitionSpec` (`Step` / `Steps`) and `Protocol`, `SubEffect` / `HasEffect`
+    with sum and `MonadLift` instances, `Server` coalgebras over `TransitionSpec`,
+    `Client` / `ClientFamily` / `ClientIndexed` with `PolyFun` `do`-notation, and
+    `runSession` / `runSessionVal` / `runSessionIndexed` (`attachSteps`).
   - `PolyFunServer.Schema`: closed `Type 0` wire schema universe (`Scalar`,
-    `Schema` / `Fields` / `Variants`), RFC 3986 percent-encoding and base64url
-    codecs, canonical JSON codec (supporting arbitrary nested `Option`s via
-    conditional `{"some": ...}` wrapping), `HasAtom` / `HasSchema` / `Lawful*`
-    classes and instances, and round-trip soundness theorems.
+    `Schema` / `Fields` / `Variants` using `List.Pairwise`), tail-recursive
+    RFC 3986 percent-encoding, path-segment, and base64url codecs, canonical JSON
+    codec (supporting arbitrary nested `Option`s via conditional `{"some": ...}`
+    wrapping), `HasAtom` / `HasSchema` / `Lawful*` classes with `ofPrism` and
+    `ofRetraction` combinators, and round-trip soundness theorems.
 
 Planned packages:
 

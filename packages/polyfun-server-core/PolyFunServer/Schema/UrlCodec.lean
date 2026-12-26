@@ -9,17 +9,10 @@ This module defines structured decode errors together with pure RFC 3986
 percent-encoding, exact path-segment rendering/parsing, unpadded RFC 4648 §5
 base64url encoding, and `Scalar` text codecs.
 
-Core list-level helpers are exposed explicitly so `PolyFunServer.Schema.Soundness`
-proves round-trip theorems by direct structural induction.
-
-## Main definitions
-
-* `PolyFunServer.Schema.DecodeError`: structured codec failure reason.
-* `PolyFunServer.Schema.percentEncode`, `percentDecode`: RFC 3986 percent codec.
-* `PolyFunServer.Schema.renderPathSegments`, `parsePathSegments`: exact bijection
-  between `List String` and slash-delimited URL paths.
-* `PolyFunServer.Schema.base64UrlEncode`, `base64UrlDecode`: unpadded base64url.
-* `PolyFunServer.Schema.Scalar.encodeText`, `decodeText`: scalar text codecs.
+Percent-decoding, path splitting, and base64url decoding use tail-recursive
+accumulator loops so large wire payloads run in `O(1)` stack space, and
+`encodeIntText` / `splitOnChar` are exposed directly because `Init`'s
+`Int.repr` and `List.splitOn` are not exposed across `module` boundaries.
 -/
 
 @[expose] public section
@@ -71,22 +64,26 @@ def percentEncodeBytes : List UInt8 → List Char
       else
         '%' :: hexDigit (b.toNat / 16) :: hexDigit (b.toNat % 16) :: percentEncodeBytes bs
 
-/-- Percent-decode a list of characters into raw bytes. -/
-def percentDecodeChars : List Char → Except DecodeError (List UInt8)
-  | []                => .ok []
-  | '%' :: h :: l :: rest =>
+/-- Tail-recursive accumulator loop for RFC 3986 percent-decoding. -/
+def percentDecodeCharsAux : List Char → List UInt8 → Except DecodeError (List UInt8)
+  | [], acc => .ok acc.reverse
+  | '%' :: h :: l :: rest, acc =>
       match hexVal? h, hexVal? l with
       | some hv, some lv =>
-          (percentDecodeChars rest).map (UInt8.ofNat (hv * 16 + lv) :: ·)
+          percentDecodeCharsAux rest (UInt8.ofNat (hv * 16 + lv) :: acc)
       | _, _ =>
           .error (.parseError "percent-escape" (String.ofList ['%', h, l]))
-  | '%' :: rest       =>
+  | '%' :: rest, _ =>
       .error (.parseError "percent-escape" (String.ofList ('%' :: rest)))
-  | c :: rest         =>
+  | c :: rest, acc =>
       if c.toNat < 128 then
-        (percentDecodeChars rest).map (UInt8.ofNat c.toNat :: ·)
+        percentDecodeCharsAux rest (UInt8.ofNat c.toNat :: acc)
       else
-        (percentDecodeChars rest).map ((String.singleton c).toUTF8.toList ++ ·)
+        percentDecodeCharsAux rest ((String.singleton c).toUTF8.toList.reverse ++ acc)
+
+/-- Percent-decode a list of characters into raw bytes. -/
+def percentDecodeChars (cs : List Char) : Except DecodeError (List UInt8) :=
+  percentDecodeCharsAux cs []
 
 /-- RFC 3986 percent-encode a UTF-8 string. -/
 def percentEncode (s : String) : String :=
@@ -101,17 +98,19 @@ def percentDecode (s : String) : Except DecodeError String := do
 
 /-! ## Exact path-segment rendering and parsing -/
 
-/-- Split a character list on every occurrence of separator `sep`.
-Always returns at least one element (e.g., `splitOnChar '/' [] = [[]]`). -/
-def splitOnChar (sep : Char) : List Char → List (List Char)
-  | []      => [[]]
-  | c :: cs =>
+/-- Tail-recursive accumulator loop splitting a character list on `sep`. -/
+def splitOnCharAux (sep : Char) : List Char → List Char → List (List Char) → List (List Char)
+  | [], cur, acc => (cur.reverse :: acc).reverse
+  | c :: cs, cur, acc =>
       if c == sep then
-        [] :: splitOnChar sep cs
+        splitOnCharAux sep cs [] (cur.reverse :: acc)
       else
-        match splitOnChar sep cs with
-        | []      => [[c]]
-        | p :: ps => (c :: p) :: ps
+        splitOnCharAux sep cs (c :: cur) acc
+
+/-- Split a character list on every occurrence of separator `sep` in `O(n)` time
+and `O(1)` stack space. Always returns at least one element. -/
+def splitOnChar (sep : Char) (cs : List Char) : List (List Char) :=
+  splitOnCharAux sep cs [] []
 
 /-- Render a list of raw path segments into a leading-slash URL path.
 `[]` renders to `""`; any non-empty list renders to `"/" ++ seg₁ ++ ...`. -/
@@ -169,38 +168,42 @@ def base64UrlEncodeBytes : List UInt8 → List Char
       b64UrlChar (z % 64) ::
       base64UrlEncodeBytes rest
 
-/-- Decode unpadded RFC 4648 §5 base64url characters into raw bytes.
+/-- Tail-recursive accumulator loop for unpadded RFC 4648 §5 base64url decoding.
 Rejects invalid characters, lengths congruent to `1 (mod 4)`, and non-zero
 trailing padding bits. -/
-def base64UrlDecodeChars : List Char → Except DecodeError (List UInt8)
-  | [] => .ok []
-  | [_] => .error (.parseError "base64url" "invalid trailing single character")
-  | [c₀, c₁] =>
+def base64UrlDecodeCharsAux : List Char → List UInt8 → Except DecodeError (List UInt8)
+  | [], acc => .ok acc.reverse
+  | [_], _ => .error (.parseError "base64url" "invalid trailing single character")
+  | [c₀, c₁], acc =>
       match b64UrlVal? c₀, b64UrlVal? c₁ with
       | some v₀, some v₁ =>
           if v₁ % 16 == 0 then
-            .ok [UInt8.ofNat (v₀ * 4 + v₁ / 16)]
+            .ok (UInt8.ofNat (v₀ * 4 + v₁ / 16) :: acc).reverse
           else
             .error (.parseError "base64url" "non-zero padding bits")
       | _, _ => .error (.parseError "base64url" (String.ofList [c₀, c₁]))
-  | [c₀, c₁, c₂] =>
+  | [c₀, c₁, c₂], acc =>
       match b64UrlVal? c₀, b64UrlVal? c₁, b64UrlVal? c₂ with
       | some v₀, some v₁, some v₂ =>
           if v₂ % 4 == 0 then
-            .ok [UInt8.ofNat (v₀ * 4 + v₁ / 16),
-                 UInt8.ofNat ((v₁ % 16) * 16 + v₂ / 4)]
+            .ok (UInt8.ofNat ((v₁ % 16) * 16 + v₂ / 4) ::
+                 UInt8.ofNat (v₀ * 4 + v₁ / 16) :: acc).reverse
           else
             .error (.parseError "base64url" "non-zero padding bits")
       | _, _, _ => .error (.parseError "base64url" (String.ofList [c₀, c₁, c₂]))
-  | c₀ :: c₁ :: c₂ :: c₃ :: rest =>
+  | c₀ :: c₁ :: c₂ :: c₃ :: rest, acc =>
       match b64UrlVal? c₀, b64UrlVal? c₁, b64UrlVal? c₂, b64UrlVal? c₃ with
       | some v₀, some v₁, some v₂, some v₃ =>
-          (base64UrlDecodeChars rest).map fun bs ↦
-            UInt8.ofNat (v₀ * 4 + v₁ / 16) ::
-            UInt8.ofNat ((v₁ % 16) * 16 + v₂ / 4) ::
-            UInt8.ofNat ((v₂ % 4) * 64 + v₃) :: bs
+          base64UrlDecodeCharsAux rest
+            (UInt8.ofNat ((v₂ % 4) * 64 + v₃) ::
+             UInt8.ofNat ((v₁ % 16) * 16 + v₂ / 4) ::
+             UInt8.ofNat (v₀ * 4 + v₁ / 16) :: acc)
       | _, _, _, _ =>
           .error (.parseError "base64url" (String.ofList [c₀, c₁, c₂, c₃]))
+
+/-- Decode unpadded RFC 4648 §5 base64url characters into raw bytes. -/
+def base64UrlDecodeChars (cs : List Char) : Except DecodeError (List UInt8) :=
+  base64UrlDecodeCharsAux cs []
 
 /-- Encode a `ByteArray` as an unpadded base64url string. -/
 def base64UrlEncode (bs : ByteArray) : String :=
@@ -212,7 +215,8 @@ def base64UrlDecode (s : String) : Except DecodeError ByteArray :=
 
 /-! ## Scalar text codecs -/
 
-/-- Canonical decimal text encoding for integers (identical to `Int.repr`). -/
+/-- Canonical decimal text encoding for integers (identical to `Int.repr`,
+exposed directly for `module`-mode soundness proofs). -/
 def encodeIntText : Int → String
   | .ofNat m   => Nat.repr m
   | .negSucc m => "-" ++ Nat.repr (m + 1)

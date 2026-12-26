@@ -2,80 +2,97 @@ module
 
 public import PolyFun.PFunctor.Handler
 public import PolyFun.PFunctor.Handler.Free
+public import PolyFun.PFunctor.Handler.Sum
 public import PolyFun.PFunctor.Lens.Basic
 
 /-!
 # Polynomial effect capabilities without runtime `FreeM` overhead
 
-This module decouples polynomial effect signatures (`E : PFunctor`) from
-`PFunctor.FreeM` syntax trees. Servers written against `[HasEffect E m]` run
-directly in `IO` or `ReaderT Env IO` with zero free-monad tree allocation, yet
-automatically instantiate at `m := PFunctor.FreeM BigE` whenever `SubEffect E BigE`
-holds.
+This module decouples universe-polymorphic polynomial effect signatures
+(`E : PFunctor.{uA, u}`) from `PFunctor.FreeM` syntax trees. Servers written
+against `[HasEffect E m]` run directly in `IO` or `ReaderT Env IO` with zero
+free-monad tree allocation, yet automatically instantiate at
+`m := PFunctor.FreeM BigE` whenever `SubEffect E BigE` holds.
 
-## Main definitions
-
-* `PolyFunServer.Core.SubEffect`: structural lens inclusion into a sum of effects.
-* `PolyFunServer.Core.HasEffect`: monad-polymorphic capability handler for `E`.
-* `PolyFunServer.Core.perform`: invoke an operation of `E` via `[HasEffect E m]`.
-* `PolyFunServer.Core.HasEffect.ofLens`: pull back an effect capability along a lens.
+Effect capabilities compose automatically across binary sums (`HasEffect (E₁ + E₂) m`)
+and lift across `MonadLift` transformers.
 -/
 
 @[expose] public section
 
-universe v
+universe u uA uA₁ uA₂ v w
 
 namespace PolyFunServer.Core
 
 /-- Structural lens inclusion `E ⊆ F` for concrete polynomial effect sums.
 Instances recurse strictly into `F`, keeping typeclass synthesis terminating. -/
-class SubEffect (E F : PFunctor.{0, 0}) where
+class SubEffect (E : PFunctor.{uA₁, u}) (F : PFunctor.{uA₂, u}) where
   /-- Polynomial lens injecting requests of `E` into `F` and projecting answers. -/
   lens : PFunctor.Lens E F
 
-instance (priority := 100) subEffectSelf (E : PFunctor.{0, 0}) : SubEffect E E :=
+instance (priority := 100) subEffectSelf (E : PFunctor.{uA, u}) : SubEffect E E :=
   ⟨PFunctor.Lens.id E⟩
 
-instance (priority := 50) subEffectLeft {E F₁ F₂ : PFunctor.{0, 0}} [s : SubEffect E F₁] :
-    SubEffect E (F₁ + F₂) :=
+instance (priority := 50) subEffectLeft
+    {E : PFunctor.{uA, u}} {F₁ : PFunctor.{uA₁, u}} {F₂ : PFunctor.{uA₂, u}}
+    [s : SubEffect E F₁] :
+    SubEffect E (F₁ + F₂ : PFunctor.{max uA₁ uA₂, u}) :=
   ⟨PFunctor.Lens.comp PFunctor.Lens.inl s.lens⟩
 
-instance (priority := 25) subEffectRight {E F₁ F₂ : PFunctor.{0, 0}} [s : SubEffect E F₂] :
-    SubEffect E (F₁ + F₂) :=
+instance (priority := 25) subEffectRight
+    {E : PFunctor.{uA, u}} {F₁ : PFunctor.{uA₁, u}} {F₂ : PFunctor.{uA₂, u}}
+    [s : SubEffect E F₂] :
+    SubEffect E (F₁ + F₂ : PFunctor.{max uA₁ uA₂, u}) :=
   ⟨PFunctor.Lens.comp PFunctor.Lens.inr s.lens⟩
 
 /-- Monad-polymorphic capability providing a `PFunctor.Handler m E`.
 For `m := IO`, calls dispatch directly to the handler closure without building
 an intermediate `PFunctor.FreeM` tree. -/
-class HasEffect (E : PFunctor.{0, 0}) (m : Type → Type v) where
+class HasEffect (E : PFunctor.{uA, u}) (m : Type u → Type v) where
   /-- Handler implementing every operation of `E` in `m`. -/
   handler : PFunctor.Handler m E
 
 /-- Perform an operation of polynomial effect `E` using its capability in `m`. -/
 @[always_inline, inline]
-def perform (E : PFunctor.{0, 0}) {m : Type → Type v} [inst : HasEffect E m]
+def perform (E : PFunctor.{uA, u}) {m : Type u → Type v} [inst : HasEffect E m]
     (op : E.A) : m (E.B op) :=
   inst.handler op
 
 /-- Pull back a capability for `F` along a lens `l : PFunctor.Lens E F` to
 obtain a capability for `E` in any functor `m`. -/
 @[instance_reducible]
-def HasEffect.ofLens {E F : PFunctor.{0, 0}} {m : Type → Type v} [Functor m]
+def HasEffect.ofLens {E : PFunctor.{uA₁, u}} {F : PFunctor.{uA₂, u}}
+    {m : Type u → Type v} [Functor m]
     (l : PFunctor.Lens E F) [inst : HasEffect F m] : HasEffect E m where
   handler := inst.handler.comapLens l
 
 /-- Any structural sub-effect `E ⊆ BigE` is automatically handled inside
 `PFunctor.FreeM BigE` by lifting along its lens. -/
-instance hasEffectFreeM {E BigE : PFunctor.{0, 0}} [sub : SubEffect E BigE] :
+instance hasEffectFreeM {E : PFunctor.{uA₁, u}} {BigE : PFunctor.{uA₂, u}}
+    [sub : SubEffect E BigE] :
     HasEffect E (PFunctor.FreeM BigE) where
   handler := PFunctor.Handler.ofLens sub.lens
 
 /-- Change the target monad of an effect capability along a natural map. -/
 @[instance_reducible]
-def HasEffect.mapTarget {E : PFunctor.{0, 0}}
-    {m : Type → Type v} {n : Type → Type v}
-    (transform : ∀ {α : Type}, m α → n α)
+def HasEffect.mapTarget {E : PFunctor.{uA, u}}
+    {m : Type u → Type v} {n : Type u → Type w}
+    (transform : ∀ {α : Type u}, m α → n α)
     [inst : HasEffect E m] : HasEffect E n where
   handler := inst.handler.mapTarget transform
+
+/-- Automatically handle a sum of effects `E₁ + E₂` when each summand has a
+capability in `m`, delegating to `PFunctor.Handler.sum`. -/
+instance hasEffectSum {E₁ : PFunctor.{uA₁, u}} {E₂ : PFunctor.{uA₂, u}}
+    {m : Type u → Type v} [h₁ : HasEffect E₁ m] [h₂ : HasEffect E₂ m] :
+    HasEffect (E₁ + E₂ : PFunctor.{max uA₁ uA₂, u}) m where
+  handler := h₁.handler + h₂.handler
+
+/-- Automatically lift an effect capability along any `MonadLift m n` transformer
+(such as `ReaderT Env m`, `StateT σ m`, or `ExceptT ε m`). -/
+instance (priority := low) hasEffectMonadLift {E : PFunctor.{uA, u}}
+    {m : Type u → Type v} {n : Type u → Type w}
+    [MonadLift m n] [h : HasEffect E m] : HasEffect E n where
+  handler := h.handler.mapTarget fun x ↦ monadLift x
 
 end PolyFunServer.Core

@@ -5,9 +5,10 @@ import PolyFunServer.Core
 
 Constructs a 2FA + transfer workflow by composing two independent
 `TransitionSpec`s via `TransitionSpec.focus` (delegating to `IPFunctor.focus`)
-and `TransitionSpec.sum`, lifting servers via `Server.focus` / `Server.sum`,
-lifting a standalone client via `IPFunctor.IFreeM.reindex` with
-`IPFunctor.focusReindexing`, and checking `runSessionId_reachable`.
+and `TransitionSpec.sum`, typing sub-protocol handlers directly as `Server spec m`,
+lifting servers via `Server.focus` / `Server.sum` / `Server.comapReindexing`,
+lifting a standalone client via `IPFunctor.IFreeM.reindex`, and checking
+`runSession_attachSteps`, `runSessionId_reachable`, and `IFreeM.toSigmaFreeM_reindex`.
 -/
 
 namespace PolyFunServerCoreTest.Core.BranchingSession
@@ -167,16 +168,16 @@ def appProtocol : Protocol AppState where
         | execute => cases hu
         | cancel => cases hu
 
-/-- Standalone handler for `authSpec` (knows nothing about `AppState`). -/
-def authHandler : PFunctor.Handler Id authSpec.toIPFunctor.sigmaPFunctor where
+/-- Standalone handler typed directly as `Server authSpec Id`. -/
+def authHandler : Server authSpec Id where
   toFun
     | ⟨.anon, .login "alice"⟩ => some 42
     | ⟨.anon, .login _⟩ => none
     | ⟨.mfaPending _ _, .verifyOtp "123456"⟩ => true
     | ⟨.mfaPending _ _, .verifyOtp _⟩ => false
 
-/-- Standalone handler for `transferSpec` (knows nothing about `AppState`). -/
-def transferHandler : PFunctor.Handler Id transferSpec.toIPFunctor.sigmaPFunctor where
+/-- Standalone handler typed directly as `Server transferSpec Id`. -/
+def transferHandler : Server transferSpec Id where
   toFun
     | ⟨(_, .idle), .status⟩ => "idle"
     | ⟨(_, .draft id), .status⟩ => s!"draft:{id}"
@@ -187,7 +188,7 @@ def transferHandler : PFunctor.Handler Id transferSpec.toIPFunctor.sigmaPFunctor
     | ⟨(_, .draft _), .cancel⟩ => ()
 
 /-- Lifted global server assembled via `Server.sum` and `Server.focus`. -/
-def appServer : Server appProtocol Id :=
+def appServer : appProtocol.Server Id :=
   Server.sum
     (Server.focus previewAuth updateAuth authHandler)
     (Server.focus previewTransfer updateTransfer transferHandler)
@@ -221,12 +222,21 @@ def fullFlow : Client appProtocol (.unauthed .anon) String :=
 
 #guard (runSession appServer fullFlow).1 == .active 42 (.done 7 true)
 #guard (runSession appServer fullFlow).2 == "executed:7"
+#guard Id.run (runSessionVal appServer fullFlow) == "executed:7"
 
 /-- Reachability of the final state holds automatically via `runSessionId_reachable`. -/
 theorem fullFlow_reachable : appProtocol.Reachable (runSession appServer fullFlow).1 :=
   runSessionId_reachable appServer fullFlow .init
 
-/-- Standalone test of `IPFunctor.focusReindexing` + `IFreeM.reindex` over `transferSpec`. -/
+/-- `runSession_attachSteps` produces step-proof witnesses matching `runSession`. -/
+theorem fullFlow_attachSteps_eq :
+    (fun res : Σ s', PLift (appProtocol.toTransitionSpec.Steps (.unauthed .anon) s') × String ↦
+        (⟨res.1, res.2.2⟩ : Σ _ : AppState, String)) <$>
+      runSession appServer (ClientFamily.attachSteps fullFlow) =
+    runSession appServer fullFlow :=
+  runSession_attachSteps appServer fullFlow
+
+/-- Standalone reindexing embedding `transferSpec` into its focused view. -/
 def transferFocusReindex :
     IPFunctor.Reindexing transferSpec.toIPFunctor
       (transferSpec.toIPFunctor.focus previewTransfer updateTransfer)
@@ -248,12 +258,29 @@ def liftedTransferClient :
   IPFunctor.IFreeM.reindex transferFocusReindex (X := fun _ ↦ String) (fun _ s ↦ s)
     (s := (42, .idle)) standaloneTransferClient
 
-def focusedTransferServer :
-    PFunctor.Handler Id
-      (transferSpec.toIPFunctor.focus previewTransfer updateTransfer).sigmaPFunctor :=
+def focusedTransferServer : Server (transferSpec.focus previewTransfer updateTransfer) Id :=
   Server.focus previewTransfer updateTransfer transferHandler
+
+/-- Pulling the focused server back via `Server.comapReindexing` matches `transferHandler`. -/
+def roundtrippedTransferServer : Server transferSpec Id :=
+  Server.comapReindexing transferFocusReindex focusedTransferServer
 
 #guard Id.run (liftedTransferClient.mapM (fun s r ↦ focusedTransferServer ⟨s, r⟩)
   (fun s x ↦ (s, x))) == (.active 42 (.done 9 false), "cancelled:9")
+
+#guard Id.run (standaloneTransferClient.mapM (fun s r ↦ roundtrippedTransferServer ⟨s, r⟩)
+  (fun s x ↦ (s, x))) == ((42, .done 9 false), "cancelled:9")
+
+/-- Verify `IFreeM.toSigmaFreeM_reindex` commutes with `transferFocusReindex`. -/
+theorem liftedTransfer_sigma_eq :
+    IPFunctor.IFreeM.toSigmaFreeM (transferSpec.toIPFunctor.focus previewTransfer updateTransfer)
+      liftedTransferClient =
+    PFunctor.FreeM.map
+      (fun p : Σ _ : UserId × FlowPhase, String ↦
+        (⟨AppState.active p.1.1 p.1.2, p.2⟩ : Σ _ : AppState, String))
+      ((IPFunctor.IFreeM.toSigmaFreeM transferSpec.toIPFunctor standaloneTransferClient).mapLens
+        transferFocusReindex.sigmaLens) :=
+  IPFunctor.IFreeM.toSigmaFreeM_reindex transferFocusReindex
+    (Y := fun _ ↦ String) (fun _ s ↦ s) standaloneTransferClient
 
 end PolyFunServerCoreTest.Core.BranchingSession

@@ -8,7 +8,7 @@ public import PolyFunServer.Schema.UrlCodec
 # Canonical JSON codec for closed wire schemas
 
 This module encodes and decodes `Scalar` and `Schema` values to and from
-`Lean.Json`.
+`Lean.Json`, reusing `Init`'s `Array.map` and `Array.mapM`.
 
 Key encoding invariants:
 
@@ -21,15 +21,8 @@ Key encoding invariants:
   or `Option Unit`), `some v` wraps as `{"some": inner.encodeJson v}` so
   `none` and `some none` never collide.
 * `.record fields` inserts fields right-to-left into `Std.TreeMap.Raw` so
-  lookup lemmas in `Soundness.lean` follow directly from `WF` + `get?_insert`.
+  lookup lemmas in `Soundness.lean` follow directly from `WF` + `getElem?_insert`.
 * `.tagged variants` encodes as `{"tag": "<tag>", "value": <payload>}`.
-
-## Main definitions
-
-* `PolyFunServer.Schema.Scalar.encodeJson`, `decodeJson`
-* `PolyFunServer.Schema.Schema.encodeJson`, `decodeJson`
-* `PolyFunServer.Schema.Fields.encodeJsonMap`, `decodeJsonMap`
-* `PolyFunServer.Schema.Variants.encodeJson`, `decodeJsonTag`
 -/
 
 @[expose] public section
@@ -38,14 +31,22 @@ namespace PolyFunServer.Schema
 
 open Lean
 
+/-- Construct the underlying map for a single-entry JSON object `{(k, v)}`. -/
+abbrev singleObjMap (k : String) (v : Json) : Std.TreeMap.Raw String Json compare :=
+  (Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert k v
+
+/-- Construct the underlying map for a two-entry JSON object `{(k₁, v₁), (k₂, v₂)}`. -/
+abbrev pairObjMap (k₁ : String) (v₁ : Json) (k₂ : String) (v₂ : Json) :
+    Std.TreeMap.Raw String Json compare :=
+  ((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert k₂ v₂).insert k₁ v₁
+
 /-- Construct a single-entry JSON object `{(k, v)}`. -/
 def mkSingleObj (k : String) (v : Json) : Json :=
-  Json.obj ((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare).insert k v)
+  Json.obj (singleObjMap k v)
 
 /-- Construct a two-entry JSON object `{(k₁, v₁), (k₂, v₂)}`. -/
 def mkPairObj (k₁ : String) (v₁ : Json) (k₂ : String) (v₂ : Json) : Json :=
-  Json.obj (((Std.TreeMap.Raw.empty : Std.TreeMap.Raw String Json compare)
-    |>.insert k₂ v₂).insert k₁ v₁)
+  Json.obj (pairObjMap k₁ v₁ k₂ v₂)
 
 /-- Encode a scalar value as canonical `Lean.Json`. -/
 def Scalar.encodeJson : (s : Scalar) → s.Denote → Json
@@ -79,15 +80,6 @@ def Scalar.decodeJson : (s : Scalar) → Json → Except DecodeError s.Denote
   | .bytes,  Json.str s => base64UrlDecode s
   | .bytes,  j          => .error (.parseError "base64url string" j.compress)
 
-/-- Decode a list of JSON elements sequentially using `f`. -/
-def decodeJsonList {α : Type} (f : Json → Except DecodeError α) :
-    List Json → Except DecodeError (List α)
-  | []      => .ok []
-  | j :: js => do
-      let x ← f j
-      let xs ← decodeJsonList f js
-      pure (x :: xs)
-
 mutual
   /-- Encode a structured wire value as canonical `Lean.Json`. -/
   def Schema.encodeJson : (s : Schema) → s.Denote → Json
@@ -98,7 +90,7 @@ mutual
           mkSingleObj "some" (inner.encodeJson v)
         else
           inner.encodeJson v
-    | .array elem,     xs      => Json.arr (xs.toList.map elem.encodeJson).toArray
+    | .array elem,     xs      => Json.arr (xs.map elem.encodeJson)
     | .record fields,  v       => Json.obj (fields.encodeJsonMap v)
     | .tagged vars,    v       => vars.encodeJson v
     | .named _ _ body, v       => body.encodeJson v
@@ -131,8 +123,7 @@ mutual
           | _ => .error (.parseError "wrapped option object" j.compress)
         else
           (inner.decodeJson j).map some
-    | .array elem,     Json.arr xs =>
-        (decodeJsonList elem.decodeJson xs.toList).map List.toArray
+    | .array elem,     Json.arr xs => xs.mapM elem.decodeJson
     | .array _,        j           => .error (.parseError "array" j.compress)
     | .record fields,  Json.obj m  => fields.decodeJsonMap m
     | .record _,       j           => .error (.parseError "object" j.compress)

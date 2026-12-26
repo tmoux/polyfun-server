@@ -17,13 +17,9 @@ schemas whose canonical JSON encoding can emit `null` so `JsonCodec` wraps
 `some` values as `{"some": ...}` only when required for round-trip
 injectivity.
 
-## Main definitions
-
-* `PolyFunServer.Schema.Schema`, `Fields`, `Variants`: closed wire universe.
-* `PolyFunServer.Schema.Schema.Denote`: structural `Type 0` denotation.
-* `PolyFunServer.Schema.Schema.decEq`: computable decidable equality.
-* `PolyFunServer.Schema.Schema.canBeNull`: nullability predicate for JSON.
-* `PolyFunServer.Schema.Schema.WF`: decidable well-formedness check.
+`Schema.WF` reuses `Init`'s `List.Pairwise (· ≠ ·)` and captures the exact
+minimal invariant required for lossless JSON round-tripping: unique field names
+within each record and unique tags within each tagged union.
 -/
 
 @[expose] public section
@@ -63,17 +59,6 @@ mutual
     | cons (tag : String) (doc : Option String := none) (payload : Schema) (rest : Variants)
     deriving DecidableEq, Repr
 end
-
-/-- Returns `true` iff no element appears more than once in `xs`. -/
-def allDistinct : List String → Bool
-  | []      => true
-  | x :: xs => !(xs.contains x) && allDistinct xs
-
-@[simp] theorem allDistinct_nil : allDistinct [] = true := rfl
-
-theorem allDistinct_cons {x : String} {xs : List String} :
-    allDistinct (x :: xs) = true ↔ x ∉ xs ∧ allDistinct xs = true := by
-  simp [allDistinct]
 
 mutual
   /-- Structural denotation of a `Schema` into `Type 0`. -/
@@ -141,11 +126,6 @@ def Variants.tags : Variants → List String
   | .nil            => []
   | .cons tag _ _ r => tag :: r.tags
 
-/-- Returns `true` iff a tagged union spine has no variants. -/
-def Variants.isEmpty : Variants → Bool
-  | .nil        => true
-  | .cons ..    => false
-
 /-- Returns `true` iff `s`'s canonical JSON encoding can emit `Lean.Json.null`.
 Used by `JsonCodec` so `.option inner` wraps `some` values in `{"some": ...}`
 only when `inner.canBeNull = true`, keeping ordinary optional fields as bare
@@ -160,26 +140,26 @@ def Schema.canBeNull : Schema → Bool
   | .named _ _ body => body.canBeNull
 
 mutual
-  /-- Decidable well-formedness check for wire schemas. Requires non-empty
-  unique record field names, non-empty unique variant tags in non-empty tagged
-  unions, and non-empty `.named` identifiers. Nested `.option`s are allowed. -/
+  /-- Decidable well-formedness check capturing the exact minimal invariant
+  needed for lossless JSON round-tripping: pairwise distinct record field names
+  and pairwise distinct tagged union discriminators. -/
   def Schema.WF : Schema → Bool
     | .scalar _       => true
     | .option inner   => inner.WF
     | .array elem     => elem.WF
-    | .record fields  => allDistinct fields.names && fields.WF
-    | .tagged vars    => !vars.isEmpty && allDistinct vars.tags && vars.WF
-    | .named name _ b => !name.isEmpty && b.WF
+    | .record fields  => decide (fields.names.Pairwise (· ≠ ·)) && fields.WF
+    | .tagged vars    => decide (vars.tags.Pairwise (· ≠ ·)) && vars.WF
+    | .named _ _ body => body.WF
 
   /-- Decidable well-formedness check for record field spines. -/
   def Fields.WF : Fields → Bool
-    | .nil             => true
-    | .cons name _ f r => !name.isEmpty && f.WF && r.WF
+    | .nil          => true
+    | .cons _ _ f r => f.WF && r.WF
 
   /-- Decidable well-formedness check for union variant spines. -/
   def Variants.WF : Variants → Bool
-    | .nil            => true
-    | .cons tag _ p r => !tag.isEmpty && p.WF && r.WF
+    | .nil          => true
+    | .cons _ _ p r => p.WF && r.WF
 end
 
 end PolyFunServer.Schema
