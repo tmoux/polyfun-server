@@ -5,6 +5,7 @@ public import PolyFunServer.Api.Error
 public import PolyFunServer.Api.Response
 public import PolyFunServer.Api.Spec
 public import PolyFunServer.Api.Compile
+public import PolyFunServer.Api.Group
 public import PolyFunServer.Api.Route
 public import PolyFunServer.Api.Middleware
 public import PolyFunServer.Api.Soundness

@@ -613,4 +613,153 @@ theorem focus_usage_preserved (ps : SessionState)
         (focusLensEquivWitness.toLens.toFunA ps req) :=
   getOwnedEndpoint.focus_usage_eq previewActive updateActive ps req
 
+/-! ## `.spawn` transitions, `ServerWithCtxT`, `deriving ApiGroup`, and dependent `StateGuards` -/
+
+/-- Dependent-field inductive exercising `Sigma` generation in `deriving StateGuards`. -/
+inductive DepCtorState where
+  | idle
+  | bounded (limit : Nat) (current : Fin limit)
+  deriving StateGuards
+
+example : DepCtorState.boundedGuard.check (.bounded 5 ⟨2, by omega⟩) =
+    some ⟨5, ⟨2, by omega⟩⟩ := rfl
+example : DepCtorState.boundedGuard.check .idle = none := rfl
+
+-- `.spawn` / `.spawnOnOk` combinators and automatic `NeverBorrow` / `BorrowStays` / `Lawful`.
+abbrev spawnEp : Endpoint SessionState :=
+  "export" :> "begin" :> Post Nat SessionState.activeGuard
+    |>.spawn fun uid _ ↦ .active uid
+
+abbrev spawnOnOkEp : Endpoint SessionState :=
+  "token" :> "fork" :> Post (Except ItemErr Nat) SessionState.activeGuard
+    |>.spawnOnOk fun uid _ ↦ .active uid
+
+example : spawnEp.NeverBorrow := inferInstance
+example : spawnEp.BorrowStays := inferInstance
+example : spawnEp.Lawful := inferInstance
+example : spawnOnOkEp.NeverBorrow := inferInstance
+example : spawnOnOkEp.BorrowStays := inferInstance
+example : spawnOnOkEp.Lawful := inferInstance
+example : (spawnEp.focus (fun s : SessionState ↦ some s) (fun _ s' ↦ s')).BorrowStays :=
+  inferInstance
+
+-- `ServerWithCtxT` receives ambient context and agrees with `WithCtx.ignoring` when ignored.
+def ctxHandlers : statelessApi.ServerWithCtxT String Id :=
+  ⟨fun tag ↦ (⟨tag⟩ : PlainText),
+   fun _ _ _ ↦ [],
+   fun _ id _ ↦ ⟨id, .error .notFound⟩,
+   fun _ _ _ ↦ .error .conflict,
+   fun _ _ ↦ ()⟩
+
+example : ctxHandlers.toHandler ⟨"v1", ⟨PUnit.unit, .inl ⟨⟨PUnit.unit, rfl⟩, ()⟩⟩⟩ =
+    (⟨"v1"⟩ : PlainText) := rfl
+
+example (req : (WithCtx String statelessApi.toTransitionSpec.toIPFunctor.sigmaPFunctor).A) :
+    (ApiSpec.ServerT.withIgnoredCtx (Ctx := String) statelessHandlers).toHandler req =
+      WithCtx.ignoring String (ApiSpec.ServerT.toServer statelessHandlers) req :=
+  ApiSpec.ServerWithCtxT.toHandler_withIgnoredCtx statelessHandlers req
+
+-- `deriving ApiGroup`: flat, nested, `PrefixedPath`, and `Focused.guardBorrow`.
+/-- Flat stateless route group. -/
+structure HealthGroup where
+  /-- Health endpoint. -/
+  health : Endpoint := healthEp
+  /-- Item list endpoint. -/
+  list : Endpoint := listItemsEp
+  deriving ApiGroup
+
+/-- Nested stateless route group demonstrating named client & server projection. -/
+structure NestedStatelessGroup where
+  /-- Prefix-mounted health/list sub-group. -/
+  v1 : PrefixedPath HealthGroup := ⟨["v1"], {}⟩
+  /-- Item delete endpoint. -/
+  delete : Endpoint := deleteItemEp
+  deriving ApiGroup
+
+def nestedRoutes : NestedStatelessGroup := {}
+
+def nestedSrv : ApiGroup.Server Id nestedRoutes :=
+  { v1 := { health := (⟨"ok"⟩ : PlainText), list := fun _ _ ↦ [⟨1, "a"⟩] }
+    delete := fun _ ↦ () }
+
+def nestedClient : ApiGroup.Client Id ClientError nestedRoutes :=
+  ApiGroup.toClient nestedRoutes
+    ((httpClient (HasApiSpec.toApiSpec nestedRoutes)).apply
+      ((httpServer (HasApiSpec.toApiSpec nestedRoutes)).apply
+        (ApiGroup.toPFunctorHandler nestedSrv)))
+
+example : nestedClient.v1.health = .ok ⟨"ok"⟩ := rfl
+example : nestedClient.delete 3 = .ok () := rfl
+
+/-- Stateful inner route group focused under `activeGuard` with flat projection. -/
+structure ActiveItemGroup where
+  /-- List owned items. -/
+  list : Endpoint Nat := ownedItemListEp
+  /-- Read one owned item. -/
+  read : Endpoint Nat := Capture "id" Nat :> ownedItemReadEp
+  deriving ApiGroup
+
+/-- Outer stateful route group mixing plain endpoints and `Focused.guardBorrow`. -/
+structure OuterStatefulGroup where
+  /-- Start auth flow. -/
+  spawn : Endpoint SessionState := spawnEp
+  /-- Active-only item routes. -/
+  items : Focused Nat Nat SessionState SessionState ActiveItemGroup :=
+    Focused.guardBorrow (StateGuard.ofPrism previewActive) {}
+  deriving ApiGroup
+
+def outerRoutes : OuterStatefulGroup := {}
+
+def outerSrv : ApiGroup.Server Id outerRoutes :=
+  { spawn := fun _uid ↦ (99 : Nat)
+    items := { list := fun uid ↦ [⟨⟨uid, 1, "x"⟩, rfl⟩]
+               read := fun _ _ ↦ none } }
+
+example : (HasApiSpec.toApiSpec outerRoutes).BorrowStays := by
+  dsimp only [HasApiSpec.toApiSpec, OuterStatefulGroup.toApiSpec, Focused.guardBorrow,
+    ActiveItemGroup.toApiSpec, outerRoutes]
+  api_borrow_stays
+
+-- Regression tests from M4 adversarial review:
+-- 1. Empty `Type 1` and 1-field `deriving ApiGroup` (both `Endpoint` and wrapped nested group).
+/-- Empty route group in `Type 1`. -/
+structure EmptyGroup : Type 1 where
+  deriving ApiGroup
+
+/-- Single-field route group. -/
+structure OneFieldGroup where
+  /-- Single endpoint. -/
+  only : Endpoint := healthEp
+  deriving ApiGroup
+
+/-- Single-field wrapper route group. -/
+structure OneNestedGroup where
+  /-- Prefixed single-field group. -/
+  inner : PrefixedPath OneFieldGroup := ⟨["v1"], {}⟩
+  deriving ApiGroup
+
+-- 2. Dependent `StateGuards` when inductive parameter is named `a0`.
+inductive DepWithParam (a0 : Type) (s : Nat) where
+  | c (n : Nat) (i : Fin n) (x : a0) (y : Fin s)
+  deriving StateGuards
+
+example : (DepWithParam.cGuard (a0 := String) (s := 3)).check
+    (.c 2 ⟨1, by omega⟩ "hi" ⟨0, by omega⟩) =
+    some ⟨2, ⟨⟨1, by omega⟩, ⟨"hi", ⟨0, by omega⟩⟩⟩⟩ := rfl
+
+-- 3. `ApiGroup.toServer`, `ApiGroup.ServerWithCtx`, `ApiGroup.toHandlerWithCtx`, and
+--    `ApiSpec.NeverBorrow.prefixPath`.
+def healthCtxSrv : ApiGroup.ServerWithCtx String Id ({} : HealthGroup) :=
+  { health := fun tag ↦ (⟨tag⟩ : PlainText)
+    list := fun _ _ _ ↦ [] }
+
+example : (ApiGroup.toHandlerWithCtx healthCtxSrv)
+    ⟨"ctx", ⟨PUnit.unit, .inl ⟨⟨PUnit.unit, rfl⟩, ()⟩⟩⟩ = (⟨"ctx"⟩ : PlainText) := rfl
+
+example : (ApiGroup.toServer outerSrv) ⟨.active 7,
+    .inl ⟨⟨(7 : Nat), rfl⟩, ()⟩⟩ = (99 : Nat) := rfl
+
+example : ((ApiSpec.endpoint spawnEp).prefixPath ["v1", "api"]).NeverBorrow := inferInstance
+
 end PolyFunServer.ApiTest.Basic
+

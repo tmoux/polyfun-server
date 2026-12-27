@@ -13,7 +13,9 @@ Bridges the declarative `ApiSpec S_in S_out` DSL directly to `PolyFunServer.Core
   and `BorrowStays` proof into a `PolyFunServer.Core.Protocol S`.
 * `ApiSpec.toPFunctor`: extracts the plain `PFunctor` of a stateless `ApiSpec PUnit PUnit`.
 * `ApiSpec.ServerT` / `ServerT.toServer` / `ServerT.hoist`: ergonomic curried handler
-  type for implementing an `ApiSpec` without manual `Sum` or guard-proof boilerplate.
+  type built via `ApiSpec.MapAlt`.
+* `ApiSpec.ServerWithCtxT` / `ServerWithCtxT.toHandler` / `ServerWithCtxT.hoist`:
+  curried handler type receiving an ambient caller context.
 * `ApiSpec.ClientT` / `ApiSpec.toClient`: matching curried client functions derived
   from a stateless `ApiSpec PUnit PUnit`.
 * `ApiSpec.describe`: static introspection table of routes and response schemas.
@@ -89,19 +91,7 @@ def toPFunctor (api : ApiSpec PUnit PUnit) : PFunctor.{0, 0} where
 
 end ApiSpec
 
-/-! ## Ergonomic server handler types (`ServerT`) and stateless clients (`ClientT`) -/
-
-/-- Pairing wrapper for combining endpoint handlers or client functions with `:<|>`. -/
-structure HandlerAlt (α : Type u) (β : Type v) where
-  /-- Left alternative. -/
-  left : α
-  /-- Right alternative. -/
-  right : β
-
-/-- Low-priority `ApiAlt` instance allowing `:<|>` to combine handlers and clients
-via `HandlerAlt` without competing with `Endpoint` / `ApiSpec` route alternation. -/
-instance (priority := low) {α : Type u} {β : Type v} : ApiAlt α β (HandlerAlt α β) where
-  combine := HandlerAlt.mk
+/-! ## Ergonomic server handler types (`ServerT`, `ServerWithCtxT`) and clients (`ClientT`) -/
 
 namespace Endpoint
 
@@ -132,6 +122,12 @@ entirely when `parts` contains only static literal segments. -/
   match hg : ep.guard with
   | .pred _ => ParamHandlerT m ep.parts (ep.Resp (hg ▸ PUnit.unit))
   | .prism C _ => (c : C) → ParamHandlerT m ep.parts (ep.Resp (hg ▸ c))
+
+/-- Ergonomic handler type receiving an ambient context value `ctx : Ctx` before the endpoint's
+guard context and parameters. -/
+@[reducible] def HandlerWithCtxT {S_in S_out : Type} (Ctx : Type) (m : Type → Type v)
+    (ep : Endpoint S_in S_out) : Type v :=
+  Ctx → ep.HandlerT m
 
 /-- Invoke a curried `ParamHandlerT` on any `p : RequestSpec.Params parts`. -/
 def invokeParam {m : Type → Type v} :
@@ -244,6 +240,20 @@ theorem invokeGuard_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type �
   | { guard := .pred _, .. }, _, PUnit.unit, p => invokeParam_mkParam _ p
   | { guard := .prism _ _, .. }, _, _, p => invokeParam_mkParam _ p
 
+/-- Convert an endpoint's context-aware `HandlerWithCtxT Ctx m ep` into a `PFunctor.Handler`
+over `WithCtx Ctx ep.toTransitionSpec.toIPFunctor.sigmaPFunctor`. -/
+@[simps]
+def HandlerWithCtxT.toHandler {S_in S_out Ctx : Type} {m : Type → Type v}
+    {ep : Endpoint S_in S_out} (h : ep.HandlerWithCtxT Ctx m) :
+    Handler m (WithCtx Ctx ep.toTransitionSpec.toIPFunctor.sigmaPFunctor) where
+  toFun req := invokeGuard (h req.1) req.2.2.1.val req.2.2.2
+
+/-- Change the monad of a context-aware endpoint handler along a natural transformation `f`. -/
+def HandlerWithCtxT.hoist {S_in S_out Ctx : Type} {m : Type → Type v} {n : Type → Type w}
+    (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out}
+    (h : ep.HandlerWithCtxT Ctx m) : ep.HandlerWithCtxT Ctx n :=
+  fun ctx ↦ HandlerT.hoist @f (h ctx)
+
 /-- Curried client function type for a stateless endpoint (`Endpoint PUnit PUnit`). -/
 @[reducible] def ClientT (m : Type → Type v) (err : Type)
     (ep : Endpoint PUnit PUnit) : Type v :=
@@ -264,12 +274,14 @@ end Endpoint
 
 namespace ApiSpec
 
-/-- Ergonomic handler type mirroring the structure of an `ApiSpec`. -/
-@[reducible] def ServerT {S_in S_out : Type} (m : Type → Type v) :
-    ApiSpec S_in S_out → Type v
-  | .empty => PUnit
-  | .endpoint ep => ep.HandlerT m
-  | .alt l r => HandlerAlt (ServerT m l) (ServerT m r)
+/-- Ergonomic handler type mirroring the structure of an `ApiSpec`, built via `ApiSpec.MapAlt`. -/
+abbrev ServerT {S_in S_out : Type} (m : Type → Type v) (api : ApiSpec S_in S_out) : Type v :=
+  api.MapAlt (Endpoint.HandlerT m)
+
+/-- Ergonomic context-aware handler type receiving `ctx : Ctx` on every endpoint. -/
+abbrev ServerWithCtxT {S_in S_out : Type} (Ctx : Type) (m : Type → Type v)
+    (api : ApiSpec S_in S_out) : Type v :=
+  api.MapAlt (Endpoint.HandlerWithCtxT Ctx m)
 
 /-- Compile a `ServerT m api` into a `PolyFunServer.Core.Server`. -/
 def ServerT.toServer {S_in S_out : Type} {m : Type → Type v} :
@@ -287,12 +299,58 @@ def ServerT.toPFunctorHandler {m : Type → Type v} {api : ApiSpec PUnit PUnit}
     (h : api.ServerT m) : Handler m api.toPFunctor where
   toFun req := ServerT.toServer h ⟨PUnit.unit, req⟩
 
+/-- Lift a plain `ServerT m api` into a `ServerWithCtxT Ctx m api` that ignores `ctx`. -/
+def ServerT.withIgnoredCtx {S_in S_out Ctx : Type} {m : Type → Type v} :
+    {api : ApiSpec S_in S_out} → api.ServerT m → api.ServerWithCtxT Ctx m
+  | .empty, _ => PUnit.unit
+  | .endpoint _, h => fun _ ↦ h
+  | .alt _ _, ⟨hl, hr⟩ => ⟨ServerT.withIgnoredCtx hl, ServerT.withIgnoredCtx hr⟩
+
+/-- Compile a `ServerWithCtxT Ctx m api` into a `PFunctor.Handler` over
+`WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor`. -/
+def ServerWithCtxT.toHandler {S_in S_out Ctx : Type} {m : Type → Type v} :
+    {api : ApiSpec S_in S_out} → api.ServerWithCtxT Ctx m →
+      Handler m (WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor)
+  | .empty, _ => ⟨fun req ↦ nomatch req.2.2⟩
+  | .endpoint _, h => Endpoint.HandlerWithCtxT.toHandler h
+  | .alt _ _, ⟨hl, hr⟩ =>
+    ⟨fun
+      | ⟨ctx, ⟨s, .inl a⟩⟩ => ServerWithCtxT.toHandler hl ⟨ctx, ⟨s, a⟩⟩
+      | ⟨ctx, ⟨s, .inr b⟩⟩ => ServerWithCtxT.toHandler hr ⟨ctx, ⟨s, b⟩⟩⟩
+
+/-- `ServerT.withIgnoredCtx` compiled via `ServerWithCtxT.toHandler` agrees pointwise with
+`WithCtx.ignoring` on `ServerT.toServer`. -/
+theorem ServerWithCtxT.toHandler_withIgnoredCtx {S_in S_out Ctx : Type} {m : Type → Type v}
+    [Functor m] [LawfulFunctor m] :
+    ∀ {api : ApiSpec S_in S_out} (h : api.ServerT m)
+      (req : (WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor).A),
+      ServerWithCtxT.toHandler (ServerT.withIgnoredCtx (Ctx := Ctx) h) req =
+        WithCtx.ignoring Ctx (ServerT.toServer h) req
+  | .empty, _, ⟨_, ⟨_, e⟩⟩ => nomatch e
+  | .endpoint _, _, _ => by
+    simp only [ServerWithCtxT.toHandler, ServerT.withIgnoredCtx,
+      ServerT.toServer, WithCtx.ignoring, WithCtx.forget,
+      Endpoint.HandlerWithCtxT.toHandler, Endpoint.HandlerT.toServer]
+    exact (id_map _).symm
+  | .alt _ _, ⟨hl, _⟩, ⟨ctx, ⟨s, .inl a⟩⟩ =>
+    toHandler_withIgnoredCtx hl ⟨ctx, ⟨s, a⟩⟩
+  | .alt _ _, ⟨_, hr⟩, ⟨ctx, ⟨s, .inr b⟩⟩ =>
+    toHandler_withIgnoredCtx hr ⟨ctx, ⟨s, b⟩⟩
+
 /-- Hoist a `ServerT m api` across a monad morphism `∀ {α}, m α → n α`. -/
 def ServerT.hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
     (f : ∀ {α}, m α → n α) : {api : ApiSpec S_in S_out} → api.ServerT m → api.ServerT n
   | .empty, _ => PUnit.unit
   | .endpoint _, h => Endpoint.HandlerT.hoist @f h
   | .alt _ _, ⟨hl, hr⟩ => ⟨ServerT.hoist @f hl, ServerT.hoist @f hr⟩
+
+/-- Hoist a `ServerWithCtxT Ctx m api` across a monad morphism `∀ {α}, m α → n α`. -/
+def ServerWithCtxT.hoist {S_in S_out Ctx : Type} {m : Type → Type v} {n : Type → Type w}
+    (f : ∀ {α}, m α → n α) :
+    {api : ApiSpec S_in S_out} → api.ServerWithCtxT Ctx m → api.ServerWithCtxT Ctx n
+  | .empty, _ => PUnit.unit
+  | .endpoint _, h => Endpoint.HandlerWithCtxT.hoist @f h
+  | .alt _ _, ⟨hl, hr⟩ => ⟨ServerWithCtxT.hoist @f hl, ServerWithCtxT.hoist @f hr⟩
 
 theorem ServerT.toServer_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
     (f : ∀ {α}, m α → n α) :
@@ -304,11 +362,20 @@ theorem ServerT.toServer_hoist {S_in S_out : Type} {m : Type → Type v} {n : Ty
   | .alt _ _, ⟨hl, _⟩, ⟨s, .inl a⟩ => toServer_hoist @f hl ⟨s, a⟩
   | .alt _ _, ⟨_, hr⟩, ⟨s, .inr b⟩ => toServer_hoist @f hr ⟨s, b⟩
 
+theorem ServerWithCtxT.toHandler_hoist {S_in S_out Ctx : Type}
+    {m : Type → Type v} {n : Type → Type w} (f : ∀ {α}, m α → n α) :
+    ∀ {api : ApiSpec S_in S_out} (h : api.ServerWithCtxT Ctx m)
+      (req : (WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor).A),
+      ServerWithCtxT.toHandler (ServerWithCtxT.hoist @f h) req =
+        f (ServerWithCtxT.toHandler h req)
+  | .empty, _, ⟨_, ⟨_, e⟩⟩ => nomatch e
+  | .endpoint _, h, ⟨ctx, ⟨_, r⟩⟩ => Endpoint.invokeGuard_hoist @f (h ctx) r.1.val r.2
+  | .alt _ _, ⟨hl, _⟩, ⟨ctx, ⟨s, .inl a⟩⟩ => toHandler_hoist @f hl ⟨ctx, ⟨s, a⟩⟩
+  | .alt _ _, ⟨_, hr⟩, ⟨ctx, ⟨s, .inr b⟩⟩ => toHandler_hoist @f hr ⟨ctx, ⟨s, b⟩⟩
+
 /-- Curried client bundle mirroring the `:<|>` tree of a stateless `ApiSpec PUnit PUnit`. -/
-@[reducible] def ClientT (m : Type → Type v) (err : Type) : ApiSpec PUnit PUnit → Type v
-  | .empty => PUnit
-  | .endpoint ep => ep.ClientT m err
-  | .alt l r => HandlerAlt (ClientT m err l) (ClientT m err r)
+abbrev ClientT (m : Type → Type v) (err : Type) (api : ApiSpec PUnit PUnit) : Type v :=
+  api.MapAlt (Endpoint.ClientT m err)
 
 /-- Derive a curried `ClientT` bundle from any typed client handler over
 `api.toPFunctor.withExcept err`. -/

@@ -96,11 +96,15 @@ class LawfulHttpErrorCodec (E : Type) [inst : HttpErrorCodec E] : Prop
 
 /-- Outcome of routing a request that did not match an active endpoint. -/
 inductive RouteError : Type where
-  /-- No route matched the request path. -/
+  /-- Route exists in another protocol state and requires authentication (`401`). -/
+  | unauthorized
+  /-- Route exists in another protocol state not reachable from the caller's state (`403`). -/
+  | forbidden
+  /-- No route matched the request path (`404`). -/
   | notFound
-  /-- Path matched at least one route, but not with the request's HTTP method. -/
+  /-- Path matched at least one route, but not with the request's HTTP method (`405`). -/
   | methodNotAllowed (allowed : List Std.Http.Method)
-  /-- Path and method matched, but a capture, query, header, or body failed to decode. -/
+  /-- Path and method matched, but a capture, query, header, or body failed to decode (`400`). -/
   | badRequest (detail : String)
   deriving DecidableEq, BEq, Repr
 
@@ -108,6 +112,8 @@ namespace RouteError
 
 /-- Convert a `RouteError` into a standard `HttpError`. -/
 def toHttpError : RouteError → HttpError
+  | .unauthorized => HttpError.unauthorized "authentication required"
+  | .forbidden => HttpError.forbidden "endpoint not available in current session state"
   | .notFound => HttpError.notFound "Route not found"
   | .methodNotAllowed allowed => HttpError.methodNotAllowed allowed
   | .badRequest detail => HttpError.badRequest detail
