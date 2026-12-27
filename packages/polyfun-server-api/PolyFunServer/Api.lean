@@ -8,6 +8,7 @@ public import PolyFunServer.Api.Response
 public import PolyFunServer.Api.Negotiation
 public import PolyFunServer.Api.Spec
 public import PolyFunServer.Api.Compile
+public import PolyFunServer.Api.Introspect
 public import PolyFunServer.Api.Group
 public import PolyFunServer.Api.Route
 public import PolyFunServer.Api.Middleware
