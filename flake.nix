@@ -32,7 +32,7 @@
       };
     in {
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ lean4 pkgs.elan pkgs.pkg-config pkgs.gcc ];
+        packages = [ lean4 pkgs.elan pkgs.pkg-config pkgs.gcc pkgs.libsodium pkgs.openssl ];
         shellHook = ''
           if [ "$(readlink -f "$HOME/.elan/toolchains/nix-local" 2>/dev/null || true)" != "${lean4}" ]; then
             elan toolchain uninstall nix-local >/dev/null 2>&1 || true

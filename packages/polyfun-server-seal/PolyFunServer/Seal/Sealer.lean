@@ -91,6 +91,13 @@ def ByteCodec.binary (C : Type) [HasSchema C] : ByteCodec C DecodeError where
 instance (C : Type) [HasSchema C] [LawfulHasSchema C] : (ByteCodec.binary C).Lawful where
   decode_encode := LawfulHasSchema.decodeBinary_encodeBinary
 
+/-- Bounded canonical binary codec through `HasSchema`, enforcing `limits` during decoding to
+prevent resource-exhaustion payloads (such as zero-byte-element arrays). -/
+def ByteCodec.binaryBounded (C : Type) [HasSchema C] (limits : BinaryLimits := {}) :
+    ByteCodec C DecodeError where
+  encode := HasSchema.encodeBinary
+  decode bs := HasSchema.decodeBinaryBounded bs limits
+
 /-- A sealed token: the encoded payload and its authentication tag. -/
 structure SealedToken where
   /-- The encoded value. -/

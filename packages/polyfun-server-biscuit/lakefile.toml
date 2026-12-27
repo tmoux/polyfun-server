@@ -1,0 +1,42 @@
+name = "polyfun-server-biscuit"
+defaultTargets = ["PolyFunServer.Biscuit"]
+packagesDir = "../../.lake/packages"
+buildDir = "../../.lake/build"
+testDriver = "biscuit_adapter_test"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["PolyFunServer.Biscuit"]
+moreLinkArgs = ["-lsodium", "-lcrypto"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "polyfun-server-core"
+path = "../polyfun-server-core"
+
+[[require]]
+name = "polyfun-server-seal"
+path = "../polyfun-server-seal"
+
+[[require]]
+name = "polyfun-server-auth"
+path = "../polyfun-server-auth"
+
+# Local path until the Lean 4.37.0 upgrade in biscuit-lean is published upstream.
+[[require]]
+name = "biscuit"
+path = "/home/tmou/Github/biscuit-lean"
+
+[[lean_lib]]
+name = "PolyFunServer.Biscuit"
+roots = ["PolyFunServer.Biscuit"]
+globs = ["PolyFunServer.Biscuit", "PolyFunServer.Biscuit.+"]
+
+[[lean_exe]]
+name = "biscuit_adapter_test"
+root = "PolyFunServer.BiscuitTest.Main"
