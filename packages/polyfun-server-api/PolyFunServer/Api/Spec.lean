@@ -92,7 +92,8 @@ matches, preferring `g₁` when both match. -/
 
 /-- Pull a guard back along an affine focus preview `P → Option S_in`, preserving
 constructor shape and `Ctx` definitionally. -/
-def preimage {P S_in : Type} (preview : P → Option S_in) : StateGuard S_in → StateGuard P
+@[reducible] def preimage {P S_in : Type} (preview : P → Option S_in) :
+    StateGuard S_in → StateGuard P
   | .pred allow => .pred fun p ↦ (preview p).any allow
   | .prism C extract => .prism C fun p ↦ (preview p).bind extract
 
@@ -341,7 +342,7 @@ namespace Endpoint
 /-- Lift an endpoint along an affine state focus `(preview, update)`, preserving
 `parts`, `RawResp`, codecs, and (up to `StateGuard.preimage_Ctx`, definitionally for
 concrete guards) `guard.Ctx`, `Resp`, and `usage`. -/
-def focus {S_in S_out P Q : Type} (preview : P → Option S_in) (update : P → S_out → Q)
+@[reducible] def focus {S_in S_out P Q : Type} (preview : P → Option S_in) (update : P → S_out → Q)
     (ep : Endpoint S_in S_out) : Endpoint P Q where
   guard := ep.guard.preimage preview
   parts := ep.parts

@@ -23,6 +23,10 @@ stateless session compilation onto the `HttpWire HttpBody` polynomial functor:
   colliding with typed `Except E α` endpoint responses.
 * `mountPublicAndSession`: combines a public stateless `ApiSpec` with an authenticated
   session handler on a single `HttpWire HttpBody`, merging `405 Allow` methods on shared paths.
+* `SessionClientError`, `Endpoint.SessionClientT`, `Endpoint.toSessionClient`,
+  `ApiSpec.SessionClientT`, `ApiSpec.toSessionClient`: derives curried typed session HTTP
+  clients directly from any stateful `ApiSpec S_in S_out`, with `Endpoint.callSession_ok`
+  proving lossless response recovery on accepted wire calls.
 * `mkServerBackend`, `concurrentRefInfra`, `concurrentRefBackend`, `mkConcurrentRefBackend`:
   modular production assembly and `Std.Mutex`-synchronized in-memory reference `IO` backends.
 -/
@@ -35,7 +39,8 @@ open PolyFunServer.Core PolyFunServer.Auth
 
 /-- Compile a stateful `ApiSpec S S` into a `ProtocolCodec` over `HttpRequest HttpBody`
 and `HttpResponse HttpBody`, preserving `RouteError` (`400`/`404`/`405`). -/
-def toProtocolCodec {S : Type} (api : ApiSpec S S) (init : S) (hb : api.BorrowStays) :
+def toProtocolCodec {S : Type} (api : ApiSpec S S) (init : S)
+    (hb : api.BorrowStays := by api_borrow_stays) :
     ProtocolCodec (api.toProtocol init hb) (HttpRequest HttpBody) (HttpResponse HttpBody)
       RouteError where
   encodeReq s req := api.encodeRequestAt s req
@@ -47,7 +52,11 @@ def toProtocolCodec {S : Type} (api : ApiSpec S S) (init : S) (hb : api.BorrowSt
 /-- `ApiSpec.toProtocolCodec` is lawful whenever `api` is lawful and well-formed at every
 protocol state (permitting the same path/method in disjoint states). -/
 theorem toProtocolCodec_lawful {S : Type} (api : ApiSpec S S) (init : S)
-    (hb : api.BorrowStays) (hl : api.Lawful) (hwf : ∀ s, api.WellFormedAt s = true) :
+    (hb : api.BorrowStays := by api_borrow_stays)
+    (hl : api.Lawful := by api_lawful)
+    (hwf : ∀ s, api.WellFormedAt s = true := by
+      intro s
+      exact PolyFunServer.Api.ApiSpec.wellFormedAt_of_globallyWellFormed _ (by decide) s) :
     (api.toProtocolCodec init hb).Lawful where
   decodeReq_encodeReq s r := by
     simp [toProtocolCodec, toProtocol,
@@ -464,6 +473,240 @@ theorem bearerClient_apply_bearerServer_ok {m : Type → Type v} [Monad m] [Lawf
     pure_bind]
   dsimp only
   rw [decodeBearerResponse_attachNewToken cfg tokCodec hDistinct acc hNoErr hNoTok]
+
+/-! ## Derived curried session HTTP clients (`SessionClientT` / `toSessionClient`) -/
+
+/-- Default error type returned by a derived session HTTP client call. -/
+inductive SessionClientError : Type where
+  /-- Protocol-level authentication or routing rejection (`401`/`403`/`404`/`405`/`409`). -/
+  | auth (err : AuthError String RouteError)
+  /-- Wire response failed to decode into the endpoint's expected typed response. -/
+  | decode (status : Std.Http.Status) (err : DecodeError)
+  deriving BEq, Repr
+
+/-- Curried session HTTP client type for a single endpoint `ep`, reusing `Endpoint.HandlerT`:
+* For `.pred _` guards, takes `Option Tok` followed by curried request parameters.
+* For `.prism C _` guards, takes `Option Tok` and expected guard context `(c : C)` followed by
+  curried request parameters. The context `c` is *not* sent on the wire (the server authenticates
+  exclusively from `tok?`), but lets the client state and verify dependent `ep.Resp c p` /
+  `WireRep` refinements locally without unsealing the opaque token.
+
+Returns `m (Except err Resp × Option Tok)`, always preserving the updated session token even when
+response decoding fails (matching `clientMiddleware`):
+* On `.borrow` calls, no new token is minted and `tok?` is preserved.
+* On `.consume` calls, the server rotates to `newTok?` (which is returned even if decoding fails,
+  so the caller's session is never stranded).
+* On `.spawn` calls, the newly spawned token is returned while `tok?` also remains valid
+  server-side.
+* On protocol-level auth errors (`401`/`403`/`409`/etc.), `tok?` is preserved alongside `.error`. -/
+@[reducible] def _root_.PolyFunServer.Api.Endpoint.SessionClientT {S_in S_out : Type}
+    (m : Type → Type v) (Tok : Type) (err : Type := SessionClientError)
+    (ep : Endpoint S_in S_out) : Type v :=
+  Option Tok → ep.HandlerT (fun α ↦ m (Except err α × Option Tok))
+
+/-- Invoke a single stateful endpoint through a bearer-wrapped `StatelessF` client handler,
+returning `(typedResp, nextTok?)` where `nextTok?` always preserves any rotated successor token
+even when `ep.decodeResponse` fails. -/
+def _root_.PolyFunServer.Api.Endpoint.callSession {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m]
+    (ep : Endpoint S_in S_out)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (tok? : Option Tok) (c : ep.guard.Ctx) (p : RequestSpec.Params ep.parts) :
+    m (Except err (ep.Resp c p) × Option Tok) := do
+  match ← sessClient ⟨tok?, ep.encodeRequest p⟩ with
+  | .error authErr => pure (.error (onAuth authErr), tok?)
+  | .ok ⟨bodyResp, newTok?⟩ =>
+    let nextTok? := newTok?.or tok?
+    match ep.decodeResponse c p bodyResp with
+    | .ok typedResp => pure (.ok typedResp, nextTok?)
+    | .error decErr => pure (.error (onDecode bodyResp.status decErr), nextTok?)
+
+/-- Effectful response recovery law for `Endpoint.callSession`: whenever `sessClient` runs `k`
+and produces `.ok ⟨ep.encodeResponse resp, newTok?⟩` for a lawful endpoint `ep`, `callSession`
+recovers `(.ok resp, newTok?.or tok?)` with the exact same monadic effect `k`. -/
+theorem _root_.PolyFunServer.Api.Endpoint.callSession_map_ok {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m] [LawfulMonad m]
+    (ep : Endpoint S_in S_out) [hl : ep.Lawful]
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (tok? : Option Tok) (c : ep.guard.Ctx) (p : RequestSpec.Params ep.parts)
+    (k : m (ep.Resp c p × Option Tok))
+    (hok : sessClient ⟨tok?, ep.encodeRequest p⟩ =
+      (fun x ↦ .ok ⟨ep.encodeResponse x.1, x.2⟩) <$> k) :
+    ep.callSession onAuth onDecode sessClient tok? c p =
+      (fun x ↦ (.ok x.1, x.2.or tok?)) <$> k := by
+  simp only [Endpoint.callSession, hok, map_eq_pure_bind, bind_assoc, pure_bind]
+  congr 1; funext ⟨resp, newTok?⟩
+  simp [Endpoint.decodeResponse, Endpoint.encodeResponse,
+    hl.respCodecLawful.decode_encode, hl.refine_roundtrip, bind, Except.bind]
+
+/-- Pure-step specialization of `Endpoint.callSession_map_ok`. -/
+theorem _root_.PolyFunServer.Api.Endpoint.callSession_ok {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m] [LawfulMonad m]
+    (ep : Endpoint S_in S_out) [hl : ep.Lawful]
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (tok? newTok? : Option Tok) (c : ep.guard.Ctx) (p : RequestSpec.Params ep.parts)
+    (resp : ep.Resp c p)
+    (hok : sessClient ⟨tok?, ep.encodeRequest p⟩ = pure (.ok ⟨ep.encodeResponse resp, newTok?⟩)) :
+    ep.callSession onAuth onDecode sessClient tok? c p = pure (.ok resp, newTok?.or tok?) := by
+  simpa using ep.callSession_map_ok onAuth onDecode sessClient tok? c p
+    (pure (resp, newTok?)) (by simpa using hok)
+
+/-- Auth-error propagation law for `Endpoint.callSession`: protocol-level `AuthError`s preserve
+`tok?` and map cleanly through `onAuth`. -/
+theorem _root_.PolyFunServer.Api.Endpoint.callSession_error {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m] [LawfulMonad m]
+    (ep : Endpoint S_in S_out)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (tok? : Option Tok) (c : ep.guard.Ctx) (p : RequestSpec.Params ep.parts)
+    (authErr : AuthError String RouteError)
+    (herr : sessClient ⟨tok?, ep.encodeRequest p⟩ = pure (.error authErr)) :
+    ep.callSession onAuth onDecode sessClient tok? c p = pure (.error (onAuth authErr), tok?) := by
+  simp [Endpoint.callSession, herr]
+
+/-- Derive a curried session HTTP client for a single endpoint `ep` directly from a
+`StatelessF` client handler and custom error mappers `(onAuth, onDecode)`. -/
+def _root_.PolyFunServer.Api.Endpoint.toSessionClientOfStateless {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m]
+    (ep : Endpoint S_in S_out)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)) :
+    ep.SessionClientT m Tok err :=
+  match ep with
+  | { guard := .pred _, .. } =>
+    fun tok? ↦ Endpoint.mkParam (m := fun α ↦ m (Except err α × Option Tok)) fun p ↦
+      Endpoint.callSession _ onAuth onDecode sessClient tok? PUnit.unit p
+  | { guard := .prism _ _, .. } =>
+    fun tok? c ↦ Endpoint.mkParam (m := fun α ↦ m (Except err α × Option Tok)) fun p ↦
+      Endpoint.callSession _ onAuth onDecode sessClient tok? c p
+
+/-- Invoking a derived curried session client via `Endpoint.invokeGuard` equals `callSession`. -/
+theorem _root_.PolyFunServer.Api.Endpoint.invokeGuard_toSessionClientOfStateless
+    {S_in S_out Tok err : Type} {m : Type → Type v} [Monad m]
+    (ep : Endpoint S_in S_out)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (tok? : Option Tok) (c : ep.guard.Ctx) (p : RequestSpec.Params ep.parts) :
+    Endpoint.invokeGuard
+      (ep.toSessionClientOfStateless onAuth onDecode sessClient tok?) c p =
+      ep.callSession onAuth onDecode sessClient tok? c p := by
+  cases ep with
+  | mk guard parts method status RawResp respCodec Resp encodeResp decodeResp usage next summary =>
+    cases guard with
+    | pred _ => exact Endpoint.invokeParam_mkParam _ p
+    | prism _ _ => exact Endpoint.invokeParam_mkParam _ p
+
+/-- Derive a curried session HTTP client for a single endpoint `ep` from a wire
+`Handler m (HttpWire HttpBody)` and custom error mappers `(onAuth, onDecode)`. -/
+def _root_.PolyFunServer.Api.Endpoint.toSessionClientWith {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m]
+    (ep : Endpoint S_in S_out) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler m (HttpWire HttpBody)) :
+    ep.SessionClientT m Tok err :=
+  ep.toSessionClientOfStateless onAuth onDecode
+    ((bearerClientMiddleware cfg tokCodec).apply wire)
+
+/-- **End-to-end bearer HTTP session client round-trip on accepted responses.** Invoking a derived
+curried session client against `bearerServerMiddleware` over a `StatelessF` server recovers the
+exact typed (and refined) response `resp` and updated token `newTok?.or tok?`. -/
+theorem _root_.PolyFunServer.Api.Endpoint.invokeGuard_toSessionClientWith_bearerServer_ok
+    {S S_in S_out Tok TokErr err : Type} {m : Type → Type v} [Monad m] [LawfulMonad m]
+    (api : ApiSpec S S) (ep : Endpoint S_in S_out) [hl : ep.Lawful]
+    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) [tokCodec.Lawful]
+    (hDistinct : normalizeHeaderName cfg.newTokenHeader ≠ normalizeHeaderName cfg.authErrorHeader)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (srv : Handler m (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
+      TokErr RouteError))
+    (tok? newTok? : Option Tok) (c : ep.guard.Ctx) (p : RequestSpec.Params ep.parts)
+    (resp : ep.Resp c p)
+    (hNoAuth : lookupHeader (ep.encodeRequest p).headers cfg.authHeader = none)
+    (hNoLeadSp : ∀ t, tok? = some t → (tokCodec.toText t).toList.head? ≠ some ' ')
+    (hNoErr : lookupHeader (ep.encodeResponse resp).headers cfg.authErrorHeader = none)
+    (hNoTok : newTok? = none →
+      lookupHeader (ep.encodeResponse resp).headers cfg.newTokenHeader = none)
+    (hok : srv ⟨tok?, ep.encodeRequest p⟩ = pure (.ok ⟨ep.encodeResponse resp, newTok?⟩)) :
+    Endpoint.invokeGuard
+      (ep.toSessionClientWith cfg tokCodec onAuth onDecode
+        ((bearerServerMiddleware api cfg tokCodec).apply srv) tok?) c p =
+      pure (.ok resp, newTok?.or tok?) := by
+  rw [Endpoint.toSessionClientWith, Endpoint.invokeGuard_toSessionClientOfStateless]
+  apply ep.callSession_ok onAuth onDecode _ tok? newTok? c p resp
+  rw [← Middleware.apply_andThen]
+  exact bearerClient_apply_bearerServer_ok api cfg tokCodec hDistinct srv
+    ⟨tok?, ep.encodeRequest p⟩ ⟨ep.encodeResponse resp, newTok?⟩
+    hNoAuth hNoLeadSp hNoErr hNoTok hok
+
+/-- Derive a curried session HTTP client for a single endpoint `ep` using `SessionClientError`. -/
+def _root_.PolyFunServer.Api.Endpoint.toSessionClient {S_in S_out Tok : Type}
+    {m : Type → Type v} [Monad m]
+    (ep : Endpoint S_in S_out) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+    (wire : Handler m (HttpWire HttpBody)) :
+    ep.SessionClientT m Tok SessionClientError :=
+  ep.toSessionClientWith cfg tokCodec SessionClientError.auth SessionClientError.decode wire
+
+/-- Curried session HTTP client bundle mirroring the `:<|>` tree structure of `api`. -/
+@[reducible] def _root_.PolyFunServer.Api.ApiSpec.SessionClientT {S_in S_out : Type}
+    (m : Type → Type v) (Tok : Type) (err : Type := SessionClientError) :
+    ApiSpec S_in S_out → Type v
+  | .empty => PUnit
+  | .endpoint ep => ep.SessionClientT m Tok err
+  | .alt l r => HandlerAlt (l.SessionClientT m Tok err) (r.SessionClientT m Tok err)
+
+/-- Derive a curried session HTTP client bundle for an entire `ApiSpec` directly from a
+`StatelessF` client handler and custom error mappers `(onAuth, onDecode)`. -/
+def _root_.PolyFunServer.Api.ApiSpec.toSessionClientOfStateless {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m]
+    (api : ApiSpec S_in S_out)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)) :
+    api.SessionClientT m Tok err :=
+  match api with
+  | .empty => PUnit.unit
+  | .endpoint ep => ep.toSessionClientOfStateless onAuth onDecode sessClient
+  | .alt l r =>
+    ⟨l.toSessionClientOfStateless onAuth onDecode sessClient,
+     r.toSessionClientOfStateless onAuth onDecode sessClient⟩
+
+/-- Derive a curried session HTTP client bundle for an entire `ApiSpec` with custom error
+mappers `(onAuth, onDecode)`, applying `bearerClientMiddleware` once at the root. -/
+def _root_.PolyFunServer.Api.ApiSpec.toSessionClientWith {S_in S_out Tok err : Type}
+    {m : Type → Type v} [Monad m]
+    (api : ApiSpec S_in S_out) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler m (HttpWire HttpBody)) :
+    api.SessionClientT m Tok err :=
+  api.toSessionClientOfStateless onAuth onDecode
+    ((bearerClientMiddleware cfg tokCodec).apply wire)
+
+/-- Derive a curried session HTTP client bundle for an entire `ApiSpec` using
+`SessionClientError`. -/
+def _root_.PolyFunServer.Api.ApiSpec.toSessionClient {S_in S_out Tok : Type}
+    {m : Type → Type v} [Monad m]
+    (api : ApiSpec S_in S_out) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+    (wire : Handler m (HttpWire HttpBody)) :
+    api.SessionClientT m Tok SessionClientError :=
+  api.toSessionClientWith cfg tokCodec SessionClientError.auth SessionClientError.decode wire
 
 /-! ## Mounting public + session routes and concurrent `IO` backends -/
 

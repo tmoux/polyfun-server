@@ -206,24 +206,26 @@ instance (priority := low) instPreservePrependLit {S_in S_out S_out' : Type}
   refine_roundtrip := h.refine_roundtrip
 
 /-- Any endpoint wrapping an inner `[ep.Lawful]` endpoint while preserving `respCodec`,
-`encodeResp`, and `decodeResp` up to parameter projection `proj` (covering `prependPart`)
+`encodeResp`, and `decodeResp` up to context projection `ctxProj` and parameter projection `proj`
+(covering `prependPart`, `focus` on `def`-bound endpoints, and combinations thereof)
 automatically preserves `Endpoint.Lawful`. -/
-instance (priority := low) instPreserveResp {S_in S_out S_out' : Type}
+instance (priority := low) instPreserveResp {S_in S_out S_in' S_out' : Type}
     (ep : Endpoint S_in S_out) [h : ep.Lawful]
-    (parts : List RoutePart) (method : Std.Http.Method)
+    (guard : StateGuard S_in') (parts : List RoutePart) (method : Std.Http.Method)
+    (ctxProj : guard.Ctx → ep.guard.Ctx)
     (proj : RequestSpec.Params parts → RequestSpec.Params ep.parts)
-    (usage : ep.guard.Ctx → RequestSpec.Params parts → TokenUsage)
-    (next : (s : S_in) → (c : ep.guard.Ctx) → ep.guard.check s = some c →
-      (p : RequestSpec.Params parts) → ep.Resp c (proj p) → S_out')
+    (usage : guard.Ctx → RequestSpec.Params parts → TokenUsage)
+    (next : (s : S_in') → (c : guard.Ctx) → guard.check s = some c →
+      (p : RequestSpec.Params parts) → ep.Resp (ctxProj c) (proj p) → S_out')
     (summary : Option String)
     [hext : RequestSpec.PartsExtendLawful parts ep.parts] :
-    Endpoint.Lawful (S_in := S_in) (S_out := S_out')
-      (Endpoint.mk ep.guard parts method ep.status ep.RawResp ep.respCodec
-        (fun c p ↦ ep.Resp c (proj p)) (fun r ↦ ep.encodeResp r) (fun raw ↦ ep.decodeResp raw)
-        usage next summary) where
+    Endpoint.Lawful (S_in := S_in') (S_out := S_out')
+      (Endpoint.mk guard parts method ep.status ep.RawResp ep.respCodec
+        (fun c p ↦ ep.Resp (ctxProj c) (proj p)) (fun r ↦ ep.encodeResp r)
+        (fun raw ↦ ep.decodeResp raw) usage next summary) where
   partsLawful := hext.extend h.partsLawful
   respCodecLawful := h.respCodecLawful
-  refine_roundtrip c p r := h.refine_roundtrip c (proj p) r
+  refine_roundtrip c p r := h.refine_roundtrip (ctxProj c) (proj p) r
 
 /-- Any `Verb` endpoint with a lawful response codec is lawful. -/
 theorem ofVerb {S : Type} (method : Std.Http.Method) (status : Std.Http.Status) (resp : Type)

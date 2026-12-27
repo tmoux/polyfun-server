@@ -5,8 +5,10 @@ import PolyFunServer.Auth.Http
 
 Exercises `ApiSpec.toProtocolCodec` (with `ProtocolCodec.Lawful`), `BearerConfig`,
 `bearerServerMiddleware`, `bearerClientMiddleware`, `bearerClient_apply_bearerServer_apply`,
-`mountPublicAndSession` (including shared paths with merged `405 Allow`), case-insensitive
-scheme matching, duplicate/malformed `Authorization` rejection, `WWW-Authenticate` headers,
+`ApiSpec.toSessionClient`, `Endpoint.callSession_ok`,
+`Endpoint.invokeGuard_toSessionClientWith_bearerServer_ok`, `mountPublicAndSession`
+(including shared paths with merged `405 Allow`), case-insensitive scheme matching,
+duplicate/malformed `Authorization` rejection, `WWW-Authenticate` headers,
 `401`/`403`/`404`/`405`/`409`/`400` status differentiation, typed `Except E α` responses,
 and `mkConcurrentRefBackend`.
 -/
@@ -25,33 +27,14 @@ inductive SessionState where
   | anon
   /-- Authenticated state for user `uid`. -/
   | active (uid : String)
-  deriving DecidableEq, Repr
-
-instance : HasSchema SessionState :=
-  HasSchema.ofPrism (α := String)
-    (fun | .anon => "" | .active u => "u:" ++ u)
-    (fun s ↦
-      if s == "" then .ok .anon
-      else if s.startsWith "u:" then .ok (.active ((s.drop 2).toString))
-      else .error (.parseError "SessionState" s))
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema, StateGuards
 
 /-- Domain error returned by an authenticated endpoint (to ensure 404 domain errors
 round-trip as `Accepted` rather than `AuthError`). -/
 inductive ItemErr where
   /-- Requested item does not exist. -/
   | missing
-  deriving DecidableEq, Repr
-
-instance : HasSchema ItemErr :=
-  HasSchema.ofPrism (α := String)
-    (fun (e : ItemErr) ↦ match e with | .missing => "missing")
-    (fun | "missing" => .ok ItemErr.missing | s => .error (.parseError "ItemErr" s))
-
-instance : LawfulHasSchema ItemErr :=
-  LawfulHasSchema.ofPrism (α := String)
-    (fun (e : ItemErr) ↦ match e with | .missing => "missing")
-    (fun | "missing" => .ok ItemErr.missing | s => .error (.parseError "ItemErr" s))
-    (fun e ↦ by cases e; rfl)
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
 instance : HttpErrorCodec ItemErr where
   toStatus | .missing => .notFound
@@ -60,79 +43,70 @@ instance : LawfulHttpErrorCodec ItemErr where
   status_nonSuccess | .missing => rfl
 
 /-- `POST /login` in `anon` transitions (`.consume`) into `active user`. -/
-abbrev loginEp : Endpoint SessionState SessionState :=
-  Transition .post [RoutePart.lit "login", ReqBody String] .ok String .consume
-    (fun _ user _ ↦ .active user)
-    (StateGuard.when (· == .anon))
+abbrev loginEp : Endpoint SessionState :=
+  "login" :> ReqBody String :> Post String SessionState.anonGuard
+    |>.consumeWithParams fun _ user _ ↦ .active user
 
 /-- `GET /items/:id` in `active uid` borrows the session token with `Except ItemErr String`. -/
-abbrev getItemEp : Endpoint SessionState SessionState :=
-  (("items" :> Capture "id" Nat :> Get (Except ItemErr String) (StateGuard.id String))
-    |>.focus (fun | .active u => some u | _ => none) (fun s _ ↦ s))
+abbrev getItemEp : Endpoint String :=
+  "items" :> Capture "id" Nat :> Get (Except ItemErr String) (StateGuard.id String)
 
 /-- `POST /items` in `active uid` shares the `/items` path with a public `GET /items`. -/
-abbrev createItemEp : Endpoint SessionState SessionState :=
-  (("items" :> ReqBody String :> PostCreated String (StateGuard.id String))
-    |>.focus (fun | .active u => some u | _ => none) (fun s _ ↦ s))
+abbrev createItemEp : Endpoint String :=
+  "items" :> ReqBody String :> PostCreated String (StateGuard.id String)
+
+/-- Read-only authenticated item routes scoped under `SessionState.activeGuard`. -/
+abbrev itemsApi : ApiSpec SessionState :=
+  ApiSpec.guardBorrow SessionState.activeGuard (getItemEp :<|> createItemEp)
 
 /-- `POST /logout` in `active uid` consumes the token and returns to `anon`. -/
-abbrev logoutEp : Endpoint SessionState SessionState :=
-  Transition .post [RoutePart.lit "logout"] .noContent Unit .consume
-    (fun _ _ _ ↦ .anon)
-    (StateGuard.ofPrism (fun | .active u => some u | _ => none))
+abbrev logoutEp : Endpoint SessionState :=
+  "logout" :> PostNoContent Unit SessionState.activeGuard
+    |>.consume fun _ _ ↦ .anon
 
 /-- Combined session `ApiSpec`. -/
-abbrev sessionApi : ApiSpec SessionState SessionState :=
-  loginEp :<|> getItemEp :<|> createItemEp :<|> logoutEp
+abbrev sessionApi : ApiSpec SessionState :=
+  loginEp :<|> itemsApi :<|> logoutEp
+
+/-- Public health endpoint. -/
+abbrev healthEp : Endpoint :=
+  "health" :> Get PlainText
+
+/-- Public items list endpoint sharing `/items` with `sessionApi`. -/
+abbrev publicItemsEp : Endpoint :=
+  "items" :> Get String
 
 /-- Public API with `/health` and `GET /items` sharing `/items` with `sessionApi`. -/
-abbrev publicApi : ApiSpec PUnit PUnit :=
-  ("health" :> Get (S := PUnit) PlainText) :<|> ("items" :> Get (S := PUnit) String)
+abbrev publicApi : ApiSpec :=
+  healthEp :<|> publicItemsEp
 
 theorem sessionApi_borrowStays : sessionApi.BorrowStays := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro _ _ _ _ _ hu; cases hu
-  · intro _ _ _ _ _ _; rfl
-  · intro _ _ _ _ _ _; rfl
-  · intro _ _ _ _ _ hu; cases hu
+  api_borrow_stays
 
 theorem sessionApi_lawful : sessionApi.Lawful := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · exact Endpoint.Lawful.ofTransition .post [RoutePart.lit "login", ReqBody String]
-      .ok String .consume _ _ ⟨trivial, ⟨inferInstance, trivial⟩⟩
-  · exact Endpoint.Lawful.focus _ _
-      (Endpoint.Lawful.prependLit "items"
-        (Endpoint.Lawful.prependPart (inferInstance : RoutePart.Lawful (Capture "id" Nat))
-          (Endpoint.Lawful.ofVerb .get .ok (Except ItemErr String)
-            (guard := StateGuard.id String))))
-  · exact Endpoint.Lawful.focus _ _
-      (Endpoint.Lawful.prependLit "items"
-        (Endpoint.Lawful.prependPart (inferInstance : RoutePart.Lawful (ReqBody String))
-          (Endpoint.Lawful.ofVerb .post .created String (guard := StateGuard.id String))))
-  · exact Endpoint.Lawful.ofTransition .post [RoutePart.lit "logout"]
-      .noContent Unit .consume _ _ ⟨trivial, trivial⟩
+  api_lawful
 
-theorem sessionApi_wf : ∀ s : SessionState, sessionApi.WellFormedAt s = true
-  | .anon => by rfl
-  | .active _ => by rfl
+theorem sessionApi_wf : ∀ s : SessionState, sessionApi.WellFormedAt s = true :=
+  sessionApi.wellFormedAt_of_globallyWellFormed (by decide)
 
 /-- Compiled `Protocol` and lawful `ProtocolCodec`. -/
 abbrev sessionProto : Protocol SessionState :=
-  sessionApi.toProtocol .anon sessionApi_borrowStays
+  sessionApi.toProtocol .anon
 
 abbrev sessionCodec : ProtocolCodec sessionProto (HttpRequest HttpBody) (HttpResponse HttpBody)
     RouteError :=
-  sessionApi.toProtocolCodec .anon sessionApi_borrowStays
+  sessionApi.toProtocolCodec .anon
 
 instance : sessionCodec.Lawful :=
-  sessionApi.toProtocolCodec_lawful .anon sessionApi_borrowStays sessionApi_lawful sessionApi_wf
+  sessionApi.toProtocolCodec_lawful .anon
 
 /-- Pure in-memory session server for tests. -/
 def sessionHandlers : sessionApi.ServerT Id :=
-  ⟨fun user ↦ pure s!"welcome:{user}",
-   ⟨fun uid id ↦ pure (if id == 1 then .ok s!"{uid}:item1" else .error .missing),
-    ⟨fun uid name ↦ pure s!"created:{uid}:{name}",
-     fun _uid ↦ (pure () : Id Unit)⟩⟩⟩
+  (fun (user : String) ↦ (s!"welcome:{user}" : Id String)) :<|>
+  ((fun (uid : String) (id : Nat) ↦
+      (if id == 1 then .ok s!"{uid}:item1" else .error .missing : Id (Except ItemErr String))) :<|>
+   (fun (uid : String) (name : String) ↦ (s!"created:{uid}:{name}" : Id String))) :<|>
+  (fun (_uid : String) ↦ (() : Id Unit))
 
 def testSealer : Sealer (TokenClaims SessionState Nat Nat) SealedToken Unit
     (SealError DecodeError) :=
@@ -297,5 +271,99 @@ def makeConcurrentServer : IO (Handler IO (HttpWire HttpBody)) := do
   let backend ← mkConcurrentRefBackend ioSrv (pure 10) testSealer (fun _ ↦ ())
   pure <| ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).andThen
     (compile (AuthConfig.ofTtl (fun _ ↦ some 60)) sessionCodec)).apply backend
+
+-- 9. End-to-end derived curried `ApiSpec.toSessionClient` flow over `compiledHttpServer`:
+--    threads tokens across login → borrow 200 (token preserved) → borrow typed 404 →
+--    create 201 (no cast needed!) → 403 wrong-state (token preserved) → logout 204 (token
+--    rotated to tok2 ≠ tok1) → replay 409 on tok1 → re-login with tok2.
+#guard
+  let cli := sessionApi.toSessionClient bearerCfg TokenTextCodec.sealedToken (compiledHttpServer 10)
+  let login := cli.left
+  let getItem := cli.right.left.left
+  let createItem := cli.right.left.right
+  let logout := cli.right.right
+  let ((rLogin, tok1?), st1) := (login none "alice").run {}
+  match rLogin, tok1? with
+  | .ok "welcome:alice", some tok1 =>
+    let ((rGet1, tokGet1?), st2) := (getItem (some tok1) "alice" 1).run st1
+    let ((rGet99, tokGet99?), st3) := (getItem tokGet1? "alice" 99).run st2
+    let ((rCreate, tokCreate?), st4) := (createItem tokGet99? "alice" "secret").run st3
+    let ((rWrongState, tokWrong?), st5) := (login tokCreate? "bob").run st4
+    let ((rLogout, tok2?), st6) := (logout tokWrong? "alice").run st5
+    let ((rReplay, _), st7) := (logout (some tok1) "alice").run st6
+    let ((rRelogin, tok3?), _) := (login tok2? "bob").run st7
+    let okBorrowPreserves := tokGet1? == some tok1 && tokGet99? == some tok1 &&
+      tokCreate? == some tok1 && tokWrong? == some tok1
+    let okGet1 := match rGet1 with | .ok (.ok "alice:item1") => true | _ => false
+    let okGet99 := match rGet99 with | .ok (.error .missing) => true | _ => false
+    let okCreate := match rCreate with | .ok s => s == "created:alice:secret" | _ => false
+    let okWrongState := match rWrongState with
+      | .error (.auth (.badRequest .notFound)) => true
+      | _ => false
+    let okLogout := match rLogout, tok2? with
+      | .ok (), some tok2 => tok2 != tok1
+      | _, _ => false
+    let okReplay := match rReplay with | .error (.auth .replayed) => true | _ => false
+    let okRelogin := match rRelogin, tok3? with
+      | .ok "welcome:bob", some _ => true
+      | _, _ => false
+    okBorrowPreserves && okGet1 && okGet99 && okCreate && okWrongState &&
+      okLogout && okReplay && okRelogin
+  | _, _ => false
+
+-- 10. Decode failure on a `.consume` endpoint still returns the rotated `newTok?` (never stranding
+--     the caller's session), and dependent `GetDep` + `WireRep` works via `toSessionClient`.
+#guard
+  let fakeTok : SealedToken := testSealer.mint ⟨.anon, 99, none⟩ ()
+  let badWire : Handler Id (HttpWire HttpBody) :=
+    ⟨fun _ ↦ ⟨.ok, [(bearerCfg.newTokenHeader, TokenTextCodec.sealedToken.toText fakeTok)],
+      .json (.num 123)⟩⟩
+  let (res, nextTok?) :=
+    loginEp.toSessionClient bearerCfg TokenTextCodec.sealedToken badWire none "x"
+  (match res with | .error (.decode _ _) => true | _ => false) &&
+  nextTok? == some fakeTok
+
+abbrev ownedCheckEp : Endpoint SessionState :=
+  "owned" :> GetDep SessionState.activeGuard (fun uid ↦ { s : String // s == uid })
+
+#guard
+  let okWire : Handler Id (HttpWire HttpBody) :=
+    ⟨fun _ ↦ ⟨.ok, [], .json (.str "alice")⟩⟩
+  let (resOk, _) := ownedCheckEp.toSessionClient bearerCfg TokenTextCodec.sealedToken okWire
+    none "alice"
+  let (resBad, _) := ownedCheckEp.toSessionClient bearerCfg TokenTextCodec.sealedToken okWire
+    none "bob"
+  (match resOk with | .ok ⟨"alice", _⟩ => true | _ => false) &&
+  (match resBad with | .error (.decode _ _) => true | _ => false)
+
+-- 11. Instantiate `Endpoint.callSession_ok` (with token rotation) and the end-to-end
+--     `Endpoint.invokeGuard_toSessionClientWith_bearerServer_ok` theorem on `loginEp`.
+example (tok' : SealedToken)
+    (sessClient : Handler Id
+      (StatelessF SealedToken (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (hok : sessClient ⟨none, loginEp.encodeRequest "alice"⟩ =
+      pure (.ok ⟨loginEp.encodeResponse (c := PUnit.unit) (p := "alice") "welcome:alice",
+        some tok'⟩)) :
+    loginEp.callSession SessionClientError.auth SessionClientError.decode
+      sessClient none PUnit.unit "alice" = pure (.ok "welcome:alice", some tok') :=
+  loginEp.callSession_ok SessionClientError.auth SessionClientError.decode
+    sessClient none (some tok') PUnit.unit "alice" "welcome:alice" hok
+
+example (tok' : SealedToken)
+    (srv : Handler Id (StatelessF SealedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
+      (SealError DecodeError) RouteError))
+    (hok : srv ⟨none, loginEp.encodeRequest "alice"⟩ =
+      pure (.ok ⟨loginEp.encodeResponse (c := PUnit.unit) (p := "alice") "welcome:alice",
+        some tok'⟩)) :
+    Endpoint.invokeGuard
+      (loginEp.toSessionClientWith bearerCfg TokenTextCodec.sealedToken
+        SessionClientError.auth SessionClientError.decode
+        ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).apply srv) none)
+      PUnit.unit "alice" =
+      pure (.ok "welcome:alice", some tok') :=
+  loginEp.invokeGuard_toSessionClientWith_bearerServer_ok sessionApi bearerCfg
+    TokenTextCodec.sealedToken (by decide) SessionClientError.auth SessionClientError.decode
+    srv none (some tok') PUnit.unit "alice" "welcome:alice"
+    rfl (fun _ h ↦ nomatch h) rfl (fun h ↦ nomatch h) hok
 
 end PolyFunServer.AuthTest.Http
