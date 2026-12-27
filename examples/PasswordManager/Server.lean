@@ -9,28 +9,30 @@ public import PasswordManager.Proofs
 /-!
 # Password manager HTTP server assembly
 
-Composes all layers of `polyfun-server` into a runnable concurrent HTTP/1.1 service:
-1. Persistent SQLite `VaultStore` (`users`, `vault_entries`, `spent_nullifiers`, `token_counter`),
-   pruning expired nullifiers on startup.
-2. Stateless `publicRoutes` (`GET /health`, `POST /register`) via `httpServer` and
-   `ApiGroup.toPFunctorHandler`.
-3. Stateful `vaultRoutes` (`auth`, `entries`, `lifecycle`) compiled with `compile`,
-   `bearerServerMiddleware` (`TokenTextCodec.keyedToken`), and `AuthInfra` (key-rotating
-   HMAC-SHA256 `vaultSealer`, SQLite `nullifierHandler` & `issueHandler`, wall-clock seconds).
-4. Mounted together via `mountPublicAndSession` with `cfg.bearer`.
-5. Wrapped in outer `httpThrottle` backed by bounded, evicting `mkConcurrentFixedWindow`
-   (exempting `/health`, charging higher weight on auth endpoints, extracting client IPs via
-   `extractClientIp`, and returning `429 Too Many Requests` with RFC 9110 `Retry-After`
-   delta-seconds).
-6. Served over TCP via `PolyFunServer.Http.serveBlocking` / `withServer`.
+Separates pure configuration/policies, application handlers, infrastructure backends, and each
+HTTP middleware layer so `buildVaultHandler` reads as a direct composition of layers:
+
+1. **Configuration & policies** (`VaultServerConfig`, `vaultAuthConfig`, `requestRateCost`,
+   `vaultWindowConfig`, `vaultThrottleConfig`).
+2. **Application handlers** (`verifyUnlock`, `publicHandlers`, `vaultHandlers`).
+3. **Infrastructure backends** (`vaultAuthInfra`, `mkVaultRateLimiter`).
+4. **HTTP middleware layers** (innermost to outermost):
+   - Layer 1 — `publicHttpHandler`: stateless public routes (`GET /health`, `POST /register`).
+   - Layer 2 — `sessionHttpHandler`: bearer token transport + session compilation over
+     `vaultAuthInfra`.
+   - Layer 3 — `mountedHttpHandler`: `mountPublicAndSession` combining layers 1 and 2.
+   - Layer 4 — `withVaultThrottle`: outer per-IP weighted `httpThrottle` (`429 Retry-After`).
+5. **Assembly & lifecycle** (`buildVaultHandler`, `serveVault`, `withVaultServer`).
 -/
 
 @[expose] public section
 
 namespace PasswordManager
 
-open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal
+open PFunctor PolyFunServer.Schema PolyFunServer.Seal
 open PolyFunServer.Api PolyFunServer.Auth PolyFunServer.Throttle PolyFunServer.Http
+
+/-! ## Configuration and policies -/
 
 /-- Runtime configuration for the password manager HTTP server. -/
 structure VaultServerConfig where
@@ -57,6 +59,43 @@ structure VaultServerConfig where
   monoClockMs : IO Nat := monotonicMillisClock
   /-- Bearer header transport configuration. -/
   bearer : BearerConfig := {}
+
+/-- Per-state token time-to-live policy (`mfaPending` capped at 5 min, `stepUp` at 2 min,
+`closed` at 1 min, all other states use `tokenTtlSeconds`). -/
+def vaultAuthConfig (tokenTtlSeconds : Nat) : AuthConfig SessionState Nat :=
+  AuthConfig.ofTtl fun
+    | .mfaPending _ _ => some (min tokenTtlSeconds 300)
+    | .stepUp _ => some (min tokenTtlSeconds 120)
+    | .closed => some 60
+    | _ => some tokenTtlSeconds
+
+/-- Classify per-request rate-limit cost: authentication/KDF endpoints cost `authCost`, all other
+keyed endpoints cost `1`. -/
+def requestRateCost (authCost : Nat) (req : HttpRequest HttpBody) : Nat :=
+  match req.path with
+  | ["register"] | ["auth", "login"] | ["auth", "mfa"]
+  | ["vault", "unlock"] | ["vault", "step-up"] => authCost
+  | _ => 1
+
+/-- Fixed-window configuration for `limit` units per `windowMs` milliseconds (clamped to at least
+`1` ms). -/
+def vaultWindowConfig (limit windowMs : Nat) : FixedWindowConfig Nat Nat :=
+  let window := max 1 windowMs
+  { limit := limit
+    windowOf := fun t ↦ t / window
+    windowEnd := fun w ↦ (w + 1) * window }
+
+/-- Outer HTTP throttling policy: exempts `GET /health`, keys all other requests by client IP,
+charges `requestRateCost authCost`, and formats RFC 9110 `Retry-After` delta-seconds. -/
+def vaultThrottleConfig (authCost : Nat) : HttpThrottleConfig String Nat :=
+  { key := fun req ↦
+      if req.method == .get && req.path == ["health"] then none
+      else some (extractClientIp req.remoteAddr)
+    cost := requestRateCost authCost
+    retryAfterHeader := fun delaySec ↦ toString (max 1 delaySec)
+    message := "Rate limit exceeded" }
+
+/-! ## Application handlers -/
 
 /-- Verify `req.masterPassword` for `uid`, returning `.error .invalidCredentials` on mismatch. -/
 def verifyUnlock (store : VaultStore) (uid : String) (req : UnlockReq) :
@@ -99,57 +138,70 @@ def vaultHandlers (store : VaultStore) (wallClockSec : IO Nat) :
         stepUp := verifyUnlock store
         exportVault := store.exportVault } }
 
-/-- Classify per-request rate-limit cost: authentication/KDF endpoints cost `authCost`, all other
-keyed endpoints cost `1`. -/
-def requestRateCost (authCost : Nat) (req : HttpRequest HttpBody) : Nat :=
-  match req.path with
-  | ["register"] | ["auth", "login"] | ["auth", "mfa"]
-  | ["vault", "unlock"] | ["vault", "step-up"] => authCost
-  | _ => 1
+/-! ## Infrastructure backends -/
+
+/-- Assemble the authentication effect handlers (`clock`, SQLite `nullifier` & `issue`, and
+key-rotating `vaultSealer` verification) for `Auth.compile`. -/
+def vaultAuthInfra (store : VaultStore) (keyRing : KeyRing) (wallClockSec : IO Nat) :
+    AuthInfra IO SessionState Nat Nat KeyedToken (SealError DecodeError) :=
+  let sealer := vaultSealer keyRing
+  { clock := ⟨fun _ ↦ wallClockSec⟩
+    nullifier := store.nullifierHandler
+    issue := store.issueHandler sealer
+    verify := ⟨fun tok ↦ pure (sealer.verify tok)⟩ }
+
+/-- Allocate a thread-safe, bounded, evicting fixed-window rate limiter for the vault server. -/
+def mkVaultRateLimiter (windowCfg : FixedWindowConfig Nat Nat) (monoClockMs : IO Nat)
+    (maxKeys : Nat := defaultMaxLimiterKeys) :
+    IO (Handler IO (RateLimitE String Nat)) :=
+  mkConcurrentFixedWindow windowCfg monoClockMs delaySecondsFromMillis maxKeys
+
+/-! ## HTTP middleware layers (innermost to outermost) -/
+
+/-- **Layer 1 (public routes):** Stateless HTTP handler for `publicApi` (`GET /health`,
+`POST /register`). -/
+def publicHttpHandler (store : VaultStore) : Handler IO (HttpWire HttpBody) :=
+  (httpServer publicApi).apply (ApiGroup.toPFunctorHandler (publicHandlers store))
+
+/-- **Layer 2 (session routes):** Stateful `vaultApi` wrapped in `Auth.compile` and
+`bearerServerMiddleware` (`TokenTextCodec.keyedToken`), backed by `vaultAuthInfra`. -/
+def sessionHttpHandler (store : VaultStore) (keyRing : KeyRing) (wallClockSec : IO Nat)
+    (tokenTtlSeconds : Nat) (bearer : BearerConfig := {}) :
+    Handler IO (HttpWire HttpBody) :=
+  let app := ApiGroup.toServer (vaultHandlers store wallClockSec)
+  let backend := (vaultAuthInfra store keyRing wallClockSec).withServer app
+  let middleware :=
+    (bearerServerMiddleware vaultApi bearer TokenTextCodec.keyedToken).andThen
+      (compile (vaultAuthConfig tokenTtlSeconds) vaultCodec)
+  middleware.apply backend
+
+/-- **Layer 3 (route mounting):** Dispatches public routes to `publicHandler` and all other
+routes (plus merged `405 Allow` responses) to `sessionHandler`. -/
+def mountedHttpHandler (publicHandler sessionHandler : Handler IO (HttpWire HttpBody))
+    (bearer : BearerConfig := {}) : Handler IO (HttpWire HttpBody) :=
+  mountPublicAndSession publicApi vaultApi publicHandler sessionHandler bearer
+
+/-- **Layer 4 (rate limiting):** Wraps an inner HTTP handler with outer per-IP weighted
+`httpThrottle` backed by `limiter`. -/
+def withVaultThrottle (authCost : Nat) (limiter : Handler IO (RateLimitE String Nat))
+    (inner : Handler IO (HttpWire HttpBody)) : Handler IO (HttpWire HttpBody) :=
+  (httpThrottle (vaultThrottleConfig authCost)).apply (Handler.sum inner limiter)
+
+/-! ## Server assembly and lifecycle -/
 
 /-- Build the full HTTP `Handler IO (HttpWire HttpBody)` for the password manager from an open
-`VaultStore` and `VaultServerConfig`. -/
+`VaultStore` and `VaultServerConfig`: prunes expired nullifiers on startup, allocates the rate
+limiter, and composes layers 1–4. -/
 def buildVaultHandler (store : VaultStore) (cfg : VaultServerConfig) :
     IO (Handler IO (HttpWire HttpBody)) := do
   let nowSec ← cfg.wallClockSec
   let _ ← store.pruneExpiredNullifiers nowSec
-  let pubHandler : Handler IO (HttpWire HttpBody) :=
-    (httpServer publicApi).apply (ApiGroup.toPFunctorHandler (publicHandlers store))
-  let sealer := vaultSealer cfg.keyRing
-  let infra : AuthInfra IO SessionState Nat Nat KeyedToken (SealError DecodeError) := {
-    clock := ⟨fun _ ↦ cfg.wallClockSec⟩
-    nullifier := store.nullifierHandler
-    issue := store.issueHandler sealer
-    verify := ⟨fun tok ↦ pure (sealer.verify tok)⟩
-  }
-  let authBackend := infra.withServer (ApiGroup.toServer (vaultHandlers store cfg.wallClockSec))
-  let authCfg : AuthConfig SessionState Nat := AuthConfig.ofTtl fun
-    | .mfaPending _ _ => some (min cfg.tokenTtlSeconds 300)
-    | .stepUp _ => some (min cfg.tokenTtlSeconds 120)
-    | .closed => some 60
-    | _ => some cfg.tokenTtlSeconds
-  let sessionHandler : Handler IO (HttpWire HttpBody) :=
-    ((bearerServerMiddleware vaultApi cfg.bearer TokenTextCodec.keyedToken).andThen
-      (compile authCfg vaultCodec)).apply authBackend
-  let mounted : Handler IO (HttpWire HttpBody) :=
-    mountPublicAndSession publicApi vaultApi pubHandler sessionHandler cfg.bearer
-  let windowMs := max 1 cfg.rateLimitWindowMs
-  let windowCfg : FixedWindowConfig Nat Nat := {
-    limit := cfg.rateLimitPerWindow
-    windowOf := fun t ↦ t / windowMs
-    windowEnd := fun w ↦ (w + 1) * windowMs
-  }
-  let limiter ← mkConcurrentFixedWindow windowCfg cfg.monoClockMs delaySecondsFromMillis
-    cfg.maxRateLimitKeys
-  let throttleCfg : HttpThrottleConfig String Nat := {
-    key := fun req ↦
-      if req.method == .get && req.path == ["health"] then none
-      else some (extractClientIp req.remoteAddr)
-    cost := requestRateCost cfg.authRequestCost
-    retryAfterHeader := fun delaySec ↦ toString (max 1 delaySec)
-    message := "Rate limit exceeded"
-  }
-  pure ((httpThrottle throttleCfg).apply (Handler.sum mounted limiter))
+  let windowCfg := vaultWindowConfig cfg.rateLimitPerWindow cfg.rateLimitWindowMs
+  let limiter ← mkVaultRateLimiter windowCfg cfg.monoClockMs cfg.maxRateLimitKeys
+  let pub := publicHttpHandler store
+  let sess := sessionHttpHandler store cfg.keyRing cfg.wallClockSec cfg.tokenTtlSeconds cfg.bearer
+  let mounted := mountedHttpHandler pub sess cfg.bearer
+  pure (withVaultThrottle cfg.authRequestCost limiter mounted)
 
 /-- Open `cfg.dbPath`, construct the password manager handler, and serve until shutdown. -/
 def serveVault (cfg : VaultServerConfig) : IO Unit := do
