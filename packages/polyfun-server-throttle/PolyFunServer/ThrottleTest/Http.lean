@@ -88,12 +88,21 @@ def runReq (now : Nat) (req : HttpRequest HttpBody) (st : WindowState String Nat
   lookupHeader r5.headers "retry-after" == some "2" &&
   r6.status.toCode == 200 && c6 == 4
 
--- 3. `delaySecondsFromMillis` computes ceiling delay-seconds.
+-- 3. `delaySecondsFromMillis` computes ceiling delay-seconds and `extractClientIp` strips ports.
 #guard
   delaySecondsFromMillis 1000 1000 == 0 &&
   delaySecondsFromMillis 1000 1001 == 1 &&
   delaySecondsFromMillis 1000 2000 == 1 &&
-  delaySecondsFromMillis 1000 2001 == 2
+  delaySecondsFromMillis 1000 2001 == 2 &&
+  extractClientIp (some "127.0.0.1:54321") == "127.0.0.1" &&
+  extractClientIp (some "127.0.0.1") == "127.0.0.1" &&
+  extractClientIp (some "[::1]:54321") == "::1" &&
+  extractClientIp (some "::1") == "::1" &&
+  extractClientIp none == "unknown" &&
+  extractClientIp (some "") == "unknown" &&
+  extractClientIp (some ":54321") == "unknown" &&
+  extractClientIp (some "[]:1234") == "unknown" &&
+  extractClientIp (some "[::1") == "unknown"
 
 -- 4. Instantiate all kernel-verified HTTP throttle laws.
 example (app : Handler Id (HttpWire HttpBody)) (limiter : Handler Id (RateLimitE String Nat))

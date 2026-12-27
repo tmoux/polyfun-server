@@ -151,7 +151,25 @@ theorem httpThrottle_withinCharge (cfg : HttpThrottleConfig Key Retry)
 
 end Laws
 
-/-! ## RFC 9110 `Retry-After` helpers and concurrent O(1) fixed-window handler -/
+/-! ## RFC 9110 `Retry-After` helpers, client-IP extraction, and concurrent O(1) limiter -/
+
+/-- Extract the client IP address from `HttpRequest.remoteAddr`, stripping any `:port` suffix for
+both IPv4 (`"127.0.0.1:54321"`) and bracketed IPv6 (`"[::1]:54321"`). Falls back to `fallback`
+when `remoteAddr` is `none`, empty, or malformed (e.g. `":54321"`, `"[]:1234"`, `"[::1"`). -/
+def extractClientIp (remoteAddr : Option String) (fallback : String := "unknown") : String :=
+  match remoteAddr with
+  | none => fallback
+  | some addr =>
+    if addr.isEmpty then
+      fallback
+    else if addr.startsWith "[" then
+      match (addr.drop 1).toString.splitOn "]" with
+      | ip :: _ :: _ => if ip.isEmpty then fallback else ip
+      | _ => fallback
+    else
+      match addr.splitOn ":" with
+      | [ip, _port] => if ip.isEmpty then fallback else ip
+      | _ => addr
 
 /-- Relative `delay-seconds` from two second-resolution timestamps `(now, retryAt)`. -/
 def delaySeconds (now retryAt : Nat) : Nat :=

@@ -171,11 +171,11 @@ namespace Sealer
 variable {C : Type u} {E : Type v}
 
 /-- The HMAC-SHA256 sealer: the tag is `HMAC(key, payload)`. Deterministic (`Seed := Unit`).
-Tags are compared with ordinary equality, which is not constant-time. -/
+Tags are verified in constant time with `constantTimeEq`. -/
 def hmac (key : ByteArray) (codec : ByteCodec C E) : Sealer C SealedToken Unit (SealError E) where
   mint c _ := let payload := codec.encode c; ⟨payload, hmacSha256 key payload⟩
   verify t :=
-    if t.tag = hmacSha256 key t.payload then
+    if constantTimeEq t.tag (hmacSha256 key t.payload) then
       (codec.decode t.payload).mapError .badPayload
     else
       .error .badTag
