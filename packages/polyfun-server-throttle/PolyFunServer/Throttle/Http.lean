@@ -16,9 +16,10 @@ Adapts `PolyFunServer.Throttle` onto `PolyFunServer.Api.HttpWire HttpBody`:
   `HTTP-date`).
 * `httpThrottle`: `Middleware (HttpWire HttpBody) (HttpWire HttpBody + RateLimitE Key Retry)`
   built directly by composing `mapRateLimitResponse` (`Middleware.ofLens`) with `throttle`.
-* `concurrentFixedWindow` / `mkConcurrentFixedWindow`: thread-safe O(1) `IO` handler for
-  `RateLimitE Key Retry` backed by a `Std.Mutex (Std.HashMap Key (Win × Nat))` that reads the
-  clock inside the critical section (preserving per-key monotonicity) and converts `(now, retryAt)`
+* `concurrentFixedWindow` / `mkConcurrentFixedWindow`: thread-safe bounded, evicting `IO` handler
+  for `RateLimitE Key Retry` backed by a `Std.Mutex (BoundedWindowState Key Win)` that reads the
+  clock inside the critical section (preserving per-key monotonicity), scans expired windows at
+  most once per saturated window, mutates in place via `modifyGet`, and converts `(now, retryAt)`
   into a compliant retry-after payload (e.g. via `delaySeconds` or `delaySecondsFromMillis`).
 
 ## Main statements
@@ -151,7 +152,7 @@ theorem httpThrottle_withinCharge (cfg : HttpThrottleConfig Key Retry)
 
 end Laws
 
-/-! ## RFC 9110 `Retry-After` helpers, client-IP extraction, and concurrent O(1) limiter -/
+/-! ## RFC 9110 `Retry-After` helpers, client-IP extraction, and bounded concurrent limiter -/
 
 /-- Extract the client IP address from `HttpRequest.remoteAddr`, stripping any `:port` suffix for
 both IPv4 (`"127.0.0.1:54321"`) and bracketed IPv6 (`"[::1]:54321"`). Falls back to `fallback`
@@ -180,37 +181,234 @@ suitable for pairing `PolyFunServer.Http.monotonicMillisClock` with RFC 9110 `Re
 def delaySecondsFromMillis (now retryAt : Nat) : Nat :=
   (retryAt - now + 999) / 1000
 
-/-- Thread-safe O(1) `IO` handler for `RateLimitE Key Retry` backed by a `Std.Mutex`
-protecting a `Std.HashMap Key (Win × Nat)`. Reads `clock` inside the mutex critical section
-so per-key window timestamps remain nondecreasing under concurrency, and transforms
-`(now, windowEnd)` through `toRetry` (e.g. `delaySeconds` or `delaySecondsFromMillis`). -/
+/-- State held by a bounded, evicting fixed-window limiter. Tracks `lastEvictWindow` so a
+saturated active window scans the table for expired entries at most once per window (preventing
+`O(N · maxKeys)` mutex starvation under sustained new-key floods). -/
+structure BoundedWindowState (Key Win : Type) [BEq Key] [Hashable Key] where
+  /-- Active per-key `(window, usedCost)` counters. -/
+  entries : Std.HashMap Key (Win × Nat) := ∅
+  /-- Last window in which a full-table eviction left the map saturated. -/
+  lastEvictWindow : Option Win := none
+
+/-- Remove all entries from `st` whose stored window differs from `w`. Assumes nondecreasing
+window identifiers (monotonic clock and `windowOf`). -/
+def evictExpired {Key Win : Type} [BEq Key] [Hashable Key] [DecidableEq Win]
+    (w : Win) (st : Std.HashMap Key (Win × Nat)) : Std.HashMap Key (Win × Nat) :=
+  st.filter fun _ entry ↦ decide (entry.1 = w)
+
+/-- Removing expired entries never increases the map size. -/
+theorem evictExpired_size_le {Key Win : Type}
+    [BEq Key] [Hashable Key] [EquivBEq Key] [LawfulHashable Key] [DecidableEq Win]
+    (w : Win) (st : Std.HashMap Key (Win × Nat)) :
+    (evictExpired w st).size ≤ st.size :=
+  Std.HashMap.size_filter_le_size
+
+/-- Bounded, evicting fixed-window transition over `BoundedWindowState`.
+* If `k` is already present, updates its counter in place without growing the map.
+* If `k` is absent and `cost > cfg.limit`, denies immediately without scanning or allocating.
+* If `k` is absent and `entries.size ≥ maxKeys`, evicts entries from expired windows at most once
+  per window; if still at capacity, **fails closed** (`.deny`) so memory stays bounded by
+  `maxKeys`. -/
+def stepBounded {Key Win Time : Type} [BEq Key] [Hashable Key] [DecidableEq Win]
+    (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
+    (now : Time) (k : Key) (cost : Nat)
+    (bstate : BoundedWindowState Key Win) : Decision Time × BoundedWindowState Key Win :=
+  let w := cfg.windowOf now
+  let st := bstate.entries
+  match st[k]? with
+  | some (w', used) =>
+    let cur := if w' = w then used else 0
+    if cur + cost ≤ cfg.limit then
+      (.allow, { bstate with entries := st.insert k (w, cur + cost) })
+    else
+      (.deny (cfg.windowEnd w), bstate)
+  | none =>
+    if cost ≤ cfg.limit then
+      if st.size < maxKeys then
+        (.allow, { bstate with entries := st.insert k (w, cost) })
+      else if maxKeys == 0 || bstate.lastEvictWindow == some w then
+        (.deny (cfg.windowEnd w), bstate)
+      else
+        let st1 := evictExpired w st
+        if st1.size < maxKeys then
+          (.allow, { entries := st1.insert k (w, cost), lastEvictWindow := none })
+        else
+          (.deny (cfg.windowEnd w), { entries := st1, lastEvictWindow := some w })
+    else
+      (.deny (cfg.windowEnd w), bstate)
+
+/-- Kernel-verified OOM bound: `stepBounded` preserves `entries.size ≤ maxKeys` whenever it holds
+initially. -/
+theorem stepBounded_size_le {Key Win Time : Type}
+    [BEq Key] [Hashable Key] [EquivBEq Key] [LawfulHashable Key] [DecidableEq Win]
+    (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
+    (now : Time) (k : Key) (cost : Nat)
+    (bstate : BoundedWindowState Key Win) (hsize : bstate.entries.size ≤ maxKeys) :
+    (stepBounded cfg maxKeys now k cost bstate).2.entries.size ≤ maxKeys := by
+  unfold stepBounded
+  dsimp only
+  cases hget : bstate.entries[k]? with
+  | some entry =>
+    dsimp only
+    set cur := if entry.1 = cfg.windowOf now then entry.2 else 0
+    by_cases hlim : cur + cost ≤ cfg.limit
+    · simp only [hlim, ↓reduceIte]
+      have hmem : k ∈ bstate.entries := Std.HashMap.mem_iff_isSome_getElem?.mpr (by simp [hget])
+      rw [Std.HashMap.size_insert, ite_eq_left hmem]
+      exact hsize
+    · simp only [hlim, ↓reduceIte]
+      exact hsize
+  | none =>
+    dsimp only
+    by_cases hc : cost ≤ cfg.limit
+    · simp only [hc, ↓reduceIte]
+      by_cases hlt : bstate.entries.size < maxKeys
+      · simp only [hlt, ↓reduceIte]
+        exact Nat.le_trans Std.HashMap.size_insert_le hlt
+      · simp only [hlt, ↓reduceIte]
+        by_cases hskip : (maxKeys == 0 || bstate.lastEvictWindow == some (cfg.windowOf now)) = true
+        · simp only [hskip, ↓reduceIte]
+          exact hsize
+        · simp only [hskip, Bool.false_eq_true, ↓reduceIte]
+          set st1 := evictExpired (cfg.windowOf now) bstate.entries
+          by_cases hlt1 : st1.size < maxKeys
+          · simp only [hlt1, ↓reduceIte]
+            exact Nat.le_trans Std.HashMap.size_insert_le hlt1
+          · simp only [hlt1, ↓reduceIte]
+            exact Nat.le_trans (evictExpired_size_le _ _) hsize
+    · simp only [hc, ↓reduceIte]
+      exact hsize
+
+/-- `stepBounded` preserves `WithinLimit` across all branches including eviction. -/
+theorem stepBounded_preserves_withinLimit {Key Win Time : Type}
+    [BEq Key] [Hashable Key] [LawfulBEq Key] [LawfulHashable Key] [DecidableEq Win]
+    (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
+    (now : Time) (k : Key) (cost : Nat)
+    (bstate : BoundedWindowState Key Win)
+    (hwl : WithinLimit cfg (fun x : Key ↦ bstate.entries[x]?)) :
+    WithinLimit cfg (fun x : Key ↦ (stepBounded cfg maxKeys now k cost bstate).2.entries[x]?) := by
+  have hInsert : ∀ {st : Std.HashMap Key (Win × Nat)} {w : Win} {u : Nat},
+      WithinLimit cfg (fun x : Key ↦ st[x]?) → u ≤ cfg.limit →
+      WithinLimit cfg (fun x : Key ↦ (st.insert k (w, u))[x]?) := by
+    intro st w u hst hu k' w' u' hk'
+    dsimp only at hk'
+    rw [Std.HashMap.getElem?_insert] at hk'
+    by_cases heq : (k == k') = true
+    · simp only [heq, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hk'
+      omega
+    · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hk'
+      exact hst k' w' u' hk'
+  have hevict : WithinLimit cfg
+      (fun x : Key ↦ (evictExpired (cfg.windowOf now) bstate.entries)[x]?) := by
+    intro k' w' u' hget
+    dsimp only [evictExpired] at hget
+    rw [Std.HashMap.getElem?_filter] at hget
+    cases hb : bstate.entries[k']? with
+    | none => simp [hb] at hget
+    | some e =>
+      simp only [hb, Option.pfilter_eq_some_iff] at hget
+      cases hget.1
+      exact hwl k' w' u' hb
+  unfold stepBounded
+  dsimp only
+  cases hget : bstate.entries[k]? with
+  | some entry =>
+    dsimp only
+    set cur := if entry.1 = cfg.windowOf now then entry.2 else 0
+    by_cases hlim : cur + cost ≤ cfg.limit
+    · simp only [hlim, ↓reduceIte]; exact hInsert hwl hlim
+    · simp only [hlim, ↓reduceIte]; exact hwl
+  | none =>
+    dsimp only
+    by_cases hc : cost ≤ cfg.limit
+    · simp only [hc, ↓reduceIte]
+      by_cases hlt : bstate.entries.size < maxKeys
+      · simp only [hlt, ↓reduceIte]; exact hInsert hwl hc
+      · simp only [hlt, ↓reduceIte]
+        by_cases hskip : (maxKeys == 0 || bstate.lastEvictWindow == some (cfg.windowOf now)) = true
+        · simp only [hskip, ↓reduceIte]; exact hwl
+        · simp only [hskip, Bool.false_eq_true, ↓reduceIte]
+          by_cases hlt1 : (evictExpired (cfg.windowOf now) bstate.entries).size < maxKeys
+          · simp only [hlt1, ↓reduceIte]; exact hInsert hevict hc
+          · simp only [hlt1, ↓reduceIte]; exact hevict
+    · simp only [hc, ↓reduceIte]; exact hwl
+
+/-- On any key already tracked in `bstate.entries`, `stepBounded` produces the exact same decision
+as the pure reference `step` function. -/
+theorem stepBounded_existing_fst_eq {Key Win Time : Type}
+    [BEq Key] [Hashable Key] [DecidableEq Key] [DecidableEq Win]
+    (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
+    (now : Time) (k : Key) (cost : Nat)
+    (bstate : BoundedWindowState Key Win) {entry : Win × Nat}
+    (hget : bstate.entries[k]? = some entry) :
+    (stepBounded cfg maxKeys now k cost bstate).1 =
+      (step cfg (fun x ↦ bstate.entries[x]?) now k cost).1 := by
+  simp only [stepBounded, step, usedIn, hget]
+  split <;> split <;> rfl
+
+/-- When `bstate.entries.size < maxKeys`, `stepBounded` agrees with `step` on both decision and
+resulting map contents. -/
+theorem stepBounded_eq_of_lt {Key Win Time : Type}
+    [BEq Key] [Hashable Key] [LawfulBEq Key] [LawfulHashable Key]
+    [DecidableEq Key] [DecidableEq Win]
+    (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
+    (now : Time) (k : Key) (cost : Nat)
+    (bstate : BoundedWindowState Key Win) (hlt : bstate.entries.size < maxKeys) :
+    let (d, bs') := stepBounded cfg maxKeys now k cost bstate
+    (d, fun x : Key ↦ bs'.entries[x]?) = step cfg (fun x ↦ bstate.entries[x]?) now k cost := by
+  have hFun : ∀ (st : Std.HashMap Key (Win × Nat)) (v : Win × Nat),
+      (fun x : Key ↦ (st.insert k v)[x]?) = fun x ↦ if x = k then some v else st[x]? := by
+    intro st v; funext x
+    rw [Std.HashMap.getElem?_insert]
+    by_cases hkx : k = x
+    · subst hkx; simp
+    · simp [hkx, Ne.symm hkx]
+  unfold stepBounded step usedIn
+  dsimp only
+  cases hget : bstate.entries[k]? with
+  | some entry =>
+    dsimp only
+    by_cases hlim : (if entry.1 = cfg.windowOf now then entry.2 else 0) + cost ≤ cfg.limit
+    · simp only [hlim, ↓reduceIte, hFun]
+    · simp only [hlim, ↓reduceIte]
+  | none =>
+    simp only [hlt, ↓reduceIte, Nat.zero_add]
+    by_cases hc : cost ≤ cfg.limit
+    · simp only [hc, ↓reduceIte, hFun]
+    · simp only [hc, ↓reduceIte]
+
+/-- Default upper bound on distinct tracked keys in `concurrentFixedWindow`. -/
+def defaultMaxLimiterKeys : Nat := 16384
+
+/-- Thread-safe, bounded, evicting `IO` handler for `RateLimitE Key Retry` backed by a `Std.Mutex`
+protecting a `BoundedWindowState Key Win`. Reads `clock` inside the mutex critical section so
+per-key window timestamps remain nondecreasing under concurrency, delegates state updates to
+`stepBounded` via `modifyGet` (preserving linear in-place mutation and `entries.size ≤ maxKeys`,
+guaranteed unconditionally when initialized empty via `mkConcurrentFixedWindow`), and transforms
+`(now, windowEnd)` through `toRetry`. -/
 @[simps]
 def concurrentFixedWindow {Key Win Time Retry : Type}
     [BEq Key] [Hashable Key] [DecidableEq Win]
     (cfg : FixedWindowConfig Win Time) (clock : IO Time)
     (toRetry : Time → Time → Retry)
-    (state : Std.Mutex (Std.HashMap Key (Win × Nat))) :
+    (state : Std.Mutex (BoundedWindowState Key Win))
+    (maxKeys : Nat := defaultMaxLimiterKeys) :
     Handler IO (RateLimitE Key Retry) where
   toFun q := state.atomically do
     let now ← liftM clock
-    let st ← get
-    let w := cfg.windowOf now
-    let used := match st[q.1]? with
-      | some (w', c) => if w' = w then c else 0
-      | none => 0
-    if used + q.2 ≤ cfg.limit then
-      set (st.insert q.1 (w, used + q.2))
-      pure .allow
-    else
-      pure (.deny (toRetry now (cfg.windowEnd w)))
+    let dec ← modifyGet (stepBounded cfg maxKeys now q.1 q.2)
+    pure (match dec with
+      | .allow => .allow
+      | .deny retryAt => .deny (toRetry now retryAt))
 
-/-- Allocate a fresh mutex-protected O(1) fixed-window limiter handler in `IO`. -/
+/-- Allocate a fresh bounded, evicting mutex-protected fixed-window limiter handler in `IO`. -/
 def mkConcurrentFixedWindow {Key Win Time Retry : Type}
     [BEq Key] [Hashable Key] [DecidableEq Win]
     (cfg : FixedWindowConfig Win Time) (clock : IO Time)
-    (toRetry : Time → Time → Retry) :
+    (toRetry : Time → Time → Retry)
+    (maxKeys : Nat := defaultMaxLimiterKeys) :
     IO (Handler IO (RateLimitE Key Retry)) := do
-  let state ← Std.Mutex.new (∅ : Std.HashMap Key (Win × Nat))
-  pure (concurrentFixedWindow cfg clock toRetry state)
+  let state ← Std.Mutex.new ({} : BoundedWindowState Key Win)
+  pure (concurrentFixedWindow cfg clock toRetry state maxKeys)
 
 end PolyFunServer.Throttle
