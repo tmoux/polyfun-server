@@ -1,0 +1,32 @@
+name = "polyfun-server-http"
+defaultTargets = ["PolyFunServer.Http"]
+packagesDir = "../../.lake/packages"
+buildDir = "../../.lake/build"
+testDriver = "http_test"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["PolyFunServer.Http"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "polyfun-server-core"
+path = "../polyfun-server-core"
+
+[[require]]
+name = "polyfun-server-api"
+path = "../polyfun-server-api"
+
+[[lean_lib]]
+name = "PolyFunServer.Http"
+roots = ["PolyFunServer.Http"]
+globs = ["PolyFunServer.Http", "PolyFunServer.Http.+"]
+
+[[lean_exe]]
+name = "http_test"
+root = "PolyFunServer.HttpTest.Main"
