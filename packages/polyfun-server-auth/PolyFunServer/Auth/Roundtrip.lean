@@ -157,9 +157,16 @@ private theorem honest_step [LE Time] [DecidableLE Time]
     unfold afterVerify
     rw [ProtocolCodec.Lawful.decodeReq_encodeReq]
     cases hcon : (P.usage sc r).consumesToken
-    · simp only [hcon, nextState]
-      exact runApp_client_finish srv (pure now) cfg codec B seed now
-        (some ⟨sc, idc, expc⟩) sc r (some tok) refSt (fun _ _ ↦ Handler.Stateful.run_pure _ _ _)
+    · cases hchk : cfg.checkRevocationOnBorrow
+      · simp only [hcon, Bool.false_eq_true, ↓reduceIte, nextState]
+        exact runApp_client_finish srv (pure now) cfg codec B seed now
+          (some ⟨sc, idc, expc⟩) sc r (some tok) refSt (fun _ _ ↦ Handler.Stateful.run_pure _ _ _)
+      · simp only [hcon, ↓reduceIte]
+        rw [Handler.Stateful.run_liftBind, refBackend_opIsSpent]
+        simp only [hnotspent, decide_false, Bool.false_eq_true, ↓reduceIte, pure_bind]
+        simp only [nextState, hcon]
+        exact runApp_client_finish srv (pure now) cfg codec B seed now
+          (some ⟨sc, idc, expc⟩) sc r (some tok) refSt (fun _ _ ↦ Handler.Stateful.run_pure _ _ _)
     · simp only [hcon]
       rw [Handler.Stateful.run_liftBind, refBackend_opBurn]
       simp only [hnotspent, ↓reduceIte, pure_bind]

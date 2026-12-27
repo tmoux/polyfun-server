@@ -14,12 +14,16 @@ store, token issue, token verify).
 
 On a `.consume` transition with a presented token, the incoming token is decoded first
 (`decodeReq` before burn) and then **burned before the application handler runs**. This
-ensures at-most-once execution even under failures or adversarial interleavings.
+ensures at-most-once execution even under failures or adversarial interleavings. On
+non-consuming transitions (`.borrow` / `.spawn`) with a presented token, when
+`AuthConfig.checkRevocationOnBorrow` is `true` (default), `opIsSpent` rejects tokens already
+consumed earlier. Note: under concurrent execution, revocation checks linearize at `opIsSpent` /
+`opBurn` rather than holding a lock across arbitrary `opApp` I/O.
 
 ## Main definitions
 
 * `ServerInner`, `AuthConfig`, `AuthConfig.ofTtl`, and operation constructors `opApp`, `opNow`,
-  `opBurn`, `opIssue`, `opVerify`.
+  `opBurn`, `opIsSpent`, `opIssue`, `opVerify`.
 * `runApp`, `afterVerify`, `compile`.
 * `appCallCharge`: charges `1` per application call and `0` per infrastructure call.
 
@@ -48,13 +52,25 @@ abbrev ServerInner {S : Type} (P : Protocol.{0, uA, 0} S) (Id Time Tok TokErr : 
 structure AuthConfig (S Time : Type) where
   /-- Computes the optional expiry timestamp for a token minted at `(now, s)`. -/
   expiry : Time → S → Option Time := fun _ _ ↦ none
+  /-- Check read-only revocation (`NullifierOp.isSpent`) before running non-consuming
+  (`.borrow` / `.spawn`) calls with a presented token, blocking reuse after a consuming
+  transition. -/
+  checkRevocationOnBorrow : Bool := true
 
 /-- Construct an `AuthConfig` from a relative per-state lifetime `ttl`. -/
-def AuthConfig.ofTtl {S Time : Type} [Add Time] (ttl : S → Option Time) : AuthConfig S Time where
+def AuthConfig.ofTtl {S Time : Type} [Add Time] (ttl : S → Option Time)
+    (checkRevocationOnBorrow : Bool := true) : AuthConfig S Time where
   expiry now s := (ttl s).map (now + ·)
+  checkRevocationOnBorrow := checkRevocationOnBorrow
 
 @[simp] theorem AuthConfig.ofTtl_expiry {S Time : Type} [Add Time] (ttl : S → Option Time)
-    (now : Time) (s : S) : (AuthConfig.ofTtl ttl).expiry now s = (ttl s).map (now + ·) := rfl
+    (checkRevocationOnBorrow : Bool) (now : Time) (s : S) :
+    (AuthConfig.ofTtl ttl checkRevocationOnBorrow).expiry now s = (ttl s).map (now + ·) := rfl
+
+@[simp] theorem AuthConfig.ofTtl_checkRevocationOnBorrow {S Time : Type} [Add Time]
+    (ttl : S → Option Time) (checkRevocationOnBorrow : Bool) :
+    (AuthConfig.ofTtl ttl checkRevocationOnBorrow).checkRevocationOnBorrow =
+      checkRevocationOnBorrow := rfl
 
 section Ops
 
@@ -72,7 +88,11 @@ abbrev opNow : (ServerInner P Id Time Tok TokErr).A :=
 
 /-- Atomically burn revocation identifier `id` (with optional expiry `exp`). -/
 abbrev opBurn (id : Id) (exp : Option Time) : (ServerInner P Id Time Tok TokErr).A :=
-  .inr (.inr (.inl (id, exp)))
+  .inr (.inr (.inl (.burn id exp)))
+
+/-- Read-only check whether revocation identifier `id` has already been spent. -/
+abbrev opIsSpent (id : Id) : (ServerInner P Id Time Tok TokErr).A :=
+  .inr (.inr (.inl (.isSpent id)))
 
 /-- Mint a fresh token for protocol state `s` and optional expiry `exp`. -/
 abbrev opIssue (s : S) (exp : Option Time) : (ServerInner P Id Time Tok TokErr).A :=
@@ -104,7 +124,8 @@ def runApp (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp DErr
       FreeM.pure (.ok ⟨codec.encodeResp s r b, none⟩)
 
 /-- Decode the request body at state `s`, burn the token before calling the application
-handler if the transition consumes its token, and run the application handler. -/
+handler if the transition consumes its token (or check `opIsSpent` on non-consuming calls when
+`cfg.checkRevocationOnBorrow` is enabled), and run the application handler. -/
 def afterVerify (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp DErr)
     (now : Time) (claims : Option (TokenClaims S Id Time)) (s : S) (body : Wire) :
     FreeM (ServerInner P Id Time Tok TokErr)
@@ -117,11 +138,19 @@ def afterVerify (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp
       FreeM.liftBind (opBurn c.id c.exp) fun (fresh : Bool) ↦
         if fresh then runApp cfg codec now (some c) s r
         else FreeM.pure (.error .replayed)
-    | _, _ => runApp cfg codec now claims s r
+    | false, some c =>
+      if cfg.checkRevocationOnBorrow then
+        FreeM.liftBind (opIsSpent c.id) fun (spent : Bool) ↦
+          if spent then FreeM.pure (.error .replayed)
+          else runApp cfg codec now (some c) s r
+      else
+        runApp cfg codec now (some c) s r
+    | _, none => runApp cfg codec now none s r
 
 /-- Compile a stateful session protocol into a stateless server middleware: read the clock,
 verify any incoming token and check expiry, decode the request at the verified state, burn on
-`.consume` before running the handler, invoke the application handler with parent claims as
+`.consume` (or check `opIsSpent` on non-consuming calls when `cfg.checkRevocationOnBorrow` is
+`true`) before running the handler, invoke the application handler with parent claims as
 context, mint a new token when `mintsToken` is `true`, and encode the response. -/
 @[simps]
 def compile [LE Time] [DecidableLE Time] (cfg : AuthConfig S Time)
@@ -165,7 +194,19 @@ private theorem afterVerify_atMostOneAppCall (cfg : AuthConfig S Time)
   | ok r =>
     dsimp only
     cases (P.usage s r).consumesToken with
-    | false => exact runApp_atMostOneAppCall cfg codec now claims s r
+    | false =>
+      cases claims with
+      | none => exact runApp_atMostOneAppCall cfg codec now none s r
+      | some c =>
+        cases cfg.checkRevocationOnBorrow with
+        | false => exact runApp_atMostOneAppCall cfg codec now (some c) s r
+        | true =>
+          simp only [↓reduceIte]
+          rw [FreeM.isChargeBound_liftBind_iff]
+          refine ⟨by simp [appCallCharge], fun (spent : Bool) ↦ ?_⟩
+          cases spent
+          · simpa [appCallCharge] using runApp_atMostOneAppCall cfg codec now (some c) s r
+          · simp [appCallCharge]
     | true =>
       cases claims with
       | none => exact runApp_atMostOneAppCall cfg codec now none s r
@@ -207,7 +248,7 @@ assembly when wiring production or test backends. -/
 structure AuthInfra (m : Type → Type) (S Id Time Tok TokErr : Type) where
   /-- Current-time effect handler. -/
   clock : Handler m (ClockE Time)
-  /-- Atomic revocation-ID test-and-set store handler. -/
+  /-- Revocation-ID store handler (`burn` and read-only `isSpent`). -/
   nullifier : Handler m (NullifierE Id Time)
   /-- Token minting handler. -/
   issue : Handler m (IssueE S Time Tok)

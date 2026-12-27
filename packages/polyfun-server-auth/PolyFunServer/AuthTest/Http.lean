@@ -407,10 +407,7 @@ def authTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
   let infra : AuthInfra (StateT RefStore Id) SessionState Nat Nat KeyedToken
       (SealError DecodeError) :=
     { clock := ⟨fun _ ↦ pure 10⟩
-      nullifier := ⟨fun q ↦ do
-        let st ← get
-        if q.1 ∈ st.spent then pure false
-        else set { st with spent := q.1 :: st.spent }; pure true⟩
+      nullifier := refNullifier
       issue := ⟨fun q ↦ do
         let st ← get
         set { st with counter := st.counter + 1 }

@@ -16,7 +16,8 @@ signing service in production, and by an adversary in security proofs.
 * `TokenClaims S Id Time`: what a token attests to: a protocol state, a revocation identifier,
   and an optional expiry time.
 * `ClockE Time`: read-only clock effect (`PFunctor.purePower Time`).
-* `NullifierE Id Time`: the atomic test-and-set store of spent revocation identifiers.
+* `NullifierOp Id Time` and `NullifierE Id Time`: the store of spent revocation identifiers,
+  supporting atomic test-and-set (`burn`) and read-only revocation checks (`isSpent`).
 * `IssueE`, `VerifyE`, `TokenE`: minting tokens for claims (the backend picks the identifier)
   and verifying tokens. Verification is an effect, not a pure function, so that an ideal world
   can answer it symbolically (only minted claims verify).
@@ -62,11 +63,18 @@ instance [HasSchema S] [LawfulHasSchema S] [HasSchema Id] [LawfulHasSchema Id] [
 
 end TokenClaims
 
-/-- The nullifier store. `burn (id, exp)` atomically marks `id` as spent and answers whether it
-was fresh, that is, not spent before. The expiry time lets an implementation forget `id` once
-any token carrying it has expired. -/
+/-- Operations supported by the revocation-identifier (`NullifierE`) store. -/
+inductive NullifierOp (Id Time : Type) : Type where
+  /-- Atomically mark `id` as spent and return `true` iff it was fresh (not spent before).
+  The optional expiry lets backends prune `id` once any token carrying it has expired. -/
+  | burn (id : Id) (exp : Option Time)
+  /-- Read-only revocation query: return `true` iff `id` has already been spent. -/
+  | isSpent (id : Id)
+  deriving DecidableEq, Repr
+
+/-- The nullifier store supporting atomic `burn` and read-only `isSpent` checks. -/
 abbrev NullifierE (Id Time : Type) : PFunctor.{0, 0} where
-  A := Id × Option Time
+  A := NullifierOp Id Time
   B _ := Bool
 
 /-- Minting tokens: `issue (s, exp)` returns a token for claims with state `s`, expiry `exp`,

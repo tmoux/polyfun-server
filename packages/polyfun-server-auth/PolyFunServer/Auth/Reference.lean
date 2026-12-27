@@ -33,16 +33,19 @@ structure RefStore where
   spent : List Nat := []
   deriving DecidableEq, Repr, Inhabited
 
-/-- Reference nullifier handler: accepts and records an identifier iff it is not in
-`st.spent`. Expiry hints are ignored. -/
+/-- Reference nullifier handler: `.burn` accepts and records an identifier iff it is not in
+`st.spent` (ignoring expiry hints); `.isSpent` reports membership without mutating state. -/
 @[simps]
 def refNullifier {m : Type → Type v} [Pure m] {Time : Type} :
     Handler.Stateful m RefStore (NullifierE Nat Time) where
-  toFun q := StateT.mk fun st ↦
-    if q.1 ∈ st.spent then
-      pure (false, st)
-    else
-      pure (true, { st with spent := q.1 :: st.spent })
+  toFun
+    | .burn id _ => StateT.mk fun st ↦
+      if id ∈ st.spent then
+        pure (false, st)
+      else
+        pure (true, { st with spent := id :: st.spent })
+    | .isSpent id => StateT.mk fun st ↦
+      pure (decide (id ∈ st.spent), st)
 
 /-- Reference token issuer: seals claims using `st.counter` as the fresh identifier and
 increments the counter. -/
@@ -103,6 +106,11 @@ variable (B : Sealer (TokenClaims S Nat Time) Tok Seed Err) (seed : Nat → Seed
     (refBackend srv clock B seed (opBurn (P := P) (Tok := Tok) (TokErr := Err) id exp)).run st =
       if id ∈ st.spent then pure (false, st)
       else pure (true, { st with spent := id :: st.spent }) := rfl
+
+@[simp] theorem refBackend_opIsSpent (id : Nat) (st : RefStore) :
+    (refBackend srv clock B seed
+        (opIsSpent (P := P) (Time := Time) (Tok := Tok) (TokErr := Err) id)).run st =
+      pure (decide (id ∈ st.spent), st) := rfl
 
 @[simp] theorem refBackend_opIssue (s : S) (exp : Option Time) (st : RefStore) :
     (refBackend srv clock B seed (opIssue (P := P) (Id := Nat) (TokErr := Err) s exp)).run st =

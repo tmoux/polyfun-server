@@ -209,13 +209,17 @@ def AuthInfra.concurrentRef {S Time Tok Seed Err : Type}
     (B : Sealer (TokenClaims S Nat Time) Tok Seed Err) (seed : Nat → Seed) :
     AuthInfra IO S Nat Time Tok Err where
   clock := ⟨fun _ ↦ clock⟩
-  nullifier := ⟨fun q ↦ store.atomically do
-    let st ← get
-    if q.1 ∈ st.spent then
-      pure false
-    else
-      set { st with spent := q.1 :: st.spent }
-      pure true⟩
+  nullifier := ⟨fun
+    | .burn id _ => store.atomically do
+      let st ← get
+      if id ∈ st.spent then
+        pure false
+      else
+        set { st with spent := id :: st.spent }
+        pure true
+    | .isSpent id => store.atomically do
+      let st ← get
+      pure (id ∈ st.spent)⟩
   issue := ⟨fun q ↦ do
     let id ← store.atomically do
       let st ← get

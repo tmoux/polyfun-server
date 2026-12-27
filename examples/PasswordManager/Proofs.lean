@@ -100,7 +100,7 @@ invalid state transition can be forged. -/
 theorem vault_ideal_run_safe (cfg : AuthConfig SessionState Nat)
     (oracle : IdealOracle vaultProto Nat Nat KeyedToken (SealError DecodeError))
     (envs : List (Envelope KeyedToken (HttpRequest HttpBody))) :
-    SafeGhost (runIdealTrace cfg vaultCodec oracle envs {}) :=
+    SafeGhost cfg.checkRevocationOnBorrow (runIdealTrace cfg vaultCodec oracle envs {}) :=
   ideal_run_safe cfg vaultCodec oracle envs
 
 /-- HTTP rate-limiting middleware enforces at most one downstream call per HTTP request

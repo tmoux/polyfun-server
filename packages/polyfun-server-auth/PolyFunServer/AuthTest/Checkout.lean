@@ -309,6 +309,37 @@ def remoteResult :
     (r2 matches .ok ⟨_, some _⟩) && (r3 matches .ok ⟨_, some _⟩)
   | _ => false
 
+-- 8. After `pay` (`.consume`), both `.borrow` (`viewCart`) and `.spawn` (`addItem`) with the
+--    consumed cart token are rejected with `.replayed` when `checkRevocationOnBorrow = true`,
+--    and allowed when `false`.
+#guard
+  let loginEnv : Envelope SealedToken Lean.Json :=
+    ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
+  let (r1, st1) := callWire 100 loginEnv {}
+  match r1 with
+  | .ok ⟨_, some cartTok⟩ =>
+    let payEnv : Envelope SealedToken Lean.Json :=
+      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
+    let (r2, st2) := callWire 105 payEnv st1
+    let viewEnv : Envelope SealedToken Lean.Json :=
+      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
+    let spawnEnv : Envelope SealedToken Lean.Json :=
+      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "post-pay")⟩
+    let (rBorrowStrict, _) := callWire 106 viewEnv st2
+    let (rSpawnStrict, _) := callWire 106 spawnEnv st2
+    let looseCfg : AuthConfig CheckoutState Nat :=
+      AuthConfig.ofTtl (fun _ ↦ some 60) (checkRevocationOnBorrow := false)
+    let (rBorrowLoose, _) :=
+      Id.run <| ((compile looseCfg checkoutCodec).apply
+        (refBackend checkoutServer (pure 106) checkoutSealer (fun _ ↦ ())) viewEnv).run st2
+    let (rSpawnLoose, _) :=
+      Id.run <| ((compile looseCfg checkoutCodec).apply
+        (refBackend checkoutServer (pure 106) checkoutSealer (fun _ ↦ ())) spawnEnv).run st2
+    (r2 matches .ok _) && (rBorrowStrict matches .error .replayed) &&
+      (rSpawnStrict matches .error .replayed) &&
+      (rBorrowLoose matches .ok _) && (rSpawnLoose matches .ok _)
+  | _ => false
+
 -- Proof instantiation: round-trip correctness for any lawful sealer on `checkoutProtocol`.
 example {Tok Seed TokErr : Type}
     (B : Sealer (TokenClaims CheckoutState Nat Nat) Tok Seed TokErr) [B.Lawful]
@@ -333,7 +364,8 @@ example :
 -- Proof instantiation: ideal-world safety across any sequence of envelopes.
 example (oracle : IdealOracle checkoutProtocol Nat Nat SealedToken (SealError DecodeError))
     (envs : List (Envelope SealedToken Lean.Json)) :
-    SafeGhost (runIdealTrace checkoutCfg checkoutCodec oracle envs {}) :=
+    SafeGhost checkoutCfg.checkRevocationOnBorrow
+      (runIdealTrace checkoutCfg checkoutCodec oracle envs {}) :=
   ideal_run_safe checkoutCfg checkoutCodec oracle envs
 
 end PolyFunServer.AuthTest.Checkout

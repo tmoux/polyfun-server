@@ -263,6 +263,9 @@ private def runVaultLifecycleTests (client : VaultClient) (aliceTok : KeyedToken
   let replayOldActive ← client.lock aliceTok "alice"
   expect "replaying pre-lock active token -> AuthError.replayed"
     (match replayOldActive with | .error (.auth .replayed) => true | _ => false)
+  let borrowOldActive ← client.listEntries aliceTok "alice"
+  expect "borrow GET /vault/entries with pre-lock token -> AuthError.replayed"
+    (match borrowOldActive with | .error (.auth .replayed) => true | _ => false)
   let listWhileLocked ← client.listEntries lockedTok "alice"
   expect "GET /vault/entries while locked -> AuthError.badRequest .forbidden (403)"
     (match listWhileLocked with
@@ -304,9 +307,11 @@ private def runVaultLifecycleTests (client : VaultClient) (aliceTok : KeyedToken
     | some t => pure t
     | none => throw (IO.userError "FAIL: logout did not return closed token")
   let bobReplay ← client.logout bobTok "bob"
+  let bobBorrowReplay ← client.listEntries bobTok "bob"
   let bobAfterClose ← client.listEntries bobClosedTok "bob"
-  expect "logout rejects replay (409) and closed token (403 forbidden)"
+  expect "logout rejects consume/borrow replay (409) and closed token (403 forbidden)"
     ((match bobReplay with | .error (.auth .replayed) => true | _ => false) &&
+     (match bobBorrowReplay with | .error (.auth .replayed) => true | _ => false) &&
      (match bobAfterClose with | .error (.auth (.badRequest .forbidden)) => true | _ => false))
   pure (aliceTok3, stepUpTok, entry1.id)
 

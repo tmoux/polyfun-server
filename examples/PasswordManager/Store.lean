@@ -354,26 +354,37 @@ def pruneExpiredNullifiers (store : VaultStore) (nowSec : Nat) : IO Nat := do
 
 /-! ## Persistent `PolyFunServer.Auth` infrastructure handlers -/
 
-/-- Persistent SQLite `NullifierE Nat Nat` handler: atomically records consumed token IDs in
-`spent_nullifiers` so replay protection survives full server restarts. -/
+/-- Persistent SQLite `NullifierE Nat Nat` handler: `.burn` atomically records consumed token IDs
+in `spent_nullifiers` so replay protection survives full server restarts; `.isSpent` performs a
+read-only revocation check for `.borrow`/`.spawn` calls. -/
 @[simps]
 def nullifierHandler (store : VaultStore) : Handler IO (NullifierE Nat Nat) where
-  toFun q := do
-    let (tokId, exp?) := q
-    let some id64 := natToInt64? tokId
-      | return false
-    store.withDb fun db ↦ do
-      let stmt ← db.prepare
-        "INSERT OR IGNORE INTO spent_nullifiers (token_id, expires_at) VALUES (?1, ?2)"
-      stmt.bindInt64 1 id64
-      match exp? with
-      | none => stmt.bindNull 2
-      | some exp =>
-        match natToInt64? exp with
-        | some exp64 => stmt.bindInt64 2 exp64
+  toFun
+    | .burn tokId exp? => do
+      let some id64 := natToInt64? tokId
+        | return false
+      store.withDb fun db ↦ do
+        let stmt ← db.prepare
+          "INSERT OR IGNORE INTO spent_nullifiers (token_id, expires_at) VALUES (?1, ?2)"
+        stmt.bindInt64 1 id64
+        match exp? with
         | none => stmt.bindNull 2
-      stmt.exec
-      pure ((← db.changes) > 0)
+        | some exp =>
+          match natToInt64? exp with
+          | some exp64 => stmt.bindInt64 2 exp64
+          | none => stmt.bindNull 2
+        stmt.exec
+        pure ((← db.changes) > 0)
+    | .isSpent tokId => do
+      let some id64 := natToInt64? tokId
+        | return true
+      store.withDb fun db ↦ do
+        let stmt ← db.prepare
+          "SELECT 1 FROM spent_nullifiers WHERE token_id = ?1 LIMIT 1"
+        stmt.bindInt64 1 id64
+        let spent ← stmt.step
+        stmt.reset
+        pure spent
 
 /-- Persistent SQLite `IssueE SessionState Nat KeyedToken` handler: atomically reserves a
 monotonic token ID from `token_counter` via a single `UPDATE ... RETURNING` statement, releases
