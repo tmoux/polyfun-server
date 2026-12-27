@@ -1,7 +1,7 @@
 module
 
-public import PolyFunServerAuth.Client
-public import PolyFunServerAuth.Reference
+public import PolyFunServer.Auth.Client
+public import PolyFunServer.Auth.Reference
 
 /-!
 # Round-trip correctness of stateless session compilation
@@ -82,11 +82,11 @@ private theorem expired_minted_false [LE Time] [DecidableLE Time]
     exact hexp s' e h
 
 private theorem runApp_refBackend {m : Type → Type v} [Monad m] [LawfulMonad m]
-    (srv : P.Server m) (cfg : AuthConfig S Time)
+    (srv : P.Server m) (clock : m Time) (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr)
     (B : Sealer (TokenClaims S Nat Time) Tok Seed TokErr) (seed : Nat → Seed) (now : Time)
     (claims : Option (TokenClaims S Nat Time)) (s : S) (r : P.Req s) (refSt : RefStore) :
-    (refBackend srv (ClockE.const now) B seed).run (runApp cfg codec now claims s r) refSt =
+    (refBackend srv clock B seed).run (runApp cfg codec now claims s r) refSt =
       (fun b ↦
         if (P.usage s r).mintsToken then
           let s' := P.next s r b
@@ -102,6 +102,29 @@ private theorem runApp_refBackend {m : Type → Type v} [Monad m] [LawfulMonad m
   · rw [Handler.Stateful.run_liftBind, refBackend_opIssue, pure_bind]; rfl
   · rfl
 
+private theorem runApp_client_finish {m : Type → Type v} [Monad m] [LawfulMonad m]
+    (srv : P.Server m) (clock : m Time) (cfg : AuthConfig S Time)
+    (codec : ProtocolCodec P Wire WireResp DErr) [codec.Lawful]
+    (B : Sealer (TokenClaims S Nat Time) Tok Seed TokErr) (seed : Nat → Seed) (now : Time)
+    (claims : Option (TokenClaims S Nat Time)) (s : S) (r : P.Req s)
+    (tok : Option Tok) (refSt : RefStore)
+    {k : Except (AuthError TokErr DErr) (Accepted Tok WireResp) × RefStore →
+      m ((Except (RemoteError TokErr DErr) (P.Resp s r) × Option Tok) × RefStore)}
+    (hk : ∀ acc st', k (.ok acc, st') =
+      pure (((codec.decodeResp s r acc.body).mapError .badResponse, acc.newToken.or tok), st')) :
+    ((fun r_1 ↦ (r_1.1.1, r_1.1.2, r_1.2)) <$>
+        ((refBackend srv clock B seed).run (runApp cfg codec now claims s r) refSt >>= k)) =
+      (fun b ↦
+        (Except.ok b,
+          if (P.usage s r).mintsToken then
+            (some (B.mint ⟨P.next s r b, refSt.counter, cfg.expiry now (P.next s r b)⟩
+                (seed refSt.counter)),
+              { refSt with counter := refSt.counter + 1 })
+          else (tok, refSt))) <$> srv ⟨s, r⟩ := by
+  cases hm : (P.usage s r).mintsToken <;>
+    simp [hm, runApp_refBackend, bind_map_left, hk,
+      ProtocolCodec.Lawful.decodeResp_encodeResp, Functor.map_map, Except.mapError]
+
 private theorem honest_step [LE Time] [DecidableLE Time]
     {m : Type → Type v} [Monad m] [LawfulMonad m]
     (srv : P.Server m) (cfg : AuthConfig S Time)
@@ -109,7 +132,7 @@ private theorem honest_step [LE Time] [DecidableLE Time]
     (B : Sealer (TokenClaims S Nat Time) Tok Seed TokErr)
     (seed : Nat → Seed) (now : Time)
     (s : S) (st : Option Tok × RefStore) (r : P.Req s) (hinv : HonestInv P now B s st) :
-    ((authAdapter cfg codec).link (refBackend srv (ClockE.const now) B seed) ⟨s, r⟩).run st =
+    ((authAdapter cfg codec).link (refBackend srv (pure now) B seed) ⟨s, r⟩).run st =
       (fun b ↦ (Except.ok b, nextState cfg B seed now s st r b)) <$> srv ⟨s, r⟩ := by
   obtain ⟨tok, refSt⟩ := st
   rcases hinv with ⟨_hspent, htok⟩
@@ -117,18 +140,16 @@ private theorem honest_step [LE Time] [DecidableLE Time]
   dsimp only [authAdapter, clientMiddleware, StateT.run, StateT.mk]
   rw [Handler.Stateful.run_liftBind, Handler.Stateful.reindex_apply]
   simp only [compile_apply, Handler.Stateful.run_liftBind, refBackend_opNow,
-    ClockE.const_apply, map_pure, pure_bind]
+    map_pure, pure_bind]
   cases tok with
   | none =>
-    simp only at htok
-    subst htok
+    simp only at htok; subst htok
     unfold afterVerify
     rw [ProtocolCodec.Lawful.decodeReq_encodeReq]
     cases hcon : (P.usage P.init r).consumesToken <;>
-      cases hm : (P.usage P.init r).mintsToken <;>
-      simp [hcon, hm, runApp_refBackend, bind_map_left,
-        Handler.Stateful.run_pure, ProtocolCodec.Lawful.decodeResp_encodeResp,
-        nextState, Functor.map_map, Except.mapError]
+      · simp only [hcon, nextState]
+        exact runApp_client_finish srv (pure now) cfg codec B seed now none P.init r none refSt
+          (fun _ _ ↦ Handler.Stateful.run_pure _ _ _)
   | some tok =>
     obtain ⟨⟨sc, idc, expc⟩, hverify, rfl, hexp, hnotspent, _hlt⟩ := htok
     rw [Handler.Stateful.run_liftBind, refBackend_opVerify, pure_bind, hverify]
@@ -136,17 +157,16 @@ private theorem honest_step [LE Time] [DecidableLE Time]
     unfold afterVerify
     rw [ProtocolCodec.Lawful.decodeReq_encodeReq]
     cases hcon : (P.usage sc r).consumesToken
-    · cases hm : (P.usage sc r).mintsToken <;>
-        simp [hcon, hm, runApp_refBackend, bind_map_left,
-          Handler.Stateful.run_pure, ProtocolCodec.Lawful.decodeResp_encodeResp,
-          nextState, Functor.map_map, Except.mapError]
+    · simp only [hcon, nextState]
+      exact runApp_client_finish srv (pure now) cfg codec B seed now
+        (some ⟨sc, idc, expc⟩) sc r (some tok) refSt (fun _ _ ↦ Handler.Stateful.run_pure _ _ _)
     · simp only [hcon]
       rw [Handler.Stateful.run_liftBind, refBackend_opBurn]
       simp only [hnotspent, ↓reduceIte, pure_bind]
-      cases hm : (P.usage sc r).mintsToken <;>
-        simp [hm, runApp_refBackend, bind_map_left, Handler.Stateful.run_pure,
-          ProtocolCodec.Lawful.decodeResp_encodeResp, nextState, hcon, hverify, Functor.map_map,
-          Except.mapError]
+      simp only [nextState, hcon, hverify]
+      exact runApp_client_finish srv (pure now) cfg codec B seed now
+        (some ⟨sc, idc, expc⟩) sc r (some tok) { refSt with spent := idc :: refSt.spent }
+        (fun _ _ ↦ Handler.Stateful.run_pure _ _ _)
 
 private theorem honest_inv [LE Time] [DecidableLE Time]
     (cfg : AuthConfig S Time)
@@ -200,11 +220,11 @@ theorem runRemote_compile [LE Time] [DecidableLE Time]
     (hexp : ∀ s e, cfg.expiry now s = some e → ¬(e ≤ now))
     {X : S → Type} (client : ClientFamily P X P.init) :
     Prod.fst <$> (runSessionExcept
-        ((authAdapter cfg codec).link (refBackend srv (ClockE.const now) B seed))
+        ((authAdapter cfg codec).link (refBackend srv (pure now) B seed))
         client).run (none, {}) =
       Except.ok <$> runSession srv client :=
   runSession_simulate
-    ((authAdapter cfg codec).link (refBackend srv (ClockE.const now) B seed))
+    ((authAdapter cfg codec).link (refBackend srv (pure now) B seed))
     srv
     (HonestInv P now B)
     (nextState cfg B seed now)
@@ -223,11 +243,11 @@ theorem runRemoteVal_compile [LE Time] [DecidableLE Time]
     (hexp : ∀ s e, cfg.expiry now s = some e → ¬(e ≤ now))
     {α : Type} (client : Client P P.init α) :
     Prod.fst <$> (runSessionValExcept
-        ((authAdapter cfg codec).link (refBackend srv (ClockE.const now) B seed))
+        ((authAdapter cfg codec).link (refBackend srv (pure now) B seed))
         client).run (none, {}) =
       Except.ok <$> runSessionVal srv client :=
   runSessionVal_simulate
-    ((authAdapter cfg codec).link (refBackend srv (ClockE.const now) B seed))
+    ((authAdapter cfg codec).link (refBackend srv (pure now) B seed))
     srv
     (HonestInv P now B)
     (nextState cfg B seed now)

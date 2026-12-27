@@ -11,7 +11,7 @@ Exercises `Protocol.ofPFunctor`, `Protocol.call` with `PolyFun`'s deterministic
 `runSessionVal_eq_liftM_toSigmaFreeM`.
 -/
 
-namespace PolyFunServerCoreTest.Core.StatelessEcho
+namespace PolyFunServer.CoreTest.Core.StatelessEcho
 
 open PolyFunServer.Core
 
@@ -144,4 +144,4 @@ theorem putThenGet_val_eq_sigma :
 #guard KvProtocol.usage () (.get "k") == .borrow
 #guard KvProtocol.usage () (.put "k" "v") == .spawn
 
-end PolyFunServerCoreTest.Core.StatelessEcho
+end PolyFunServer.CoreTest.Core.StatelessEcho

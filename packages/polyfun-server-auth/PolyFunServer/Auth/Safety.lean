@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServerAuth.Compile
+public import PolyFunServer.Auth.Compile
 
 /-!
 # Ideal-world safety of the compiled stateless server

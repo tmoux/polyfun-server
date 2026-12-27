@@ -1,7 +1,7 @@
 module
 
 public import PolyFunServer.Schema
-public import PolyFunServerSeal.HMAC
+public import PolyFunServer.Seal.HMAC
 
 /-!
 # Sealers: tamper-evident tokens for server-chosen data

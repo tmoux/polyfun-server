@@ -1,4 +1,4 @@
-import PolyFunServerSeal
+import PolyFunServer.Seal
 
 /-!
 # SHA-256 and HMAC-SHA256 test vectors, and sealer round trips
@@ -8,7 +8,7 @@ import PolyFunServerSeal
 * `Sealer.hmac`: round trip, tampered payload, tampered tag, and the text form.
 -/
 
-namespace PolyFunServerSealTest.Vectors
+namespace PolyFunServer.SealTest.Vectors
 
 open PolyFunServer.Seal PolyFunServer.Schema
 
@@ -83,4 +83,4 @@ example (key : ByteArray) (codec : ByteCodec (Nat × Nat) DecodeError)
       t.tag = hmacSha256 key t.payload ∧ codec.decode t.payload = .ok c :=
   Sealer.hmac_verify_eq_ok_iff
 
-end PolyFunServerSealTest.Vectors
+end PolyFunServer.SealTest.Vectors

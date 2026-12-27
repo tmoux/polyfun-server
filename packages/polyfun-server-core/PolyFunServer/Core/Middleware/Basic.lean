@@ -186,12 +186,12 @@ abbrev onRight {L : PFunctor.{uR, u}} (mw : Middleware Outer Inner) :
     Middleware (L + Outer : PFunctor.{max uR uA, u}) (L + Inner : PFunctor.{max uR uA', u}) :=
   sumMap (Middleware.id L) mw
 
-@[simp] theorem onLeft_id {R : PFunctor.{uR, u}} :
+theorem onLeft_id {R : PFunctor.{uR, u}} :
     onLeft (R := R) (Middleware.id Outer) =
       Middleware.id (Outer + R : PFunctor.{max uA uR, u}) :=
   sumMap_id Outer R
 
-@[simp] theorem onRight_id {L : PFunctor.{uR, u}} :
+theorem onRight_id {L : PFunctor.{uR, u}} :
     onRight (L := L) (Middleware.id Outer) =
       Middleware.id (L + Outer : PFunctor.{max uR uA, u}) :=
   sumMap_id L Outer

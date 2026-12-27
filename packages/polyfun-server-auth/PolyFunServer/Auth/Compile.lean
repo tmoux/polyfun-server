@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServerAuth.Wire
+public import PolyFunServer.Auth.Wire
 public import PolyFun.PFunctor.Handler.Charge
 
 /-!

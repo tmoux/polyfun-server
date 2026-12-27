@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServerAuth.Compile
+public import PolyFunServer.Auth.Compile
 
 /-!
 # Client-side token middleware and the auth adapter

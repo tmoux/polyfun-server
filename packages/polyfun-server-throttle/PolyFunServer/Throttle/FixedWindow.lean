@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServerThrottle.Middleware
+public import PolyFunServer.Throttle.Middleware
 
 /-!
 # Fixed-window reference rate limiter
@@ -14,7 +14,8 @@ window `w` is allowed iff `used + cost ≤ limit`; otherwise it is denied with
 
 * `FixedWindowConfig`, `WindowState`, `usedIn`, `step`.
 * `WithinLimit`, `admittedCost`, `runTrace`, `admittedCostInWindow`.
-* `fixedWindow`: stateful handler for `RateLimitE Key Time` given any `ClockE Time` handler.
+* `fixedWindow`: stateful handler for `RateLimitE Key Time` given any time-reading action
+  `clock : m Time`.
 
 ## Main statements
 
@@ -98,16 +99,15 @@ def admittedCostInWindow {Key Win Time : Type u} [DecidableEq Key] [DecidableEq 
     (if k' = k ∧ cfg.windowOf now = w then admittedCost d cost else 0) +
       admittedCostInWindow cfg k w rest
 
-/-- Stateful `RateLimitE` handler backed by the fixed-window state machine and a `ClockE`
-handler. Pass `Handler.id (ClockE Time)` to leave the clock as an effect in
-`FreeM (ClockE Time)`. -/
+/-- Stateful `RateLimitE` handler backed by the fixed-window state machine and a clock action
+`clock : m Time`. -/
 @[simps]
 def fixedWindow {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
     {m : Type u → Type v} [Functor m]
-    (cfg : FixedWindowConfig Win Time) (clock : Handler m (ClockE Time)) :
+    (cfg : FixedWindowConfig Win Time) (clock : m Time) :
     Handler.Stateful m (WindowState Key Win) (RateLimitE Key Time) where
   toFun q := StateT.mk fun st ↦
-    (fun now ↦ step cfg st now q.1 q.2) <$> clock PUnit.unit
+    (fun now ↦ step cfg st now q.1 q.2) <$> clock
 
 section StateProofs
 
@@ -343,7 +343,7 @@ theorem runTrace_monotone_admittedCost_le [PartialOrder Win]
 theorem fixedWindow_apply_const {m : Type u → Type v} [Applicative m] [LawfulApplicative m]
     (cfg : FixedWindowConfig Win Time) (now : Time) (k : Key) (cost : Nat)
     (st : WindowState Key Win) :
-    (fixedWindow cfg (ClockE.const (m := m) now) (k, cost)).run st =
+    (fixedWindow (m := m) cfg (pure now) (k, cost)).run st =
       pure (step cfg st now k cost) := by
   simp [fixedWindow, StateT.run, StateT.mk]
 

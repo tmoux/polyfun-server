@@ -1,9 +1,10 @@
 name = "polyfun-server-seal"
-defaultTargets = ["PolyFunServerSeal"]
+defaultTargets = ["PolyFunServer.Seal"]
 packagesDir = "../../.lake/packages"
-testDriver = "PolyFunServerSealTest"
+buildDir = "../../.lake/build"
+testDriver = "PolyFunServer.SealTest"
 lintDriver = "batteries/runLinter"
-lintDriverArgs = ["PolyFunServerSeal"]
+lintDriverArgs = ["PolyFunServer.Seal"]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -18,10 +19,11 @@ name = "polyfun-server-core"
 path = "../polyfun-server-core"
 
 [[lean_lib]]
-name = "PolyFunServerSeal"
-roots = ["PolyFunServerSeal"]
-globs = ["PolyFunServerSeal", "PolyFunServerSeal.+"]
+name = "PolyFunServer.Seal"
+roots = ["PolyFunServer.Seal"]
+globs = ["PolyFunServer.Seal", "PolyFunServer.Seal.+"]
 
 [[lean_lib]]
-name = "PolyFunServerSealTest"
-globs = ["PolyFunServerSealTest.+"]
+name = "PolyFunServer.SealTest"
+roots = ["PolyFunServer.SealTest"]
+globs = ["PolyFunServer.SealTest.+"]

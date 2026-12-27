@@ -11,7 +11,7 @@ lifting a standalone client via `IPFunctor.IFreeM.reindex`, and checking
 `runSession_attachSteps`, `runSessionId_reachable`, and `IFreeM.toSigmaFreeM_reindex`.
 -/
 
-namespace PolyFunServerCoreTest.Core.BranchingSession
+namespace PolyFunServer.CoreTest.Core.BranchingSession
 
 open PolyFunServer.Core
 
@@ -283,4 +283,4 @@ theorem liftedTransfer_sigma_eq :
   IPFunctor.IFreeM.toSigmaFreeM_reindex transferFocusReindex
     (Y := fun _ ↦ String) (fun _ s ↦ s) standaloneTransferClient
 
-end PolyFunServerCoreTest.Core.BranchingSession
+end PolyFunServer.CoreTest.Core.BranchingSession

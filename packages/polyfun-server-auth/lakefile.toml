@@ -1,9 +1,10 @@
 name = "polyfun-server-auth"
-defaultTargets = ["PolyFunServerAuth"]
+defaultTargets = ["PolyFunServer.Auth"]
 packagesDir = "../../.lake/packages"
-testDriver = "PolyFunServerAuthTest"
+buildDir = "../../.lake/build"
+testDriver = "PolyFunServer.AuthTest"
 lintDriver = "batteries/runLinter"
-lintDriverArgs = ["PolyFunServerAuth"]
+lintDriverArgs = ["PolyFunServer.Auth"]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -22,10 +23,11 @@ name = "polyfun-server-seal"
 path = "../polyfun-server-seal"
 
 [[lean_lib]]
-name = "PolyFunServerAuth"
-roots = ["PolyFunServerAuth"]
-globs = ["PolyFunServerAuth", "PolyFunServerAuth.+"]
+name = "PolyFunServer.Auth"
+roots = ["PolyFunServer.Auth"]
+globs = ["PolyFunServer.Auth", "PolyFunServer.Auth.+"]
 
 [[lean_lib]]
-name = "PolyFunServerAuthTest"
-globs = ["PolyFunServerAuthTest.+"]
+name = "PolyFunServer.AuthTest"
+roots = ["PolyFunServer.AuthTest"]
+globs = ["PolyFunServer.AuthTest.+"]

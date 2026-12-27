@@ -1,4 +1,4 @@
-import PolyFunServerThrottle
+import PolyFunServer.Throttle
 
 /-!
 # Tests for `polyfun-server-throttle`
@@ -10,7 +10,7 @@ instantiations of `throttle_withinCharge`, `step_allow_iff`, and
 `runTrace_monotone_admittedCost_le`.
 -/
 
-namespace PolyFunServerThrottleTest.Basic
+namespace PolyFunServer.ThrottleTest.Basic
 
 open PFunctor PolyFunServer.Core PolyFunServer.Throttle
 
@@ -43,7 +43,7 @@ def runWork (now : Nat) (req : WorkApi.A) (st : WindowState String Nat) (calls :
   let app : Handler (StateT (WindowState String Nat) (StateM Nat)) WorkApi :=
     Handler.Stateful.lift workServer
   let lim : Handler (StateT (WindowState String Nat) (StateM Nat)) (RateLimitE String Nat) :=
-    fixedWindow (m := StateM Nat) fwCfg (ClockE.const now)
+    fixedWindow (m := StateM Nat) fwCfg (pure now)
   let ((res, s'), calls') :=
     (((throttle workCfg).apply (Handler.sum app lim) req).run st).run calls
   (res, s', calls')
@@ -74,7 +74,7 @@ def runWork (now : Nat) (req : WorkApi.A) (st : WindowState String Nat) (calls :
   let app : Handler (StateT (WindowState String Nat) (StateM Nat)) WorkApi :=
     Handler.Stateful.lift workServer
   let lim : Handler (StateT (WindowState String Nat) (StateM Nat)) (RateLimitE String Nat) :=
-    fixedWindow (m := StateM Nat) fwCfg (ClockE.const 0)
+    fixedWindow (m := StateM Nat) fwCfg (pure 0)
   let server := (Middleware.onLeft (R := HealthApi) (throttle workCfg)).apply
     (Handler.sum (Handler.sum app lim) healthServer)
   let ((r1, s1), c1) := ((server (.inl (some "alice", 3))).run WindowState.empty).run 0
@@ -103,7 +103,7 @@ def runWork (now : Nat) (req : WorkApi.A) (st : WindowState String Nat) (calls :
   let app : Handler (StateT (WindowState String Nat) Id) (WithCtx String HealthApi) :=
     Handler.Stateful.lift ⟨fun _ ↦ pure "pong"⟩
   let lim : Handler (StateT (WindowState String Nat) Id) (RateLimitE String Nat) :=
-    fixedWindow fwCfg (ClockE.const 0)
+    fixedWindow fwCfg (pure 0)
   let srv := combined.apply (Handler.sum app lim)
   let (r1, s1) := (srv ("alice", ())).run WindowState.empty
   let (r2, _) := (srv ("alice", ())).run s1
@@ -133,4 +133,4 @@ example (reqs : List (Nat × String × Nat))
     admittedCostInWindow fwCfg k w (runTrace fwCfg WindowState.empty reqs).1 ≤ 3 :=
   runTrace_monotone_admittedCost_le fwCfg reqs hsorted k w
 
-end PolyFunServerThrottleTest.Basic
+end PolyFunServer.ThrottleTest.Basic

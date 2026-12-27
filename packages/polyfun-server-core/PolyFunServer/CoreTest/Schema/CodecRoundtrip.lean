@@ -10,7 +10,7 @@ domain newtypes, `USize`, `Except Empty String`, refined domain types (`Fin k`,
 `Subtype`), and error rejection.
 -/
 
-namespace PolyFunServerCoreTest.Schema.CodecRoundtrip
+namespace PolyFunServer.CoreTest.Schema.CodecRoundtrip
 
 open Lean
 open PolyFunServer.Schema
@@ -161,4 +161,4 @@ example : LawfulHasSchema (Option Unit) := inferInstance
 example : LawfulHasSchema (Except Empty String) := inferInstance
 example : LawfulHasSchema USize := inferInstance
 
-end PolyFunServerCoreTest.Schema.CodecRoundtrip
+end PolyFunServer.CoreTest.Schema.CodecRoundtrip

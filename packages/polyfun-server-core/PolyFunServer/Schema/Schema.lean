@@ -5,11 +5,11 @@ public import PolyFunServer.Schema.Scalar
 /-!
 # Closed `Type 0` wire schema universe
 
-This module defines the mutual inductive universe `Schema` / `Fields` /
-`Variants` for structured wire payloads (such as JSON bodies and signed token
-states). Using explicit `Fields` and `Variants` spines keeps
-`Schema.Denote` structurally recursive so it reduces definitionally in the Lean
-kernel.
+This module defines the mutual inductive universe `Schema` / `Entries` for
+structured wire payloads (such as JSON bodies and signed token states). Using
+an explicit `Entries` spine for both record fields and tagged union variants
+keeps `Schema.Denote` structurally recursive so it reduces definitionally in
+the Lean kernel without duplicating the spine type.
 
 Nested `.option` schemas (such as `Option (Option String)`) and `Option Unit`
 are permitted without restricting `Schema.WF`. `Schema.canBeNull` identifies
@@ -36,28 +36,21 @@ mutual
     /-- A variable-length array (`Array elem.Denote`). -/
     | array (elem : Schema)
     /-- A named-field record (JSON object). -/
-    | record (fields : Fields)
+    | record (fields : Entries)
     /-- A tagged disjoint union (JSON `{"tag": ..., "value": ...}`). -/
-    | tagged (variants : Variants)
+    | tagged (variants : Entries)
     /-- Transparent named wrapper for reusable component schemas. -/
     | named (name : String) (description : Option String := none) (inner : Schema)
-    deriving DecidableEq, Repr
+    deriving Repr, DecidableEq
 
-  /-- Structural spine of record fields, avoiding nested `List` recursion. -/
-  inductive Fields : Type where
-    /-- End of record fields (`Unit`). -/
+  /-- Structural spine of named entries (record fields or union variants),
+  avoiding nested `List` recursion. -/
+  inductive Entries : Type where
+    /-- End of entries (`Unit` for records, `PEmpty` for tagged unions). -/
     | nil
-    /-- A named field followed by the remaining fields. -/
-    | cons (name : String) (doc : Option String := none) (field : Schema) (rest : Fields)
-    deriving DecidableEq, Repr
-
-  /-- Structural spine of tagged union variants. -/
-  inductive Variants : Type where
-    /-- End of union variants (`PEmpty`). -/
-    | nil
-    /-- A tagged variant followed by the remaining variants. -/
-    | cons (tag : String) (doc : Option String := none) (payload : Schema) (rest : Variants)
-    deriving DecidableEq, Repr
+    /-- A named entry followed by the remaining entries. -/
+    | cons (name : String) (doc : Option String := none) (schema : Schema) (rest : Entries)
+    deriving Repr, DecidableEq
 end
 
 mutual
@@ -66,19 +59,19 @@ mutual
     | .scalar s       => s.Denote
     | .option inner   => Option inner.Denote
     | .array elem     => Array elem.Denote
-    | .record fields  => fields.Denote
-    | .tagged vars    => vars.Denote
+    | .record fields  => fields.RecordDenote
+    | .tagged vars    => vars.TaggedDenote
     | .named _ _ body => body.Denote
 
-  /-- Uniform 2-clause structural denotation of `Fields` into `Type 0`. -/
-  @[reducible] def Fields.Denote : Fields → Type
+  /-- Uniform 2-clause structural denotation of record entries into `Type 0`. -/
+  @[reducible] def Entries.RecordDenote : Entries → Type
     | .nil            => Unit
-    | .cons _ _ f r   => f.Denote × r.Denote
+    | .cons _ _ f r   => f.Denote × r.RecordDenote
 
-  /-- Uniform 2-clause structural denotation of `Variants` into `Type 0`. -/
-  @[reducible] def Variants.Denote : Variants → Type
+  /-- Uniform 2-clause structural denotation of tagged union entries into `Type 0`. -/
+  @[reducible] def Entries.TaggedDenote : Entries → Type
     | .nil            => PEmpty
-    | .cons _ _ p r   => Sum p.Denote r.Denote
+    | .cons _ _ p r   => Sum p.Denote r.TaggedDenote
 end
 
 mutual
@@ -91,40 +84,35 @@ mutual
     | .array elem     =>
         haveI := elem.decEq
         inferInstanceAs (DecidableEq (Array elem.Denote))
-    | .record fields  => fields.decEq
-    | .tagged vars    => vars.decEq
+    | .record fields  => fields.recordDecEq
+    | .tagged vars    => vars.taggedDecEq
     | .named _ _ body => body.decEq
 
-  /-- Computable decidable equality on `fs.Denote`. -/
-  def Fields.decEq : (fs : Fields) → DecidableEq fs.Denote
+  /-- Computable decidable equality on `es.RecordDenote`. -/
+  def Entries.recordDecEq : (es : Entries) → DecidableEq es.RecordDenote
     | .nil          => inferInstanceAs (DecidableEq Unit)
     | .cons _ _ f r =>
         haveI := f.decEq
-        haveI := r.decEq
-        inferInstanceAs (DecidableEq (f.Denote × r.Denote))
+        haveI := r.recordDecEq
+        inferInstanceAs (DecidableEq (f.Denote × r.RecordDenote))
 
-  /-- Computable decidable equality on `vs.Denote`. -/
-  def Variants.decEq : (vs : Variants) → DecidableEq vs.Denote
+  /-- Computable decidable equality on `es.TaggedDenote`. -/
+  def Entries.taggedDecEq : (es : Entries) → DecidableEq es.TaggedDenote
     | .nil          => inferInstanceAs (DecidableEq PEmpty)
     | .cons _ _ p r =>
         haveI := p.decEq
-        haveI := r.decEq
-        inferInstanceAs (DecidableEq (Sum p.Denote r.Denote))
+        haveI := r.taggedDecEq
+        inferInstanceAs (DecidableEq (Sum p.Denote r.TaggedDenote))
 end
 
-instance (s : Schema) : DecidableEq s.Denote := s.decEq
-instance (fs : Fields) : DecidableEq fs.Denote := fs.decEq
-instance (vs : Variants) : DecidableEq vs.Denote := vs.decEq
+instance instDecidableEqSchemaDenote (s : Schema) : DecidableEq s.Denote := s.decEq
+instance instDecidableEqRecordDenote (es : Entries) : DecidableEq es.RecordDenote := es.recordDecEq
+instance instDecidableEqTaggedDenote (es : Entries) : DecidableEq es.TaggedDenote := es.taggedDecEq
 
-/-- Field names of a record spine, in declaration order. -/
-def Fields.names : Fields → List String
+/-- Names (field names or variant tags) of an entry spine, in declaration order. -/
+def Entries.names : Entries → List String
   | .nil             => []
   | .cons name _ _ r => name :: r.names
-
-/-- Variant tags of a tagged union spine, in declaration order. -/
-def Variants.tags : Variants → List String
-  | .nil            => []
-  | .cons tag _ _ r => tag :: r.tags
 
 /-- Returns `true` iff `s`'s canonical JSON encoding can emit `Lean.Json.null`.
 Used by `JsonCodec` so `.option inner` wraps `some` values in `{"some": ...}`
@@ -147,19 +135,13 @@ mutual
     | .scalar _       => true
     | .option inner   => inner.WF
     | .array elem     => elem.WF
-    | .record fields  => decide (fields.names.Pairwise (· ≠ ·)) && fields.WF
-    | .tagged vars    => decide (vars.tags.Pairwise (· ≠ ·)) && vars.WF
+    | .record es | .tagged es => decide (es.names.Pairwise (· ≠ ·)) && es.WF
     | .named _ _ body => body.WF
 
-  /-- Decidable well-formedness check for record field spines. -/
-  def Fields.WF : Fields → Bool
+  /-- Decidable well-formedness check for an entry spine. -/
+  def Entries.WF : Entries → Bool
     | .nil          => true
     | .cons _ _ f r => f.WF && r.WF
-
-  /-- Decidable well-formedness check for union variant spines. -/
-  def Variants.WF : Variants → Bool
-    | .nil          => true
-    | .cons _ _ p r => p.WF && r.WF
 end
 
 end PolyFunServer.Schema

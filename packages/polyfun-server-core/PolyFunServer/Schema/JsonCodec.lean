@@ -91,21 +91,21 @@ mutual
         else
           inner.encodeJson v
     | .array elem,     xs      => Json.arr (xs.map elem.encodeJson)
-    | .record fields,  v       => Json.obj (fields.encodeJsonMap v)
-    | .tagged vars,    v       => vars.encodeJson v
+    | .record fields,  v       => Json.obj (fields.encodeRecordMap v)
+    | .tagged vars,    v       => vars.encodeTagged v
     | .named _ _ body, v       => body.encodeJson v
 
-  /-- Encode a record field spine right-to-left into a `Std.TreeMap.Raw`. -/
-  def Fields.encodeJsonMap :
-      (fs : Fields) → fs.Denote → Std.TreeMap.Raw String Json compare
+  /-- Encode a record entry spine right-to-left into a `Std.TreeMap.Raw`. -/
+  def Entries.encodeRecordMap :
+      (fs : Entries) → fs.RecordDenote → Std.TreeMap.Raw String Json compare
     | .nil,             _        => Std.TreeMap.Raw.empty
-    | .cons name _ f r, (vf, vr) => (r.encodeJsonMap vr).insert name (f.encodeJson vf)
+    | .cons name _ f r, (vf, vr) => (r.encodeRecordMap vr).insert name (f.encodeJson vf)
 
   /-- Encode a tagged union value as `{"tag": <tag>, "value": <payload>}`. -/
-  def Variants.encodeJson : (vs : Variants) → vs.Denote → Json
+  def Entries.encodeTagged : (vs : Entries) → vs.TaggedDenote → Json
     | .nil,             v        => nomatch v
     | .cons tag _ p _,  .inl vp  => mkPairObj "tag" (Json.str tag) "value" (p.encodeJson vp)
-    | .cons _ _ _ r,    .inr vr  => r.encodeJson vr
+    | .cons _ _ _ r,    .inr vr  => r.encodeTagged vr
 end
 
 mutual
@@ -125,38 +125,38 @@ mutual
           (inner.decodeJson j).map some
     | .array elem,     Json.arr xs => xs.mapM elem.decodeJson
     | .array _,        j           => .error (.parseError "array" j.compress)
-    | .record fields,  Json.obj m  => fields.decodeJsonMap m
+    | .record fields,  Json.obj m  => fields.decodeRecordMap m
     | .record _,       j           => .error (.parseError "object" j.compress)
     | .tagged vars,    Json.obj m  =>
         match m.get? "tag", m.get? "value" with
-        | some (Json.str tag), some val => vars.decodeJsonTag tag val
+        | some (Json.str tag), some val => vars.decodeTagged tag val
         | none, _                       => .error (.missingField "tag")
         | some _, none                  => .error (.missingField "value")
         | some tj, _                    => .error (.parseError "string tag" tj.compress)
     | .tagged _,       j           => .error (.parseError "tagged union object" j.compress)
     | .named _ _ body, j           => body.decodeJson j
 
-  /-- Decode a record field spine from a JSON object map. -/
-  def Fields.decodeJsonMap :
-      (fs : Fields) → Std.TreeMap.Raw String Json compare → Except DecodeError fs.Denote
+  /-- Decode a record entry spine from a JSON object map. -/
+  def Entries.decodeRecordMap :
+      (fs : Entries) → Std.TreeMap.Raw String Json compare → Except DecodeError fs.RecordDenote
     | .nil,             _ => .ok ()
     | .cons name _ f r, m =>
         match m.get? name with
         | none    => .error (.missingField name)
         | some vj => do
             let vf ← f.decodeJson vj
-            let vr ← r.decodeJsonMap m
+            let vr ← r.decodeRecordMap m
             pure (vf, vr)
 
   /-- Decode a tagged union payload given its string discriminator `tag`. -/
-  def Variants.decodeJsonTag :
-      (vs : Variants) → String → Json → Except DecodeError vs.Denote
+  def Entries.decodeTagged :
+      (vs : Entries) → String → Json → Except DecodeError vs.TaggedDenote
     | .nil,              tag, _ => .error (.unknownTag tag)
     | .cons vtag _ p r,  tag, j =>
         if tag == vtag then
           (p.decodeJson j).map .inl
         else
-          (r.decodeJsonTag tag j).map .inr
+          (r.decodeTagged tag j).map .inr
 end
 
 end PolyFunServer.Schema

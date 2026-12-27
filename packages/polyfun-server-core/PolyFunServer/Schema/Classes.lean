@@ -318,7 +318,7 @@ instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (α 
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β]
     [la : LawfulHasSchema α] [lb : LawfulHasSchema β] : LawfulHasSchema (α × β) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Fields.WF, Fields.names, la.wf, lb.wf]
+    simp [HasSchema.schema, Schema.WF, Entries.WF, Entries.names, la.wf, lb.wf]
   ofWire_toWire p := by
     simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, lb.ofWire_toWire,
       bind, Except.bind, pure, Except.pure]
@@ -336,7 +336,7 @@ instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (Sum
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β]
     [la : LawfulHasSchema α] [lb : LawfulHasSchema β] : LawfulHasSchema (Sum α β) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Variants.WF, Variants.tags, la.wf, lb.wf]
+    simp [HasSchema.schema, Schema.WF, Entries.WF, Entries.names, la.wf, lb.wf]
   ofWire_toWire
     | .inl a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]
     | .inr b => by simp [HasSchema.ofWire, HasSchema.toWire, lb.ofWire_toWire, Except.map]
@@ -354,7 +354,7 @@ instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α] : HasSchema (Exc
 instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α]
     [le : LawfulHasSchema ε] [la : LawfulHasSchema α] : LawfulHasSchema (Except ε α) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Variants.WF, Variants.tags, le.wf, la.wf]
+    simp [HasSchema.schema, Schema.WF, Entries.WF, Entries.names, le.wf, la.wf]
   ofWire_toWire
     | .error e => by simp [HasSchema.ofWire, HasSchema.toWire, le.ofWire_toWire, Except.map]
     | .ok a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]

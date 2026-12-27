@@ -350,20 +350,25 @@ private theorem parseStrictInt_encodeIntText (i : Int) :
     (pairObjMap k₁ v₁ k₂ v₂)[k₁]? = some v₁ :=
   Std.TreeMap.Raw.getElem?_insert_self (Std.TreeMap.Raw.WF.insert Std.TreeMap.Raw.WF.empty)
 
+private theorem treeMap_get?_insert_of_ne
+    {m : Std.TreeMap.Raw String Json compare} (hwf : m.WF) {k₁ k₂ : String} (v : Json)
+    (hne : k₁ ≠ k₂) :
+    (m.insert k₁ v)[k₂]? = m[k₂]? := by
+  rw [Std.TreeMap.Raw.getElem?_insert hwf]
+  exact ite_eq_right fun hc ↦ hne (Std.LawfulEqCmp.eq_of_compare hc)
+
 @[simp] private theorem pairObjMap_getElem?_snd (k₁ : String) (v₁ : Json)
     (k₂ : String) (v₂ : Json) (hne : k₁ ≠ k₂) :
     (pairObjMap k₁ v₁ k₂ v₂)[k₂]? = some v₂ := by
-  rw [pairObjMap, Std.TreeMap.Raw.getElem?_insert
-    (Std.TreeMap.Raw.WF.insert Std.TreeMap.Raw.WF.empty)]
-  have hcmp : compare k₁ k₂ ≠ .eq := fun hc ↦ hne (Std.LawfulEqCmp.eq_of_compare hc)
-  rw [ite_eq_right hcmp]
+  rw [pairObjMap, treeMap_get?_insert_of_ne (Std.TreeMap.Raw.WF.insert Std.TreeMap.Raw.WF.empty) _
+    hne]
   exact Std.TreeMap.Raw.getElem?_insert_self Std.TreeMap.Raw.WF.empty
 
-private theorem variants_encodeJson_ne_null :
-    ∀ (vs : Variants) (v : vs.Denote), vs.encodeJson v ≠ Json.null
+private theorem entries_encodeTagged_ne_null :
+    ∀ (vs : Entries) (v : vs.TaggedDenote), vs.encodeTagged v ≠ Json.null
   | .nil, v => nomatch v
-  | .cons _ _ _ _, .inl _ => by simp [Variants.encodeJson, mkPairObj]
-  | .cons _ _ _ r, .inr vr => variants_encodeJson_ne_null r vr
+  | .cons _ _ _ _, .inl _ => by simp [Entries.encodeTagged, mkPairObj]
+  | .cons _ _ _ r, .inr vr => entries_encodeTagged_ne_null r vr
 
 /-- A schema whose `canBeNull` flag is `false` never encodes to `Json.null`. -/
 theorem Schema.encodeJson_ne_null_of_not_canBeNull :
@@ -377,98 +382,94 @@ theorem Schema.encodeJson_ne_null_of_not_canBeNull :
   | .option _, h, _ => by simp [Schema.canBeNull] at h
   | .array _, _, _ => by simp [Schema.encodeJson]
   | .record _, _, _ => by simp [Schema.encodeJson]
-  | .tagged vars, _, v => variants_encodeJson_ne_null vars v
+  | .tagged vars, _, v => entries_encodeTagged_ne_null vars v
   | .named _ _ body, h, v =>
       Schema.encodeJson_ne_null_of_not_canBeNull body h v
 
-private theorem fields_encodeJsonMap_wf :
-    ∀ (fs : Fields) (v : fs.Denote), (fs.encodeJsonMap v).WF
+private theorem entries_encodeRecordMap_wf :
+    ∀ (fs : Entries) (v : fs.RecordDenote), (fs.encodeRecordMap v).WF
   | .nil, _ => Std.TreeMap.Raw.WF.empty
-  | .cons _ _ _ r, (_, vr) => Std.TreeMap.Raw.WF.insert (fields_encodeJsonMap_wf r vr)
+  | .cons _ _ _ r, (_, vr) => Std.TreeMap.Raw.WF.insert (entries_encodeRecordMap_wf r vr)
 
-private theorem fields_get?_eq_none_of_not_mem :
-    ∀ (fs : Fields) (v : fs.Denote) (k : String),
-      k ∉ fs.names → (fs.encodeJsonMap v).get? k = none
+private theorem entries_get?_eq_none_of_not_mem :
+    ∀ (fs : Entries) (v : fs.RecordDenote) (k : String),
+      k ∉ fs.names → (fs.encodeRecordMap v).get? k = none
   | .nil, _, _, _ => by
-      simp [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
+      simp [Entries.encodeRecordMap, Std.TreeMap.Raw.get?_eq_getElem?]
   | .cons name _ _ r, (_, vr), k, hnot => by
-      simp only [Fields.names, List.mem_cons, not_or] at hnot
-      simp only [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
-      rw [Std.TreeMap.Raw.getElem?_insert (fields_encodeJsonMap_wf r vr)]
-      have hne : compare name k ≠ .eq := fun hc ↦ hnot.1 (Std.LawfulEqCmp.eq_of_compare hc).symm
-      rw [ite_eq_right hne]
+      simp only [Entries.names, List.mem_cons, not_or] at hnot
+      simp only [Entries.encodeRecordMap, Std.TreeMap.Raw.get?_eq_getElem?]
+      rw [treeMap_get?_insert_of_ne (entries_encodeRecordMap_wf r vr) _ (Ne.symm hnot.1)]
       simpa [Std.TreeMap.Raw.get?_eq_getElem?] using
-        fields_get?_eq_none_of_not_mem r vr k hnot.2
+        entries_get?_eq_none_of_not_mem r vr k hnot.2
 
-private theorem variants_encodeJson_tag_mem :
-    ∀ (vs : Variants) (v : vs.Denote) (tag : String) (j : Json),
-      vs.encodeJson v = mkPairObj "tag" (Json.str tag) "value" j →
-      tag ∈ vs.tags
+private theorem entries_encodeTagged_tag_mem :
+    ∀ (vs : Entries) (v : vs.TaggedDenote) (tag : String) (j : Json),
+      vs.encodeTagged v = mkPairObj "tag" (Json.str tag) "value" j →
+      tag ∈ vs.names
   | .nil, v, _, _, _ => nomatch v
   | .cons vtag _ _ _, .inl _, tag, j, henc => by
-      simp only [Variants.encodeJson, mkPairObj, Json.obj.injEq] at henc
+      simp only [Entries.encodeTagged, mkPairObj, Json.obj.injEq] at henc
       have hm := congrArg (fun m ↦ m.get? "tag") henc
       simp only [Std.TreeMap.Raw.get?_eq_getElem?, pairObjMap_getElem?_fst] at hm
       injection hm with hj
       injection hj with ht
-      simp [Variants.tags, ht]
+      simp [Entries.names, ht]
   | .cons _ _ _ r, .inr vr, tag, j, henc => by
-      simp [Variants.tags, variants_encodeJson_tag_mem r vr tag j henc]
+      simp [Entries.names, entries_encodeTagged_tag_mem r vr tag j henc]
 
-private theorem decodeJson_encodeJson_fields :
-    ∀ (fs : Fields),
+private theorem decodeRecordMap_encodeRecordMap :
+    ∀ (fs : Entries),
       (∀ (f : Schema), sizeOf f < sizeOf fs → f.WF = true → ∀ vf,
         f.decodeJson (f.encodeJson vf) = .ok vf) →
-      ∀ (v : fs.Denote) (m : Std.TreeMap.Raw String Json compare),
+      ∀ (v : fs.RecordDenote) (m : Std.TreeMap.Raw String Json compare),
         fs.names.Pairwise (· ≠ ·) → fs.WF = true →
-        (∀ k j, (fs.encodeJsonMap v).get? k = some j → m.get? k = some j) →
-        fs.decodeJsonMap m = .ok v
+        (∀ k j, (fs.encodeRecordMap v).get? k = some j → m.get? k = some j) →
+        fs.decodeRecordMap m = .ok v
   | .nil, _, (), _, _, _, _ => rfl
   | .cons name _ f r, hsub, (vf, vr), m, hd, hwf, hmap => by
-      simp only [Fields.names, List.pairwise_cons] at hd
-      simp only [Fields.WF, Bool.and_eq_true] at hwf
+      simp only [Entries.names, List.pairwise_cons] at hd
+      simp only [Entries.WF, Bool.and_eq_true] at hwf
       have hget : m.get? name = some (f.encodeJson vf) := by
         apply hmap
-        simp only [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
-        exact Std.TreeMap.Raw.getElem?_insert_self (fields_encodeJsonMap_wf r vr)
-      have hsub_r : ∀ k j, (r.encodeJsonMap vr).get? k = some j → m.get? k = some j := by
+        simp only [Entries.encodeRecordMap, Std.TreeMap.Raw.get?_eq_getElem?]
+        exact Std.TreeMap.Raw.getElem?_insert_self (entries_encodeRecordMap_wf r vr)
+      have hsub_r : ∀ k j, (r.encodeRecordMap vr).get? k = some j → m.get? k = some j := by
         intro k j hk
         have hkne : k ≠ name := by
           intro heq; subst heq
           have hnotmem : k ∉ r.names := fun hm ↦ hd.1 k hm rfl
-          rw [fields_get?_eq_none_of_not_mem r vr k hnotmem] at hk; cases hk
+          rw [entries_get?_eq_none_of_not_mem r vr k hnotmem] at hk; cases hk
         apply hmap
-        simp only [Fields.encodeJsonMap, Std.TreeMap.Raw.get?_eq_getElem?]
-        rw [Std.TreeMap.Raw.getElem?_insert (fields_encodeJsonMap_wf r vr)]
-        have hne : compare name k ≠ .eq := fun hc ↦ hkne (Std.LawfulEqCmp.eq_of_compare hc).symm
-        rw [ite_eq_right hne]
+        simp only [Entries.encodeRecordMap, Std.TreeMap.Raw.get?_eq_getElem?]
+        rw [treeMap_get?_insert_of_ne (entries_encodeRecordMap_wf r vr) _ hkne.symm]
         simpa [Std.TreeMap.Raw.get?_eq_getElem?] using hk
       have hf := hsub f (by simp_wf; omega) hwf.1 vf
-      have hr := decodeJson_encodeJson_fields r
+      have hr := decodeRecordMap_encodeRecordMap r
         (fun g hg ↦ hsub g (by simp_wf; omega)) vr m hd.2 hwf.2 hsub_r
-      simp only [Fields.decodeJsonMap, hget, hf, hr, bind, Except.bind, pure, Except.pure]
+      simp only [Entries.decodeRecordMap, hget, hf, hr, bind, Except.bind, pure, Except.pure]
 
-private theorem decodeJson_encodeJson_variants :
-    ∀ (vs : Variants),
+private theorem decodeTagged_encodeTagged :
+    ∀ (vs : Entries),
       (∀ (p : Schema), sizeOf p < sizeOf vs → p.WF = true → ∀ vp,
         p.decodeJson (p.encodeJson vp) = .ok vp) →
-      vs.tags.Pairwise (· ≠ ·) → vs.WF = true → ∀ (v : vs.Denote),
-        ∃ tag j, vs.encodeJson v = mkPairObj "tag" (Json.str tag) "value" j ∧
-          vs.decodeJsonTag tag j = .ok v
+      vs.names.Pairwise (· ≠ ·) → vs.WF = true → ∀ (v : vs.TaggedDenote),
+        ∃ tag j, vs.encodeTagged v = mkPairObj "tag" (Json.str tag) "value" j ∧
+          vs.decodeTagged tag j = .ok v
   | .nil, _, _, _, v => nomatch v
   | .cons vtag _ p r, hsub, _, hwf, .inl vp => by
-      simp only [Variants.WF, Bool.and_eq_true] at hwf
+      simp only [Entries.WF, Bool.and_eq_true] at hwf
       refine ⟨vtag, p.encodeJson vp, rfl, ?_⟩
-      simp [Variants.decodeJsonTag, hsub p (by simp_wf; omega) hwf.1 vp, Except.map]
+      simp [Entries.decodeTagged, hsub p (by simp_wf; omega) hwf.1 vp, Except.map]
   | .cons vtag _ _ r, hsub, hd, hwf, .inr vr => by
-      simp only [Variants.tags, List.pairwise_cons] at hd
-      simp only [Variants.WF, Bool.and_eq_true] at hwf
-      obtain ⟨tag, j, henc, hdec⟩ := decodeJson_encodeJson_variants r
+      simp only [Entries.names, List.pairwise_cons] at hd
+      simp only [Entries.WF, Bool.and_eq_true] at hwf
+      obtain ⟨tag, j, henc, hdec⟩ := decodeTagged_encodeTagged r
         (fun g hg ↦ hsub g (by simp_wf; omega)) hd.2 hwf.2 vr
-      have htag_in := variants_encodeJson_tag_mem r vr tag j henc
+      have htag_in := entries_encodeTagged_tag_mem r vr tag j henc
       have hne : tag ≠ vtag := (hd.1 tag htag_in).symm
       refine ⟨tag, j, henc, ?_⟩
-      simp [Variants.decodeJsonTag, beq_eq_false_iff_ne.mpr hne, hdec, Except.map]
+      simp [Entries.decodeTagged, beq_eq_false_iff_ne.mpr hne, hdec, Except.map]
 
 /-- Decoding a canonically encoded JSON value under any well-formed `Schema`
 recovers the original value, including arbitrary nested `Option`s and `Option Unit`. -/
@@ -499,12 +500,12 @@ theorem Schema.decodeJson_encodeJson :
   | .record fields, hwf, v => by
       simp only [Schema.WF, Bool.and_eq_true, decide_eq_true_eq] at hwf
       simp only [Schema.encodeJson, Schema.decodeJson]
-      exact decodeJson_encodeJson_fields fields
+      exact decodeRecordMap_encodeRecordMap fields
         (fun f _ hfwf vf ↦ Schema.decodeJson_encodeJson f hfwf vf)
-        v (fields.encodeJsonMap v) hwf.1 hwf.2 (fun _ _ h ↦ h)
+        v (fields.encodeRecordMap v) hwf.1 hwf.2 (fun _ _ h ↦ h)
   | .tagged vars, hwf, v => by
       simp only [Schema.WF, Bool.and_eq_true, decide_eq_true_eq] at hwf
-      obtain ⟨tag, j, henc, hdec⟩ := decodeJson_encodeJson_variants vars
+      obtain ⟨tag, j, henc, hdec⟩ := decodeTagged_encodeTagged vars
         (fun p _ hpwf vp ↦ Schema.decodeJson_encodeJson p hpwf vp)
         hwf.1 hwf.2 v
       simp [Schema.encodeJson, henc, mkPairObj, Schema.decodeJson,

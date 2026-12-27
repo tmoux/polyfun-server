@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServerAuth.Effects
+public import PolyFunServer.Auth.Effects
 
 /-!
 # The wire API of a stateless server

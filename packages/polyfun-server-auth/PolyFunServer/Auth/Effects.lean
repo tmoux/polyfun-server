@@ -15,6 +15,7 @@ signing service in production, and by an adversary in security proofs.
 
 * `TokenClaims S Id Time`: what a token attests to: a protocol state, a revocation identifier,
   and an optional expiry time.
+* `ClockE Time`: read-only clock effect (`PFunctor.purePower Time`).
 * `NullifierE Id Time`: the atomic test-and-set store of spent revocation identifiers.
 * `IssueE`, `VerifyE`, `TokenE`: minting tokens for claims (the backend picks the identifier)
   and verifying tokens. Verification is an effect, not a pure function, so that an ideal world
@@ -82,6 +83,10 @@ abbrev VerifyE (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} where
 /-- The token service: minting and verification. -/
 abbrev TokenE (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=
   IssueE S Time Tok + VerifyE S Id Time Tok TokErr
+
+/-- The clock effect: a single operation returning the current time (`PFunctor.purePower Time`). -/
+abbrev ClockE (Time : Type) : PFunctor.{0, 0} :=
+  PFunctor.purePower Time
 
 /-- All infrastructure effects of the compiled stateless server. -/
 abbrev Infra (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=

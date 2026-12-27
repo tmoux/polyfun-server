@@ -1,12 +1,12 @@
 module
 
-public import PolyFunServerAuth.Effects
-public import PolyFunServerAuth.Wire
-public import PolyFunServerAuth.Compile
-public import PolyFunServerAuth.Client
-public import PolyFunServerAuth.Reference
-public import PolyFunServerAuth.Roundtrip
-public import PolyFunServerAuth.Safety
+public import PolyFunServer.Auth.Effects
+public import PolyFunServer.Auth.Wire
+public import PolyFunServer.Auth.Compile
+public import PolyFunServer.Auth.Client
+public import PolyFunServer.Auth.Reference
+public import PolyFunServer.Auth.Roundtrip
+public import PolyFunServer.Auth.Safety
 
 /-!
 # `polyfun-server-auth`
@@ -17,7 +17,4 @@ wire API `StatelessF` over infrastructure effects (`ClockE`, `NullifierE`, `Issu
 handlers (`refBackend`), a round-trip simulation theorem (`runRemote_compile`), an
 at-most-one-application-call theorem (`compile_atMostOneAppCall`), and ideal-world
 adversarial safety theorems (`ideal_run_safe`, `ideal_step_minted`).
-
-Declarations live in the `PolyFunServer.Auth` namespace under the package-scoped root
-`PolyFunServerAuth`.
 -/

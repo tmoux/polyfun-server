@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServerSeal.SHA256
+public import PolyFunServer.Seal.SHA256
 
 /-!
 # HMAC-SHA256 in pure Lean

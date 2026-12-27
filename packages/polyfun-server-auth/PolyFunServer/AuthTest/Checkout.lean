@@ -1,4 +1,4 @@
-import PolyFunServerAuth
+import PolyFunServer.Auth
 
 /-!
 # End-to-end checkout protocol test for `polyfun-server-auth`
@@ -15,7 +15,7 @@ rejection, expiry rejection, wrong-state request rejection, spawn reuse, and pro
 instantiations of `runRemote_compile`, `compile_atMostOneAppCall`, and `ideal_run_safe`.
 -/
 
-namespace PolyFunServerAuthTest.Checkout
+namespace PolyFunServer.AuthTest.Checkout
 
 open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth
 
@@ -212,7 +212,7 @@ def callWire (now : Nat) (env : Envelope SealedToken Lean.Json) (st : RefStore) 
     Except (AuthError (SealError DecodeError) DecodeError) (Accepted SealedToken Lean.Json) ×
       RefStore :=
   Id.run <| ((compile checkoutCfg checkoutCodec).apply
-    (refBackend checkoutServer (ClockE.const now) checkoutSealer (fun _ ↦ ())) env).run st
+    (refBackend checkoutServer (pure now) checkoutSealer (fun _ ↦ ())) env).run st
 
 /-- Helper running the full client session remotely through `authAdapter`. -/
 def remoteResult :
@@ -221,7 +221,7 @@ def remoteResult :
   Prod.fst <| Id.run <|
     (runSessionExcept
       ((authAdapter checkoutCfg checkoutCodec).link
-        (refBackend checkoutServer (ClockE.const 100) checkoutSealer (fun _ ↦ ())))
+        (refBackend checkoutServer (pure 100) checkoutSealer (fun _ ↦ ())))
       checkoutClient).run (none, {})
 
 -- 1. Remote run matches local `runSession` result.
@@ -315,7 +315,7 @@ example {Tok Seed TokErr : Type}
     (seed : Nat → Seed) (now : Nat) :
     Prod.fst <$> (runSessionExcept
         ((authAdapter checkoutCfg checkoutCodec).link
-          (refBackend checkoutServer (ClockE.const now) B seed))
+          (refBackend checkoutServer (pure now) B seed))
         checkoutClient).run (none, {}) =
       Except.ok <$> runSession checkoutServer checkoutClient :=
   runRemote_compile checkoutServer checkoutCfg checkoutCodec B seed now
@@ -336,4 +336,4 @@ example (oracle : IdealOracle checkoutProtocol Nat Nat SealedToken (SealError De
     SafeGhost (runIdealTrace checkoutCfg checkoutCodec oracle envs {}) :=
   ideal_run_safe checkoutCfg checkoutCodec oracle envs
 
-end PolyFunServerAuthTest.Checkout
+end PolyFunServer.AuthTest.Checkout

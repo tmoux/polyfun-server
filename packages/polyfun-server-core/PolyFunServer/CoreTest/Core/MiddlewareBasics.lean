@@ -5,11 +5,11 @@ import PolyFun.PFunctor.Handler.CacheMeter
 # Middleware smoke tests
 
 Exercises `Middleware.apply`, `Middleware.andThen`, `Middleware.sumMap`, `Middleware.onLeft`,
-`Middleware.onRight`, `WithCtx`, `ClockE.read`, `IPFunctor.CommandSubstitution.toMiddleware`,
+`Middleware.onRight`, `WithCtx`, `IPFunctor.CommandSubstitution.toMiddleware`,
 `Handler.cache` used as a stateful middleware through `Stateful.link`, and `Protocol.withError`.
 -/
 
-namespace PolyFunServerCoreTest.Core.MiddlewareBasics
+namespace PolyFunServer.CoreTest.Core.MiddlewareBasics
 
 open PolyFunServer.Core PFunctor
 
@@ -73,10 +73,6 @@ def ctxSrv : Handler Id (WithCtx Nat NumApi) :=
 
 #guard (Id.run ((ctxSrv.comapLens (WithCtx.provide NumApi 10)).toFun 4) : Nat) == 14
 
--- `ClockE.read` dispatches through `HasEffect (ClockE Nat)`.
-#guard (Id.run ((ClockE.read (Time := Nat) (m := FreeM (ClockE Nat))).liftM
-  (ClockE.const 42)) : Nat) == 42
-
 /-- `toMiddleware` on a lens substitution matches `Handler.ofLens`. -/
 example {P Q : IPFunctor.Endo.{0, 0, 0} Nat} (l : IPFunctor.Lens P Q) :
     l.toSubstitution.toMiddleware = Handler.ofLens l.sigmaLens :=
@@ -108,4 +104,4 @@ def cached := (Handler.cache (P := NumApi)).link countingDouble
 example (P : Protocol.{0, 0, 0} Nat) (s : Nat) (r : P.Req s) :
     (P.withError String).next s r (.error "nope") = s := rfl
 
-end PolyFunServerCoreTest.Core.MiddlewareBasics
+end PolyFunServer.CoreTest.Core.MiddlewareBasics
