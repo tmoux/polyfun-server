@@ -18,10 +18,6 @@ namespace PolyFunServer.Http
 
 open PolyFunServer.Api
 
-/-- Extract the lowercase media type essence before any `;` parameters. -/
-def mediaTypeEssence (contentType : String) : String :=
-  asciiToLower ((contentType.splitOn ";" |>.headD "").trimAscii.toString)
-
 /-- Check whether a `Content-Type` header value denotes JSON (`application/json` or
 a structured syntax suffix ending in `+json`). -/
 def isJsonContentType (contentType : String) : Bool :=

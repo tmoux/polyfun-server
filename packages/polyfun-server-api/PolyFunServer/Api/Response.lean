@@ -1,6 +1,7 @@
 module
 
 public import PolyFunServer.Api.Error
+public import PolyFunServer.Api.Cookie
 
 /-!
 # Typed HTTP response codecs
@@ -35,6 +36,12 @@ inductive ResponseSchema : Type where
   | plainText
   /-- Response augmented with a typed header. -/
   | withHeader (name : String) (atom : Scalar) (inner : ResponseSchema)
+  /-- Response augmented with a typed `Set-Cookie` header. -/
+  | withSetCookie (name : String) (atom : Scalar) (inner : ResponseSchema)
+  /-- Negotiated response returning either JSON or plain text. -/
+  | negotiated (jsonSchema : Schema)
+  /-- Dynamic status/header/body response. -/
+  | custom
   /-- Fallible response returning either a typed error schema (non-2xx) or `okSchema` (2xx). -/
   | fallible (errSchema : Schema) (okSchema : ResponseSchema)
   deriving Repr
@@ -110,8 +117,7 @@ instance instHttpResponseCodecPlainText (status : Std.Http.Status) :
     if statusCodeEq resp.status status then
       match resp.body with
       | .raw ct bytes =>
-        let normCt := asciiToLower ct
-        if normCt == "text/plain; charset=utf-8" || normCt == "text/plain" then
+        if mediaTypeEssence ct == "text/plain" then
           match String.fromUTF8? bytes with
           | some s => .ok ⟨s⟩
           | none => .error (.parseError "valid UTF-8" "invalid bytes")
@@ -127,8 +133,7 @@ instance instLawfulHttpResponseCodecPlainText (status : Std.Http.Status) :
   decode_encode p := by
     simp only [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp, statusCodeEq_self,
       ↓reduceIte, String.toUTF8_eq_toByteArray, String.fromUTF8?, p.text.isValidUTF8, ↓reduceDIte]
-    have hct : (asciiToLower "text/plain; charset=utf-8" == "text/plain; charset=utf-8" ||
-        asciiToLower "text/plain; charset=utf-8" == "text/plain") = true := by decide
+    have hct : (mediaTypeEssence "text/plain; charset=utf-8" == "text/plain") = true := by decide
     simp [hct]
 
 /-- Default JSON response codec for any `[HasSchema α]` at any status. -/
@@ -219,6 +224,80 @@ instance instHttpResponseCodecWithHeader (status : Std.Http.Status)
       let inner ← ir.decodeResp { resp with headers := remaining }
       pure ⟨hv, inner⟩
   describe := .withHeader (normalizeHeaderName name) ia.scalar ir.describe
+
+/-- Wrapper attaching a typed `Set-Cookie` header to an inner response `resp`. -/
+structure WithSetCookie (name : String) (α : Type) [HasAtom α]
+    (attrs : CookieAttrs := {}) (resp : Type) where
+  /-- Typed cookie value (percent-encoded on the wire). -/
+  cookieVal : α
+  /-- Underlying response payload. -/
+  body : resp
+  deriving Repr
+
+/-- Proof witness that a cookie name satisfies `validCookieName`. -/
+class ValidCookieName (name : String) : Prop where
+  /-- `validCookieName name` evaluates to `true`. -/
+  valid : validCookieName name = true
+
+instance (name : String) [Decidable (validCookieName name = true)] :
+    Decidable (ValidCookieName name) :=
+  if h : validCookieName name = true then isTrue ⟨h⟩ else isFalse (fun ⟨hv⟩ ↦ h hv)
+
+/-- Response codec attaching a typed `Set-Cookie` header `name` on top of an inner codec. -/
+instance instHttpResponseCodecWithSetCookie (status : Std.Http.Status)
+    (name : String) (α : Type) [ia : HasAtom α] (attrs : CookieAttrs) (resp : Type)
+    [ir : HttpResponseCodec status resp] :
+    HttpResponseCodec status (WithSetCookie name α attrs resp) where
+  encodeResp w :=
+    let inner := ir.encodeResp w.body
+    let sc : SetCookie := { name := name, value := HasAtom.encodeText w.cookieVal, attrs := attrs }
+    { inner with headers := ("set-cookie", sc.encodeHeader) :: inner.headers }
+  decodeResp resp :=
+    match extractMatchingSetCookie resp.headers name with
+    | none => .error (.missingField s!"set-cookie:{name}")
+    | some (scVal, remaining) => do
+      let cv ← HasAtom.decodeText (α := α) scVal
+      let inner ← ir.decodeResp { resp with headers := remaining }
+      pure ⟨cv, inner⟩
+  describe := .withSetCookie name ia.scalar ir.describe
+
+instance instLawfulHttpResponseCodecWithSetCookie (status : Std.Http.Status)
+    (name : String) [hn : ValidCookieName name]
+    (α : Type) [ia : HasAtom α] [LawfulHasAtom α] (attrs : CookieAttrs) (resp : Type)
+    [ir : HttpResponseCodec status resp] [lr : LawfulHttpResponseCodec status resp] :
+    LawfulHttpResponseCodec status (WithSetCookie name α attrs resp) where
+  decode_encode w := by
+    simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp,
+      extractMatchingSetCookie_cons_self
+        (sc := { name := name, value := HasAtom.encodeText w.cookieVal, attrs := attrs }) hn.valid,
+      LawfulHasAtom.decodeText_encodeText, lr.decode_encode, bind, Except.bind, pure, Except.pure]
+
+instance instPreservesStatusWithSetCookie (status : Std.Http.Status)
+    (name : String) (α : Type) [HasAtom α] (attrs : CookieAttrs) (resp : Type)
+    [ir : HttpResponseCodec status resp] [ps : PreservesStatus status resp] :
+    PreservesStatus status (WithSetCookie name α attrs resp) where
+  status_eq w := ps.status_eq w.body
+
+/-- Dynamic response carrying arbitrary HTTP status, headers, and body. Does intentionally not
+implement `PreservesStatus`, preventing accidental nesting inside `Except E CustomResponse`. -/
+structure CustomResponse where
+  /-- HTTP status code to emit. -/
+  status : Std.Http.Status
+  /-- Response headers. -/
+  headers : List (String × String) := []
+  /-- Response body payload. -/
+  body : HttpBody := .empty
+  deriving Repr
+
+/-- Pass-through response codec for `CustomResponse` (mounted at `.ok` by convention). -/
+instance instHttpResponseCodecCustomResponse : HttpResponseCodec .ok CustomResponse where
+  encodeResp c := ⟨c.status, c.headers, c.body⟩
+  decodeResp resp := .ok ⟨resp.status, resp.headers, resp.body⟩
+  describe := .custom
+
+instance instLawfulHttpResponseCodecCustomResponse :
+    LawfulHttpResponseCodec .ok CustomResponse where
+  decode_encode _ := rfl
 
 instance instLawfulHttpResponseCodecWithHeader (status : Std.Http.Status)
     (name : String) (α : Type) [ia : HasAtom α] [LawfulHasAtom α] (resp : Type)
@@ -338,6 +417,19 @@ instance instWireRepWithHeader {name : String} {α Refined Raw : Type}
 instance instLawfulWireRepWithHeader {name : String} {α Refined Raw : Type}
     [HasAtom α] [inner : WireRep Refined Raw] [LawfulWireRep Refined] :
     LawfulWireRep (WithHeader name α Refined) where
+  ofRaw_toRaw w := by
+    simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+
+/-- Wire representation lifting a refined body through `WithSetCookie name α attrs ·`. -/
+instance instWireRepWithSetCookie {name : String} {α Refined Raw : Type}
+    [HasAtom α] {attrs : CookieAttrs} [inner : WireRep Refined Raw] :
+    WireRep (WithSetCookie name α attrs Refined) (WithSetCookie name α attrs Raw) where
+  toRaw w := ⟨w.cookieVal, inner.toRaw w.body⟩
+  ofRaw w := (inner.ofRaw w.body).map (WithSetCookie.mk w.cookieVal)
+
+instance instLawfulWireRepWithSetCookie {name : String} {α Refined Raw : Type}
+    [HasAtom α] {attrs : CookieAttrs} [inner : WireRep Refined Raw] [LawfulWireRep Refined] :
+    LawfulWireRep (WithSetCookie name α attrs Refined) where
   ofRaw_toRaw w := by
     simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
 

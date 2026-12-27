@@ -339,8 +339,11 @@ theorem Endpoint.matchRequestAt_encodeRequest {S_in S_out : Type}
   · rename_i c' hc'
     have hceq : c' = c := Option.some.inj (hc'.symm.trans hc)
     subst hceq
-    simp only [RequestSpec.encodeParts_matchesPath, RequestSpec.encodeParts_method,
-      ↓reduceIte, RequestSpec.decodeParts_encodeParts ep.method ep.parts hl.partsLawful hwf p]
+    have hpp : RequestSpec.pathPatternWF (RequestSpec.pathPattern ep.parts) = true :=
+      RequestSpec.partsWF_pathPatternWF hwf
+    simp only [RequestSpec.encodeParts_matchesPath ep.method ep.parts hpp,
+      RequestSpec.encodeParts_method, ↓reduceIte,
+      RequestSpec.decodeParts_encodeParts ep.method ep.parts hl.partsLawful hwf p]
 
 private theorem Endpoint.matchRequestAt_not_ok_of_disjoint {S_in S_out : Type}
     (ep : Endpoint S_in S_out) (s : S_in) (req : HttpRequest HttpBody)
@@ -395,21 +398,29 @@ private theorem ApiSpec.matchRequestAt_not_ok_of_disjoint {S_in S_out : Type} :
       | _ => simp [h', MatchResult.map] at h
 
 private theorem ApiSpec.encodeRequestAt_pattern {S_in S_out : Type} :
-    ∀ (api : ApiSpec S_in S_out) (s : S_in) (req : api.toTransitionSpec.Req s),
+    ∀ (api : ApiSpec S_in S_out) (s : S_in), api.WellFormedAt s = true →
+      ∀ (req : api.toTransitionSpec.Req s),
       ∃ ep ∈ api.activeEndpoints s,
         (api.encodeRequestAt s req).method = (RoutePattern.ofEndpoint ep).1 ∧
         PathPattern.matchesPath (RoutePattern.ofEndpoint ep).2 (api.encodeRequestAt s req).path =
           true
-  | .empty, _, e => nomatch e
-  | .endpoint ep, s, ⟨⟨_, hc⟩, p⟩ =>
-    ⟨ep, by simp [ApiSpec.activeEndpoints, ApiSpec.endpoints, hc],
+  | .empty, _, _, e => nomatch e
+  | .endpoint ep, s, hwf, ⟨⟨_, hc⟩, p⟩ => by
+    have hpp : RequestSpec.pathPatternWF (RequestSpec.pathPattern ep.parts) = true := by
+      have hparts : RequestSpec.partsWF ep.parts = true := by
+        simpa [ApiSpec.WellFormedAt, ApiSpec.endpointsWF, ApiSpec.activeEndpoints,
+          ApiSpec.endpoints, hc] using hwf
+      exact RequestSpec.partsWF_pathPatternWF hparts
+    exact ⟨ep, by simp [ApiSpec.activeEndpoints, ApiSpec.endpoints, hc],
       RequestSpec.encodeParts_method ep.method ep.parts p,
-      RequestSpec.encodeParts_matchesPath ep.method ep.parts p⟩
-  | .alt l _, s, .inl req => by
-    obtain ⟨ep, hmem, hm, hp⟩ := encodeRequestAt_pattern l s req
+      RequestSpec.encodeParts_matchesPath ep.method ep.parts hpp p⟩
+  | .alt l _, s, hwf, .inl req => by
+    rw [ApiSpec.wellFormedAt_alt_iff] at hwf
+    obtain ⟨ep, hmem, hm, hp⟩ := encodeRequestAt_pattern l s hwf.1 req
     exact ⟨ep, by simp [hmem], hm, hp⟩
-  | .alt _ r, s, .inr req => by
-    obtain ⟨ep, hmem, hm, hp⟩ := encodeRequestAt_pattern r s req
+  | .alt _ r, s, hwf, .inr req => by
+    rw [ApiSpec.wellFormedAt_alt_iff] at hwf
+    obtain ⟨ep, hmem, hm, hp⟩ := encodeRequestAt_pattern r s hwf.2.1 req
     exact ⟨ep, by simp [hmem], hm, hp⟩
 
 /-- Matching an encoded request at state `s` always recovers the exact typed request
@@ -434,7 +445,7 @@ theorem ApiSpec.matchRequestAt_encodeRequestAt {S_in S_out : Type} :
     rfl
   | .alt l r, hl, s, hwf, .inr req => by
     rw [ApiSpec.wellFormedAt_alt_iff] at hwf
-    obtain ⟨ep, hmem, hm, hp⟩ := encodeRequestAt_pattern r s req
+    obtain ⟨ep, hmem, hm, hp⟩ := encodeRequestAt_pattern r s hwf.2.1 req
     have hnoL := matchRequestAt_not_ok_of_disjoint l s (r.encodeRequestAt s req)
       (RoutePattern.ofEndpoint ep) ⟨hm, hp⟩
       (fun e₁ h₁ ↦ (RoutePattern.disjoint_symm _ _).symm ▸ hwf.2.2 e₁ h₁ ep hmem)

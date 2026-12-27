@@ -421,7 +421,8 @@ structure EndpointDoc where
 def formatPathTemplate (segs : List PathSeg) : String :=
   "/" ++ String.intercalate "/" (segs.map fun
     | .lit s => s
-    | .capture name => ":" ++ name)
+    | .capture name => ":" ++ name
+    | .captureAll name => "*" ++ name)
 
 /-- Produce static route metadata for an `Endpoint`. -/
 def Endpoint.describe {S_in S_out : Type} (ep : Endpoint S_in S_out) : EndpointDoc where

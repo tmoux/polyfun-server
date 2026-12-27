@@ -33,15 +33,18 @@ namespace PathPattern
 /-- Match a static path pattern against decoded request path segments. -/
 def matchesPath : List PathSeg → List String → Bool
   | [], [] => true
+  | [.captureAll _], _ => true
+  | .captureAll _ :: _, _ => false
   | .lit s :: ps, seg :: segs => s == seg && matchesPath ps segs
   | .capture _ :: ps, _ :: segs => matchesPath ps segs
   | _, _ => false
 
 /-- Decidable sufficient condition guaranteeing two path patterns can never match
-the same request path: either their lengths differ, or they disagree on some
-literal segment at the same position. -/
+the same request path: either their lengths differ (without a `.captureAll` suffix),
+or they disagree on some literal segment at the same position before any `.captureAll`. -/
 def disjoint : List PathSeg → List PathSeg → Bool
   | [], [] => false
+  | .captureAll _ :: _, _ | _, .captureAll _ :: _ => false
   | .lit s₁ :: r₁, .lit s₂ :: r₂ => s₁ != s₂ || disjoint r₁ r₂
   | _ :: r₁, _ :: r₂ => disjoint r₁ r₂
   | _, _ => true
@@ -75,11 +78,16 @@ def encodePart (part : RoutePart) (val : part.Param) (req : HttpRequest HttpBody
   | .lit s, _ => { req with path := s :: req.path }
   | .capture _ _ codec, a =>
     { req with path := @HasAtom.encodeText _ codec a :: req.path }
+  | .captureAll _ _ codec, xs =>
+    { req with path := xs.map (@HasAtom.encodeText _ codec) ++ req.path }
   | .queryParam name _ codec, some a =>
     { req with query := (name, some (@HasAtom.encodeText _ codec a)) :: req.query }
   | .queryParam _ _ _, none => req
   | .queryParamReq name _ codec, a =>
     { req with query := (name, some (@HasAtom.encodeText _ codec a)) :: req.query }
+  | .queryParams name _ codec, xs =>
+    { req with
+      query := xs.map (fun a ↦ (name, some (@HasAtom.encodeText _ codec a))) ++ req.query }
   | .queryFlag name, true => { req with query := (name, none) :: req.query }
   | .queryFlag _, false => req
   | .header name _ codec, some a =>
@@ -87,8 +95,26 @@ def encodePart (part : RoutePart) (val : part.Param) (req : HttpRequest HttpBody
   | .header _ _ _, none => req
   | .headerReq name _ codec, a =>
     { req with headers := (normalizeHeaderName name, @HasAtom.encodeText _ codec a) :: req.headers }
+  | .headers name _ codec, xs =>
+    { req with
+      headers := xs.map (fun a ↦ (normalizeHeaderName name, @HasAtom.encodeText _ codec a)) ++
+        req.headers }
+  | .cookie name _ codec, some a =>
+    { req with
+      headers := ("cookie", name ++ "=" ++ percentEncode (@HasAtom.encodeText _ codec a)) ::
+        req.headers }
+  | .cookie _ _ _, none => req
+  | .cookieReq name _ codec, a =>
+    { req with
+      headers := ("cookie", name ++ "=" ++ percentEncode (@HasAtom.encodeText _ codec a)) ::
+        req.headers }
   | .jsonBody _ codec, a => { req with body := .json (@HasSchema.encodeJson _ codec a) }
   | .rawBody ct, bs => { req with body := .raw ct bs }
+  | .formBody, form =>
+    { req with body := .raw "application/x-www-form-urlencoded" (encodeFormUrlEncoded form) }
+  | .multipartBody, form =>
+    let (ct, bs) := encodeMultipart form
+    { req with body := .raw ct bs }
 
 /-- Build an `HttpRequest` from `parts` and `params`, folding right-to-left so path
 segments end up in left-to-right order. -/
@@ -123,6 +149,8 @@ def decodePart (part : RoutePart) (remPath : List String) (req : HttpRequest Htt
     match remPath with
     | seg :: tail => (@HasAtom.decodeText _ codec seg).map (·, tail)
     | [] => .error (.missingField name)
+  | .captureAll _ _ codec =>
+    (remPath.mapM (@HasAtom.decodeText _ codec)).map (·, [])
   | .queryParam name _ codec =>
     match lookupQuery req.query name with
     | none => .ok (none, remPath)
@@ -132,6 +160,9 @@ def decodePart (part : RoutePart) (remPath : List String) (req : HttpRequest Htt
     match lookupQuery req.query name with
     | some (some raw) => (@HasAtom.decodeText _ codec raw).map (·, remPath)
     | _ => .error (.missingField name)
+  | .queryParams name _ codec =>
+    let raws := (lookupQueryAll req.query name).filterMap id
+    (raws.mapM (@HasAtom.decodeText _ codec)).map (·, remPath)
   | .queryFlag name =>
     .ok (hasQueryFlag req.query name, remPath)
   | .header name _ codec =>
@@ -142,6 +173,22 @@ def decodePart (part : RoutePart) (remPath : List String) (req : HttpRequest Htt
     match lookupHeader req.headers name with
     | none => .error (.missingField name)
     | some raw => (@HasAtom.decodeText _ codec raw).map (·, remPath)
+  | .headers name _ codec =>
+    ((lookupHeaderAll req.headers name).mapM (@HasAtom.decodeText _ codec)).map (·, remPath)
+  | .cookie name _ codec =>
+    match lookupCookie req.headers name with
+    | none => .ok (none, remPath)
+    | some enc => do
+      let raw ← percentDecode enc
+      let val ← @HasAtom.decodeText _ codec raw
+      pure (some val, remPath)
+  | .cookieReq name _ codec =>
+    match lookupCookie req.headers name with
+    | none => .error (.missingField name)
+    | some enc => do
+      let raw ← percentDecode enc
+      let val ← @HasAtom.decodeText _ codec raw
+      pure (val, remPath)
   | .jsonBody _ codec =>
     match req.body with
     | .json j => (@HasSchema.decodeJson _ codec j).map (·, remPath)
@@ -149,9 +196,22 @@ def decodePart (part : RoutePart) (remPath : List String) (req : HttpRequest Htt
   | .rawBody ct =>
     match req.body with
     | .raw actualCt bs =>
-      if asciiToLower actualCt == asciiToLower ct then .ok (bs, remPath)
+      if mediaTypeEssence actualCt == mediaTypeEssence ct then .ok (bs, remPath)
       else .error (.parseError ct actualCt)
     | _ => .error (.parseError "raw body" "non-raw")
+  | .formBody =>
+    match req.body with
+    | .raw actualCt bs =>
+      if mediaTypeEssence actualCt == "application/x-www-form-urlencoded" then
+        (decodeFormUrlEncoded bs).map (·, remPath)
+      else
+        .error (.parseError "application/x-www-form-urlencoded" actualCt)
+    | .empty => .ok (⟨[]⟩, remPath)
+    | .json _ => .error (.parseError "form body" "json")
+  | .multipartBody =>
+    match req.body with
+    | .raw actualCt bs => (decodeMultipart actualCt bs).map (·, remPath)
+    | _ => .error (.parseError "multipart/form-data body" "non-raw")
 
 /-- Decode all request parameters from `req` given remaining path segments `remPath`. -/
 def decodeParts :

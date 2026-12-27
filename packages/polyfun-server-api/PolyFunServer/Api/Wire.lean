@@ -4,6 +4,7 @@ public import Lean.Data.Json
 public import Std.Http.Data.Method
 public import Std.Http.Data.Status
 public import PolyFunServer.Core
+public import PolyFunServer.Schema.UrlCodec
 
 /-!
 # Pure HTTP wire model
@@ -22,8 +23,8 @@ axioms about JSON text parsing.
 * `HttpRequest`, `HttpResponse`: pure HTTP messages reusing `Std.Http.Method` and
   `Std.Http.Status`.
 * `HttpWire`: the polynomial functor `HttpRequest Body → HttpResponse Body`.
-* `normalizeHeaderName`, `lookupHeader`, `extractHeader`, `lookupQuery`,
-  `hasQueryFlag`: header and query lookup helpers.
+* `normalizeHeaderName`, `lookupHeader`, `lookupHeaderAll`, `extractHeader`, `lookupQuery`,
+  `lookupQueryAll`, `hasQueryFlag`, `mediaTypeEssence`: header, query, and media-type helpers.
 -/
 
 @[expose] public section
@@ -153,6 +154,88 @@ theorem lookupQuery_cons_of_ne {k name : String} (v : Option String)
     (rest : List (String × Option String)) (hne : k ≠ name) :
     lookupQuery ((k, v) :: rest) name = lookupQuery rest name := by
   simp [lookupQuery, beq_eq_false_iff_ne.mpr hne]
+
+/-- True for ASCII whitespace characters trimmed around HTTP header/media-type tokens. -/
+def isAsciiWs (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '\r' || c == '\n'
+
+/-- Kernel-reducible ASCII whitespace trimmer operating directly on `List Char`. -/
+def trimAsciiWs (s : String) : String :=
+  String.ofList (((s.toList.dropWhile isAsciiWs).reverse.dropWhile isAsciiWs).reverse)
+
+/-- Extract the lowercase media type essence before any `;` parameters (kernel-reducible). -/
+def mediaTypeEssence (contentType : String) : String :=
+  let head := (PolyFunServer.Schema.splitOnChar ';' contentType.toList).headD []
+  asciiToLower (trimAsciiWs (String.ofList head))
+
+/-- Return all values for headers whose normalized name matches `normalizeHeaderName name`,
+preserving wire order. -/
+def lookupHeaderAll (headers : List (String × String)) (name : String) : List String :=
+  let target := normalizeHeaderName name
+  headers.filterMap fun h ↦
+    if normalizeHeaderName h.1 == target then some h.2 else none
+
+@[simp] theorem lookupHeaderAll_nil (name : String) :
+    lookupHeaderAll [] name = [] := rfl
+
+@[simp] theorem lookupHeaderAll_cons_self (name v : String) (rest : List (String × String)) :
+    lookupHeaderAll ((normalizeHeaderName name, v) :: rest) name =
+      v :: lookupHeaderAll rest name := by
+  simp [lookupHeaderAll]
+
+theorem lookupHeaderAll_cons_of_ne {k name : String} (v : String) (rest : List (String × String))
+    (hne : normalizeHeaderName k ≠ normalizeHeaderName name) :
+    lookupHeaderAll ((k, v) :: rest) name = lookupHeaderAll rest name := by
+  simp [lookupHeaderAll, hne]
+
+theorem lookupHeaderAll_append (xs ys : List (String × String)) (name : String) :
+    lookupHeaderAll (xs ++ ys) name = lookupHeaderAll xs name ++ lookupHeaderAll ys name := by
+  simp [lookupHeaderAll, List.filterMap_append]
+
+theorem lookupHeader_eq_head?_lookupHeaderAll (headers : List (String × String)) (name : String) :
+    lookupHeader headers name = (lookupHeaderAll headers name).head? := by
+  induction headers with
+  | nil => rfl
+  | cons h rest ih =>
+    by_cases heq : normalizeHeaderName h.1 = normalizeHeaderName name
+    · simp [lookupHeader, lookupHeaderAll, heq]
+    · simp only [lookupHeader, lookupHeaderAll, List.find?_cons, List.filterMap_cons,
+        beq_eq_false_iff_ne.mpr heq, Bool.false_eq_true, ↓reduceIte] at ih ⊢
+      exact ih
+
+/-- Return all values for query parameters with exact name `name`, preserving wire order. -/
+def lookupQueryAll (query : List (String × Option String)) (name : String) :
+    List (Option String) :=
+  query.filterMap fun q ↦ if q.1 == name then some q.2 else none
+
+@[simp] theorem lookupQueryAll_nil (name : String) :
+    lookupQueryAll [] name = [] := rfl
+
+@[simp] theorem lookupQueryAll_cons_self (name : String) (v : Option String)
+    (rest : List (String × Option String)) :
+    lookupQueryAll ((name, v) :: rest) name = v :: lookupQueryAll rest name := by
+  simp [lookupQueryAll]
+
+theorem lookupQueryAll_cons_of_ne {k name : String} (v : Option String)
+    (rest : List (String × Option String)) (hne : k ≠ name) :
+    lookupQueryAll ((k, v) :: rest) name = lookupQueryAll rest name := by
+  simp [lookupQueryAll, hne]
+
+theorem lookupQueryAll_append (xs ys : List (String × Option String)) (name : String) :
+    lookupQueryAll (xs ++ ys) name = lookupQueryAll xs name ++ lookupQueryAll ys name := by
+  simp [lookupQueryAll, List.filterMap_append]
+
+theorem lookupQuery_eq_head?_lookupQueryAll (query : List (String × Option String))
+    (name : String) :
+    lookupQuery query name = (lookupQueryAll query name).head? := by
+  induction query with
+  | nil => rfl
+  | cons q rest ih =>
+    by_cases heq : q.1 = name
+    · simp [lookupQuery, lookupQueryAll, heq]
+    · simp only [lookupQuery, lookupQueryAll, List.find?_cons, List.filterMap_cons,
+        beq_eq_false_iff_ne.mpr heq, Bool.false_eq_true, ↓reduceIte] at ih ⊢
+      exact ih
 
 /-- Return `true` iff a query flag named `name` is present (`?flag`, `?flag=`,
 `?flag=true` case-insensitively, or `?flag=1`). -/
