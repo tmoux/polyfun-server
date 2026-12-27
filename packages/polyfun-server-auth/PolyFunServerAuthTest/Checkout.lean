@@ -184,7 +184,7 @@ def checkoutServer : checkoutProtocol.Server Id where
     | ⟨.cart _ items, .pay⟩ => pure (items.length * 10)
     | ⟨.paid _ total, .receipt⟩ => pure total
 
-/-- Codec encoding requests and responses as JSON through Phase 1 schemas. -/
+/-- Codec encoding requests and responses as JSON through `HasSchema`. -/
 abbrev checkoutCodec : ProtocolCodec checkoutProtocol Lean.Json Lean.Json DecodeError :=
   ProtocolCodec.json checkoutProtocol
 
@@ -194,8 +194,8 @@ def checkoutSealer :
   Sealer.hmac "checkout-secret".toUTF8 (ByteCodec.json (TokenClaims CheckoutState Nat Nat))
 
 /-- Auth configuration issuing tokens valid for 60 time units. -/
-def checkoutCfg : AuthConfig CheckoutState Nat where
-  ttl := fun _ ↦ some 60
+def checkoutCfg : AuthConfig CheckoutState Nat :=
+  AuthConfig.ofTtl fun _ ↦ some 60
 
 /-- A full client session: login → addItem → viewCart → addItem → pay → receipt. -/
 def checkoutClient : Client checkoutProtocol .anon (List String × Nat) :=
@@ -219,11 +219,10 @@ def remoteResult :
     Except (RemoteError (SealError DecodeError) DecodeError)
       (Σ _ : CheckoutState, List String × Nat) :=
   Prod.fst <| Id.run <|
-    ((FreeM.withExcept (ε := RemoteError (SealError DecodeError) DecodeError)
-        (IPFunctor.IFreeM.toSigmaFreeM checkoutProtocol.toIPFunctor checkoutClient)).liftM
+    (runSessionExcept
       ((authAdapter checkoutCfg checkoutCodec).link
-        (refBackend checkoutServer (ClockE.const 100) checkoutSealer (fun _ ↦ ())))).run
-      (none, {})
+        (refBackend checkoutServer (ClockE.const 100) checkoutSealer (fun _ ↦ ())))
+      checkoutClient).run (none, {})
 
 -- 1. Remote run matches local `runSession` result.
 #guard
@@ -314,15 +313,14 @@ def remoteResult :
 example {Tok Seed TokErr : Type}
     (B : Sealer (TokenClaims CheckoutState Nat Nat) Tok Seed TokErr) [B.Lawful]
     (seed : Nat → Seed) (now : Nat) :
-    Prod.fst <$> ((FreeM.withExcept (ε := RemoteError TokErr DecodeError)
-        (IPFunctor.IFreeM.toSigmaFreeM checkoutProtocol.toIPFunctor checkoutClient)).liftM
+    Prod.fst <$> (runSessionExcept
         ((authAdapter checkoutCfg checkoutCodec).link
-          (refBackend checkoutServer (ClockE.const now) B seed))).run
-        (none, {}) =
+          (refBackend checkoutServer (ClockE.const now) B seed))
+        checkoutClient).run (none, {}) =
       Except.ok <$> runSession checkoutServer checkoutClient :=
   runRemote_compile checkoutServer checkoutCfg checkoutCodec B seed now
-    (fun _ d hd ↦ by
-      simp only [checkoutCfg, Option.some.injEq] at hd
+    (fun _ e he ↦ by
+      simp only [checkoutCfg, AuthConfig.ofTtl_expiry, Option.map_some, Option.some.injEq] at he
       omega)
     checkoutClient
 

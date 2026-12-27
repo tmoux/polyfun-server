@@ -1,5 +1,5 @@
 {
-  description = "Servant-style web and session-typed protocol library in Lean 4 built on polynomial functors";
+  description = "Web and session-typed protocol library in Lean 4 built on polynomial functors";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

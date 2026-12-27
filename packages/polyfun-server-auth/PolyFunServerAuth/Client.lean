@@ -20,6 +20,8 @@ with `compile`, it forms `authAdapter`.
 
 @[expose] public section
 
+universe uA
+
 namespace PolyFunServer.Auth
 
 open PFunctor PolyFunServer.Core
@@ -36,7 +38,7 @@ inductive RemoteError (TokErr DErr : Type) where
 encodes requests, calls the stateless wire API, keeps `newToken.or tok`, and decodes
 responses. -/
 @[simps]
-def clientMiddleware {S : Type} (P : Protocol.{0, 0, 0} S) {Wire WireResp Tok TokErr DErr : Type}
+def clientMiddleware {S : Type} (P : Protocol.{0, uA, 0} S) {Wire WireResp Tok TokErr DErr : Type}
     (codec : ProtocolCodec P Wire WireResp DErr) :
     StatefulMiddleware
       (P.toIPFunctor.sigmaPFunctor.withExcept (RemoteError TokErr DErr))
@@ -47,16 +49,13 @@ def clientMiddleware {S : Type} (P : Protocol.{0, 0, 0} S) {Wire WireResp Tok To
       ⟨tok, codec.encodeReq req.1 req.2⟩ fun
       | .error e => FreeM.pure (.error (.auth e), tok)
       | .ok acc =>
-        let tok' := acc.newToken.or tok
-        match codec.decodeResp req.1 req.2 acc.body with
-        | .error e => FreeM.pure (.error (.badResponse e), tok')
-        | .ok resp => FreeM.pure (.ok resp, tok')
+        FreeM.pure ((codec.decodeResp req.1 req.2 acc.body).mapError .badResponse,
+          acc.newToken.or tok)
 
 /-- The server/client adapter compiling a stateful session protocol `P` onto the stateless
 wire API `StatelessF` and back. -/
 def authAdapter {S Id Time Tok Wire WireResp TokErr DErr : Type}
-    [Add Time] [LE Time] [DecidableRel (α := Time) (· ≤ ·)]
-    {P : Protocol.{0, 0, 0} S}
+    [LE Time] [DecidableLE Time] {P : Protocol.{0, uA, 0} S}
     (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp DErr) :
     Adapter
       (P.toIPFunctor.sigmaPFunctor.withExcept (RemoteError TokErr DErr))

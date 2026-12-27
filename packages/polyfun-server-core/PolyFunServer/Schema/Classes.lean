@@ -14,8 +14,8 @@ This module defines the two-tier codec interface:
 
 Smart constructors `ofPrism` and `ofRetraction` (and their `Lawful*`
 counterparts) eliminate boilerplate for refined types, fixed-width integers, and
-domain newtypes without depending on `Mathlib`. List and array instances reuse
-`Init`'s `List.mapM`, `Array.map`, and `Array.mapM`.
+domain newtypes. List and array instances reuse `Init`'s `List.mapM`,
+`Array.map`, and `Array.mapM`.
 -/
 
 @[expose] public section
@@ -59,9 +59,9 @@ theorem LawfulHasAtom.ofPrism {α β : Type} [inst : HasAtom α] [law : LawfulHa
     LawfulHasAtom β := by
   letI := HasAtom.ofPrism toBase ofBase
   exact ⟨fun x ↦ by
-    change (inst.ofScalar (inst.toScalar (toBase x)) >>= ofBase) = .ok x
-    rw [law.ofScalar_toScalar, show (Except.ok (toBase x) >>= ofBase) = ofBase (toBase x) from rfl,
-      hinv]⟩
+    dsimp only [HasAtom.ofScalar, HasAtom.toScalar, HasAtom.ofPrism]
+    rw [law.ofScalar_toScalar]
+    exact hinv x⟩
 
 /-- Construct `HasAtom β` by pulling back `HasAtom α` along a retraction
 `(toBase : β → α, ofBase : α → β)`. -/
@@ -87,7 +87,7 @@ def HasAtom.decodeText {α : Type} [inst : HasAtom α] (raw : String) : Except D
 /-! ## Structured body and token-state codecs -/
 
 /-- Bridges a domain type `α` to the closed `Type 0` `Schema` universe for JSON
-bodies, signed token states, and OpenAPI schema generation. -/
+bodies and signed token states. -/
 class HasSchema (α : Type) where
   /-- Underlying wire schema descriptor. -/
   schema : Schema
@@ -119,10 +119,10 @@ theorem LawfulHasSchema.ofPrism {α β : Type} [inst : HasSchema α] [law : Lawf
     letI := HasSchema.ofPrism toBase ofBase
     LawfulHasSchema β := by
   letI := HasSchema.ofPrism toBase ofBase
-  refine ⟨law.wf, fun x ↦ ?_⟩
-  change (inst.ofWire (inst.toWire (toBase x)) >>= ofBase) = .ok x
-  rw [law.ofWire_toWire, show (Except.ok (toBase x) >>= ofBase) = ofBase (toBase x) from rfl,
-    hinv]
+  exact ⟨law.wf, fun x ↦ by
+    dsimp only [HasSchema.ofWire, HasSchema.toWire, HasSchema.ofPrism]
+    rw [law.ofWire_toWire]
+    exact hinv x⟩
 
 /-- Construct `HasSchema β` by pulling back `HasSchema α` along a retraction
 `(toBase : β → α, ofBase : α → β)`. -/

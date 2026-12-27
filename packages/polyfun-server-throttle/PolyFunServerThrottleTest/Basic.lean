@@ -40,12 +40,10 @@ def fwCfg : FixedWindowConfig Nat Nat where
 /-- Run one request against `workServer` wrapped with `throttle workCfg` and `fixedWindow`. -/
 def runWork (now : Nat) (req : WorkApi.A) (st : WindowState String Nat) (calls : Nat) :
     Except (RateLimited Nat) String × WindowState String Nat × Nat :=
-  let limiter : Handler (StateM (WindowState String Nat)) (RateLimitE String Nat) :=
-    fixedWindow fwCfg (ClockE.const now)
   let app : Handler (StateT (WindowState String Nat) (StateM Nat)) WorkApi :=
     Handler.Stateful.lift workServer
   let lim : Handler (StateT (WindowState String Nat) (StateM Nat)) (RateLimitE String Nat) :=
-    ⟨fun q ↦ StateT.mk fun s ↦ pure ((limiter q).run s)⟩
+    fixedWindow (m := StateM Nat) fwCfg (ClockE.const now)
   let ((res, s'), calls') :=
     (((throttle workCfg).apply (Handler.sum app lim) req).run st).run calls
   (res, s', calls')
@@ -76,7 +74,7 @@ def runWork (now : Nat) (req : WorkApi.A) (st : WindowState String Nat) (calls :
   let app : Handler (StateT (WindowState String Nat) (StateM Nat)) WorkApi :=
     Handler.Stateful.lift workServer
   let lim : Handler (StateT (WindowState String Nat) (StateM Nat)) (RateLimitE String Nat) :=
-    ⟨fun q ↦ StateT.mk fun s ↦ pure ((fixedWindow fwCfg (ClockE.const (m := Id) 0) q).run s)⟩
+    fixedWindow (m := StateM Nat) fwCfg (ClockE.const 0)
   let server := (Middleware.onLeft (R := HealthApi) (throttle workCfg)).apply
     (Handler.sum (Handler.sum app lim) healthServer)
   let ((r1, s1), c1) := ((server (.inl (some "alice", 3))).run WindowState.empty).run 0
@@ -121,6 +119,13 @@ example :
 example (st : WindowState String Nat) (now : Nat) (k : String) (cost : Nat) :
     (step fwCfg st now k cost).1 = .allow ↔ usedIn st k (now / 10) + cost ≤ 3 :=
   step_allow_iff fwCfg st now k cost
+
+-- Proof instantiation: `runTrace_keyMonotone_admittedCost_le`.
+example (reqs : List (Nat × String × Nat)) (k : String)
+    (hsorted : ((reqs.filter fun r ↦ decide (r.2.1 = k)).map fun r ↦ r.1 / 10).Pairwise (· ≤ ·))
+    (w : Nat) :
+    admittedCostInWindow fwCfg k w (runTrace fwCfg WindowState.empty reqs).1 ≤ 3 :=
+  runTrace_keyMonotone_admittedCost_le fwCfg reqs k hsorted w
 
 -- Proof instantiation: `runTrace_monotone_admittedCost_le`.
 example (reqs : List (Nat × String × Nat))

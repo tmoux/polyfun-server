@@ -8,12 +8,12 @@ public import PolyFunServerSeal.HMAC
 
 A **sealer** turns a value chosen by the server (session claims, a pagination cursor) into a
 token that a client can hold and hand back, and checks on the way back in that the token was
-produced by the server. The interface is deliberately small and pure; randomness is an explicit
-`Seed` argument, so the same interface covers deterministic MACs (`Seed := Unit`) and
-randomized schemes such as Biscuit (Phase 4).
+produced by the server. The interface is small and pure; randomness is an explicit `Seed`
+argument, so the same interface covers deterministic MACs (`Seed := Unit`) and randomized
+token schemes.
 
 Completeness (`Sealer.Lawful`: honestly minted tokens verify to their value) is a property of the
-structure. Unforgeability is probabilistic and is stated and proved separately (Phase 4, VCVio).
+structure. Probabilistic unforgeability is separate from this deterministic interface.
 
 ## Main definitions
 
@@ -22,6 +22,11 @@ structure. Unforgeability is probabilistic and is stated and proved separately (
 * `SealedToken`: payload bytes plus an authentication tag, with a compact text form.
 * `Sealer.hmac key codec`: the HMAC-SHA256 sealer; lawful whenever the codec is.
 * `Sealer.unsigned codec`: a test-only sealer with no tag. It is lawful and **not secure**.
+
+## Main statements
+
+* `SealedToken.ofText_toText`: text encoding and decoding round-trip on all sealed tokens.
+* `Sealer.hmac_verify_eq_ok_iff`: exact acceptance characterization for `Sealer.hmac`.
 -/
 
 @[expose] public section
@@ -62,9 +67,9 @@ class ByteCodec.Lawful {C : Type u} {Err : Type v} (codec : ByteCodec C Err) : P
 
 attribute [simp] ByteCodec.Lawful.decode_encode
 
-/-- Bytes of compact JSON through the Phase 1 `HasSchema` codec. Decoding parses with Lean's
-JSON parser, so lawfulness depends on the parser inverting `Json.compress`, which is not proved
-in Lean core; tests check it on concrete values. -/
+/-- Bytes of compact JSON through `HasSchema`. Decoding parses with Lean's JSON parser, so
+lawfulness depends on the parser inverting `Json.compress`, which is not proved in Lean core;
+tests check it on concrete values. -/
 def ByteCodec.json (C : Type) [HasSchema C] : ByteCodec C DecodeError where
   encode c := (HasSchema.encodeJson c).compress.toUTF8
   decode bytes := do
@@ -99,6 +104,58 @@ def ofText (s : String) : Except DecodeError SealedToken :=
       pure ⟨payload, tag⟩
   | _ => throw (.parseError "sealed token" s)
 
+private theorem b64UrlChar_ne_dot (n : Nat) : b64UrlChar n ≠ '.' := by
+  by_cases h : n < 64
+  · have : ∀ k : Fin 64, b64UrlChar k.val ≠ '.' := by decide
+    exact this ⟨n, h⟩
+  · unfold b64UrlChar
+    simp only [show ¬ n < 26 by omega, show ¬ n < 52 by omega, show ¬ n < 62 by omega,
+      show ¬ n = 62 by omega, show ¬ n = 63 by omega, beq_iff_eq, ↓reduceIte]
+    decide
+
+private theorem dot_not_mem_base64UrlEncodeBytes :
+    ∀ bs : List UInt8, '.' ∉ base64UrlEncodeBytes bs
+  | [] => by simp [base64UrlEncodeBytes]
+  | [_] => by
+      simp [base64UrlEncodeBytes, Ne.symm (b64UrlChar_ne_dot _)]
+  | [_, _] => by
+      simp [base64UrlEncodeBytes, Ne.symm (b64UrlChar_ne_dot _)]
+  | _ :: _ :: _ :: rest => by
+      simp [base64UrlEncodeBytes, Ne.symm (b64UrlChar_ne_dot _),
+        dot_not_mem_base64UrlEncodeBytes rest]
+
+private theorem span_ne_dot {xs ys : List Char} (h : '.' ∉ xs) :
+    (xs ++ '.' :: ys).span (fun x ↦ !decide (x = '.')) = (xs, '.' :: ys) := by
+  have hloop : ∀ (zs acc : List Char), '.' ∉ zs →
+      List.span.loop (fun x ↦ !decide (x = '.')) (zs ++ '.' :: ys) acc =
+        (acc.reverse ++ zs, '.' :: ys) := by
+    intro zs
+    induction zs with
+    | nil => intro acc _; simp [List.span.loop]
+    | cons c cs ih =>
+        intro acc hc
+        simp only [List.mem_cons, not_or] at hc
+        simp [List.span.loop, Ne.symm hc.1, ih (c :: acc) hc.2, List.reverse_cons,
+          List.append_assoc]
+  simpa [List.span] using hloop xs [] h
+
+/-- Parsing the text encoding of any `SealedToken` recovers the original token. -/
+@[simp] theorem ofText_toText (t : SealedToken) :
+    ofText t.toText = .ok t := by
+  have hlist : t.toText.toList =
+      base64UrlEncodeBytes t.payload.data.toList ++
+        '.' :: base64UrlEncodeBytes t.tag.data.toList := by
+    simp [toText, base64UrlEncode, String.toList_append]
+  have hspan : t.toText.toList.span (fun x ↦ !decide (x = '.')) =
+      (base64UrlEncodeBytes t.payload.data.toList,
+        '.' :: base64UrlEncodeBytes t.tag.data.toList) := by
+    rw [hlist]
+    exact span_ne_dot (dot_not_mem_base64UrlEncodeBytes _)
+  have hdec (bs : ByteArray) :
+      base64UrlDecode (String.ofList (base64UrlEncodeBytes bs.data.toList)) = .ok bs :=
+    base64UrlDecode_base64UrlEncode bs
+  simp [ofText, hspan, hdec, bind, Except.bind, pure, Except.pure]
+
 end SealedToken
 
 /-- Why verification failed. -/
@@ -127,15 +184,14 @@ instance (key : ByteArray) (codec : ByteCodec C E) [codec.Lawful] : (hmac key co
   verify_mint c _ := by
     simp [hmac, Except.mapError]
 
-/-- A token is accepted by the HMAC sealer only if its tag is the HMAC of its payload. -/
-theorem hmac_verify_eq_ok {key : ByteArray} {codec : ByteCodec C E} {t : SealedToken} {c : C}
-    (h : (hmac key codec).verify t = .ok c) :
-    t.tag = hmacSha256 key t.payload ∧ codec.decode t.payload = .ok c := by
-  simp only [hmac] at h
-  split at h
-  · refine ⟨by assumption, ?_⟩
-    cases hd : codec.decode t.payload <;> simp_all [Except.mapError]
-  · cases h
+/-- A token is accepted by the HMAC sealer iff its tag is the HMAC of its payload and the
+payload decodes to `c`. -/
+theorem hmac_verify_eq_ok_iff {key : ByteArray} {codec : ByteCodec C E} {t : SealedToken} {c : C} :
+    (hmac key codec).verify t = .ok c ↔
+      t.tag = hmacSha256 key t.payload ∧ codec.decode t.payload = .ok c := by
+  by_cases ht : t.tag = hmacSha256 key t.payload <;>
+    cases hd : codec.decode t.payload <;>
+    simp [hmac, ht, hd, Except.mapError]
 
 /-- The test-only unsigned sealer: the token is the encoded value itself. Anyone can forge
 tokens for it, so it must never be used in production. -/

@@ -6,8 +6,8 @@ public import PolyFunServer.Schema.Scalar
 # Closed `Type 0` wire schema universe
 
 This module defines the mutual inductive universe `Schema` / `Fields` /
-`Variants` for structured wire payloads (JSON bodies, signed token states, and
-future OpenAPI generation). Using explicit `Fields` and `Variants` spines keeps
+`Variants` for structured wire payloads (such as JSON bodies and signed token
+states). Using explicit `Fields` and `Variants` spines keeps
 `Schema.Denote` structurally recursive so it reduces definitionally in the Lean
 kernel.
 
@@ -39,7 +39,7 @@ mutual
     | record (fields : Fields)
     /-- A tagged disjoint union (JSON `{"tag": ..., "value": ...}`). -/
     | tagged (variants : Variants)
-    /-- Transparent named wrapper (for OpenAPI `$ref` component schemas). -/
+    /-- Transparent named wrapper for reusable component schemas. -/
     | named (name : String) (description : Option String := none) (inner : Schema)
     deriving DecidableEq, Repr
 

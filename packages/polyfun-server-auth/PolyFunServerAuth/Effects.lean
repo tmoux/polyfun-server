@@ -42,7 +42,7 @@ namespace TokenClaims
 variable {S Id Time : Type}
 
 /-- Whether the claims have expired at time `now`: their expiry time is at or before `now`. -/
-def expired [LE Time] [DecidableRel (α := Time) (· ≤ ·)] (c : TokenClaims S Id Time)
+def expired [LE Time] [DecidableLE Time] (c : TokenClaims S Id Time)
     (now : Time) : Bool :=
   c.exp.any fun e ↦ decide (e ≤ now)
 

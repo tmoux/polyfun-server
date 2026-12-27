@@ -6,7 +6,7 @@ public import PolyFun.PFunctor.Handler.Charge
 /-!
 # Compiling a stateful session protocol into a stateless server
 
-Given a session protocol `P : Protocol.{0, 0, 0} S`, a configuration `AuthConfig`, and a
+Given a session protocol `P : Protocol.{0, uA, 0} S`, a configuration `AuthConfig`, and a
 `ProtocolCodec`, `compile` produces a `Middleware` implementing the stateless wire API
 `StatelessF` over `ServerInner`: the Σ-erased application server enriched with optional
 verified parent claims (`WithCtx`) plus the infrastructure effects `Infra` (clock, nullifier
@@ -18,8 +18,8 @@ ensures at-most-once execution even under failures or adversarial interleavings.
 
 ## Main definitions
 
-* `ServerInner`, `AuthConfig`, and operation constructors `opApp`, `opNow`, `opBurn`,
-  `opIssue`, `opVerify`.
+* `ServerInner`, `AuthConfig`, `AuthConfig.ofTtl`, and operation constructors `opApp`, `opNow`,
+  `opBurn`, `opIssue`, `opVerify`.
 * `runApp`, `afterVerify`, `compile`.
 * `appCallCharge`: charges `1` per application call and `0` per infrastructure call.
 
@@ -31,25 +31,34 @@ ensures at-most-once execution even under failures or adversarial interleavings.
 
 @[expose] public section
 
+universe uA
+
 namespace PolyFunServer.Auth
 
 open PFunctor PolyFunServer.Core
 
 /-- The inner API required by `compile`: the Σ-erased application protocol carrying the
 caller's verified token claims (if any), alongside the infrastructure effects `Infra`. -/
-abbrev ServerInner {S : Type} (P : Protocol.{0, 0, 0} S) (Id Time Tok TokErr : Type) :
-    PFunctor.{0, 0} :=
+abbrev ServerInner {S : Type} (P : Protocol.{0, uA, 0} S) (Id Time Tok TokErr : Type) :
+    PFunctor.{uA, 0} :=
   WithCtx (Option (TokenClaims S Id Time)) P.toIPFunctor.sigmaPFunctor +
     Infra S Id Time Tok TokErr
 
 /-- Configuration for compiling a session protocol to a stateless server. -/
 structure AuthConfig (S Time : Type) where
-  /-- Optional token lifetime for a newly minted token at state `s`. -/
-  ttl : S → Option Time := fun _ ↦ none
+  /-- Computes the optional expiry timestamp for a token minted at `(now, s)`. -/
+  expiry : Time → S → Option Time := fun _ _ ↦ none
+
+/-- Construct an `AuthConfig` from a relative per-state lifetime `ttl`. -/
+def AuthConfig.ofTtl {S Time : Type} [Add Time] (ttl : S → Option Time) : AuthConfig S Time where
+  expiry now s := (ttl s).map (now + ·)
+
+@[simp] theorem AuthConfig.ofTtl_expiry {S Time : Type} [Add Time] (ttl : S → Option Time)
+    (now : Time) (s : S) : (AuthConfig.ofTtl ttl).expiry now s = (ttl s).map (now + ·) := rfl
 
 section Ops
 
-variable {S Id Time Tok TokErr : Type} {P : Protocol.{0, 0, 0} S}
+variable {S Id Time Tok TokErr : Type} {P : Protocol.{0, uA, 0} S}
 
 /-- Invoke the application server at state `s` with request `r` and verified parent claims
 `ctx`. -/
@@ -78,8 +87,7 @@ end Ops
 section Compile
 
 variable {S Id Time Tok Wire WireResp TokErr DErr : Type}
-variable [Add Time] [LE Time] [DecidableRel (α := Time) (· ≤ ·)]
-variable {P : Protocol.{0, 0, 0} S}
+variable {P : Protocol.{0, uA, 0} S}
 
 /-- Invoke the application handler at `(s, r)`, mint a successor token when the transition
 policy requires it, and encode the response. -/
@@ -90,8 +98,7 @@ def runApp (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp DErr
   FreeM.liftBind (opApp claims s r) fun b ↦
     if (P.usage s r).mintsToken then
       let s' := P.next s r b
-      let exp' := (cfg.ttl s').map (now + ·)
-      FreeM.liftBind (opIssue s' exp') fun tok' ↦
+      FreeM.liftBind (opIssue s' (cfg.expiry now s')) fun tok' ↦
         FreeM.pure (.ok ⟨codec.encodeResp s r b, some tok'⟩)
     else
       FreeM.pure (.ok ⟨codec.encodeResp s r b, none⟩)
@@ -105,8 +112,8 @@ def afterVerify (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp
   match codec.decodeReq s body with
   | .error e => FreeM.pure (.error (.badRequest e))
   | .ok r =>
-    match P.usage s r, claims with
-    | .consume, some c =>
+    match (P.usage s r).consumesToken, claims with
+    | true, some c =>
       FreeM.liftBind (opBurn c.id c.exp) fun (fresh : Bool) ↦
         if fresh then runApp cfg codec now (some c) s r
         else FreeM.pure (.error .replayed)
@@ -117,7 +124,8 @@ verify any incoming token and check expiry, decode the request at the verified s
 `.consume` before running the handler, invoke the application handler with parent claims as
 context, mint a new token when `mintsToken` is `true`, and encode the response. -/
 @[simps]
-def compile (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp DErr) :
+def compile [LE Time] [DecidableLE Time] (cfg : AuthConfig S Time)
+    (codec : ProtocolCodec P Wire WireResp DErr) :
     Middleware (StatelessF Tok Wire WireResp TokErr DErr) (ServerInner P Id Time Tok TokErr) where
   toFun env :=
     FreeM.liftBind opNow fun now ↦
@@ -136,7 +144,6 @@ def appCallCharge : (ServerInner P Id Time Tok TokErr).A → Nat
   | .inl _ => 1
   | .inr _ => 0
 
-omit [LE Time] [DecidableRel (α := Time) (· ≤ ·)] in
 private theorem runApp_atMostOneAppCall (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr) (now : Time)
     (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) :
@@ -145,69 +152,50 @@ private theorem runApp_atMostOneAppCall (cfg : AuthConfig S Time)
   unfold runApp
   rw [FreeM.isChargeBound_liftBind_iff]
   refine ⟨by simp [appCallCharge], fun b ↦ ?_⟩
-  split
-  · rw [FreeM.isChargeBound_liftBind_iff]
-    refine ⟨by simp [appCallCharge], fun _ ↦ ?_⟩
-    rw [FreeM.isChargeBound_freeM_pure_iff]
-    simp [appCallCharge]
-  · rw [FreeM.isChargeBound_freeM_pure_iff]
-    simp [appCallCharge]
+  split <;> simp [appCallCharge]
 
-omit [LE Time] [DecidableRel (α := Time) (· ≤ ·)] in
 private theorem afterVerify_atMostOneAppCall (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr) (now : Time)
     (claims : Option (TokenClaims S Id Time)) (s : S) (body : Wire) :
-    ((afterVerify (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec now claims s body)
-      |>.IsChargeBound appCallCharge 1 0) := by
+    (afterVerify (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec now claims s body)
+      |>.IsChargeBound appCallCharge 1 0 := by
   unfold afterVerify
   cases codec.decodeReq s body with
-  | error e =>
-    dsimp only
-    rw [FreeM.isChargeBound_freeM_pure_iff]
-    exact Nat.zero_le 1
+  | error _ => simp
   | ok r =>
     dsimp only
-    cases husage : P.usage s r <;> cases claims with
-    | none =>
-      exact runApp_atMostOneAppCall cfg codec now none s r
-    | some c =>
-      first
-      | exact runApp_atMostOneAppCall cfg codec now (some c) s r
-      | (rw [FreeM.isChargeBound_liftBind_iff]
-         refine ⟨by simp [appCallCharge], fun (fresh : Bool) ↦ ?_⟩
-         simp only [appCallCharge, Nat.add_zero]
-         cases fresh
-         · simp only [Bool.false_eq_true, ↓reduceIte, FreeM.isChargeBound_freeM_pure_iff]
-           exact Nat.zero_le 1
-         · simp only [↓reduceIte]
-           exact runApp_atMostOneAppCall cfg codec now (some c) s r)
+    cases (P.usage s r).consumesToken with
+    | false => exact runApp_atMostOneAppCall cfg codec now claims s r
+    | true =>
+      cases claims with
+      | none => exact runApp_atMostOneAppCall cfg codec now none s r
+      | some c =>
+        rw [FreeM.isChargeBound_liftBind_iff]
+        refine ⟨by simp [appCallCharge], fun (fresh : Bool) ↦ ?_⟩
+        cases fresh
+        · simp [appCallCharge]
+        · simpa [appCallCharge] using runApp_atMostOneAppCall cfg codec now (some c) s r
 
 /-- Every stateless request handled by `compile` invokes the underlying application handler
 at most once. -/
-theorem compile_atMostOneAppCall (cfg : AuthConfig S Time)
+theorem compile_atMostOneAppCall [LE Time] [DecidableLE Time] (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr) :
     (compile (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec).WithinCharge
       appCallCharge (fun _ ↦ 1) := by
   intro env
-  change (FreeM.liftBind opNow _).IsChargeBound appCallCharge 1 0
-  rw [FreeM.isChargeBound_liftBind_iff]
-  refine ⟨by simp [appCallCharge], fun now ↦ ?_⟩
-  simp only [appCallCharge, Nat.add_zero]
+  simp only [compile_apply, FreeM.isChargeBound_liftBind_iff, appCallCharge, Nat.add_zero]
+  refine ⟨Nat.zero_le _, fun now ↦ ?_⟩
   cases env.token with
   | none => exact afterVerify_atMostOneAppCall cfg codec now none P.init env.body
   | some tok =>
-    rw [FreeM.isChargeBound_liftBind_iff]
-    refine ⟨by simp [appCallCharge], fun res ↦ ?_⟩
-    simp only [appCallCharge, Nat.add_zero]
-    cases res with
-    | error e =>
-      rw [FreeM.isChargeBound_freeM_pure_iff]
-      exact Nat.zero_le 1
-    | ok c =>
-      dsimp only
-      split
-      · rw [FreeM.isChargeBound_freeM_pure_iff]; exact Nat.zero_le 1
-      · exact afterVerify_atMostOneAppCall cfg codec now (some c) c.state env.body
+    simp only [FreeM.isChargeBound_liftBind_iff, appCallCharge, Nat.add_zero]
+    refine ⟨Nat.zero_le _, fun
+      | .error _ => by simp
+      | .ok c => by
+          dsimp only
+          split
+          · simp
+          · exact afterVerify_atMostOneAppCall cfg codec now (some c) c.state env.body⟩
 
 end Compile
 

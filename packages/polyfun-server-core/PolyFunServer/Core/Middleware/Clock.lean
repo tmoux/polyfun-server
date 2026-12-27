@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServer.Core.Middleware.Basic
+public import PolyFunServer.Core.Effects
 
 /-!
 # The clock effect
@@ -12,8 +12,8 @@ adversary.
 
 ## Main definitions
 
-* `ClockE Time`: one operation, answered with the current time.
-* `ClockE.now`: the program asking for the time.
+* `ClockE Time`: one operation, answered with the current time (`PFunctor.purePower Time`).
+* `ClockE.read`: perform a clock read in any monad with `[HasEffect (ClockE Time) m]`.
 * `ClockE.const t`: the clock that always answers `t`.
 -/
 
@@ -26,17 +26,16 @@ namespace PolyFunServer.Core
 open PFunctor
 
 /-- The clock effect: a single operation whose answer is the current time. -/
-abbrev ClockE (Time : Type u) : PFunctor.{u, u} where
-  A := PUnit
-  B _ := Time
+abbrev ClockE (Time : Type u) : PFunctor.{0, u} :=
+  (PFunctor.purePower Time : PFunctor.{0, u})
 
 namespace ClockE
 
 variable {Time : Type u}
 
-/-- Ask for the current time. -/
-abbrev now : FreeM (ClockE Time) Time :=
-  FreeM.lift (P := ClockE Time) PUnit.unit
+/-- Read the current time using a `ClockE Time` capability. -/
+abbrev read {m : Type u → Type v} [HasEffect (ClockE Time) m] : m Time :=
+  perform (ClockE Time) PUnit.unit
 
 /-- The clock that always answers `t`. -/
 def const {m : Type u → Type v} [Pure m] (t : Time) : Handler m (ClockE Time) where

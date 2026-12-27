@@ -63,6 +63,18 @@ def mintsToken : TokenUsage → Bool
 @[simp] theorem mintsToken_spawn : mintsToken .spawn = true := rfl
 @[simp] theorem mintsToken_consume : mintsToken .consume = true := rfl
 
+@[simp] theorem consumesToken_eq_true_iff (u : TokenUsage) :
+    u.consumesToken = true ↔ u = .consume := by cases u <;> simp
+
+@[simp] theorem consumesToken_eq_false_iff (u : TokenUsage) :
+    u.consumesToken = false ↔ u = .borrow ∨ u = .spawn := by cases u <;> simp
+
+@[simp] theorem mintsToken_eq_false_iff (u : TokenUsage) :
+    u.mintsToken = false ↔ u = .borrow := by cases u <;> simp
+
+@[simp] theorem mintsToken_eq_true_iff (u : TokenUsage) :
+    u.mintsToken = true ↔ u = .spawn ∨ u = .consume := by cases u <;> simp
+
 end TokenUsage
 
 end PolyFunServer.Core

@@ -42,13 +42,17 @@ def rep (n : Nat) (b : UInt8) : ByteArray := ⟨Array.replicate n b⟩
     (utf8 "Test Using Larger Than Block-Size Key - Hash Key First")) ==
   "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
 
-/-- A sealer for pairs of naturals through the Phase 1 JSON schema codec. -/
+/-- A sealer for pairs of naturals through the JSON schema codec. -/
 def pairSealer : Sealer (Nat × Nat) SealedToken Unit (SealError DecodeError) :=
   Sealer.hmac (utf8 "server-secret") (ByteCodec.json (Nat × Nat))
 
 /-- The same sealer under a different key. -/
 def otherSealer : Sealer (Nat × Nat) SealedToken Unit (SealError DecodeError) :=
   Sealer.hmac (utf8 "another-secret") (ByteCodec.json (Nat × Nat))
+
+/-- Unsigned test-only sealer for pairs of naturals. -/
+def unsignedPairSealer : Sealer (Nat × Nat) ByteArray Unit DecodeError :=
+  Sealer.unsigned (ByteCodec.json (Nat × Nat))
 
 #guard pairSealer.verify (pairSealer.mint (3, 4) ()) matches .ok (3, 4)
 #guard otherSealer.verify (pairSealer.mint (3, 4) ()) matches .error .badTag
@@ -60,10 +64,23 @@ def otherSealer : Sealer (Nat × Nat) SealedToken Unit (SealError DecodeError) :
   let t := pairSealer.mint (3, 4) ()
   (SealedToken.ofText t.toText).toOption == some t
 #guard (SealedToken.ofText "no-dot-here").toOption.isNone
+#guard unsignedPairSealer.verify (unsignedPairSealer.mint (7, 8) ()) matches .ok (7, 8)
 
 /-- The HMAC sealer is lawful for any lawful codec: a proof, not a test. -/
-example (key : ByteArray) (codec : ByteCodec (Nat × Nat) DecodeError) [codec.Lawful] (c : Nat × Nat) :
+example (key : ByteArray) (codec : ByteCodec (Nat × Nat) DecodeError) [codec.Lawful]
+    (c : Nat × Nat) :
     (Sealer.hmac key codec).verify ((Sealer.hmac key codec).mint c ()) = .ok c :=
   Sealer.Lawful.verify_mint (B := Sealer.hmac key codec) c ()
+
+/-- Text encoding and decoding round-trip on every sealed token. -/
+example (t : SealedToken) : SealedToken.ofText t.toText = .ok t :=
+  SealedToken.ofText_toText t
+
+/-- Acceptance characterization for the HMAC sealer. -/
+example (key : ByteArray) (codec : ByteCodec (Nat × Nat) DecodeError)
+    (t : SealedToken) (c : Nat × Nat) :
+    (Sealer.hmac key codec).verify t = .ok c ↔
+      t.tag = hmacSha256 key t.payload ∧ codec.decode t.payload = .ok c :=
+  Sealer.hmac_verify_eq_ok_iff
 
 end PolyFunServerSealTest.Vectors

@@ -7,15 +7,16 @@ public import PolyFun.IPFunctor.Notation
 public import PolyFun.IPFunctor.Notation.Indexed
 public import PolyFun.IPFunctor.Notation.Deterministic
 public import PolyFun.PFunctor.Handler.Sum
+public import PolyFunServer.Core.Effects
 public import PolyFunServer.Core.Protocol
 
 /-!
 # Servers, clients, and local session execution
 
 This module pairs explicit 1-step Mealy coalgebra servers (`Server spec m`,
-generalized over any `TransitionSpec`) with `PolyFun`'s inductive indexed
-free-monad clients (`ClientFamily`, `Client`, `ClientIndexed`) and re-exports
-`PolyFun`'s `do`-notation elaborators.
+generalized over any `TransitionSpec`) with indexed free-monad clients
+(`ClientFamily`, `Client`, `ClientIndexed`) and re-exports their
+`do`-notation elaborators.
 
 Session runners delegate directly to `IPFunctor.IFreeM.mapM`,
 `IPFunctor.FreeM.mapM`, and `IPFunctor.FreeM₂.mapM`, minimizing monad
@@ -24,7 +25,7 @@ assumptions and avoiding unnecessary `Sigma` allocations.
 
 @[expose] public section
 
-universe u uS₁ uS₂ uA uA₁ uA₂ uB v
+universe u uS uS₁ uS₂ uA uA₁ uA₂ uB uC uD v
 
 namespace PolyFunServer.Core
 
@@ -61,7 +62,7 @@ def sum {S_in : Type uS₁} {S_out : Type uS₂}
 /-- Lift a server over `spec : TransitionSpec S_in S_out` into
 `spec.focus preview update` via `PFunctor.Handler.comapLens` and
 `IPFunctor.focusSigmaLens`. -/
-def focus {S_in : Type uS₁} {S_out : Type uS₂} {P : Type u} {Q : Type uS₂}
+def focus {S_in : Type uS₁} {S_out : Type uS₂} {P : Type uC} {Q : Type uD}
     {spec : TransitionSpec.{uS₁, uS₂, uA, uB} S_in S_out}
     {m : Type uB → Type v} [Functor m]
     (preview : P → Option S_in) (update : P → S_out → Q)
@@ -102,31 +103,31 @@ abbrev Protocol.Server {S : Type uS₁} (P : Protocol.{uS₁, uA, uB} S) (m : Ty
 
 /-- State-dependent client program over `P` starting at state `s` with leaf
 return family `X : S → Type v`. -/
-abbrev ClientFamily {S : Type u} (P : Protocol.{u, uA, u} S) (X : S → Type v) (s : S) :=
+abbrev ClientFamily {S : Type uS} (P : Protocol.{uS, uA, uB} S) (X : S → Type v) (s : S) :=
   IPFunctor.IFreeM P.toIPFunctor X s
 
 /-- Client program over `P` starting at state `s` with constant return type.
 Eta-reduced so Lean's `do` elaborator unfolds `Client P s` to `IPFunctor.FreeM`. -/
-abbrev Client {S : Type u} (P : Protocol.{u, uA, u} S) (s : S) :
-    Type v → Type (max u uA v) :=
+abbrev Client {S : Type uS} (P : Protocol.{uS, uA, uB} S) (s : S) :
+    Type v → Type (max uS uA uB v) :=
   IPFunctor.FreeM P.toIPFunctor s
 
 /-- Client program over `P` statically tracking both start state `s₁` and end
 state `s₂`. Eta-reduced so Lean's `do` elaborator unfolds `ClientIndexed P s₁ s₂`
 to `IPFunctor.FreeM₂`. -/
-abbrev ClientIndexed {S : Type u} (P : Protocol.{u, uA, u} S) (s₁ s₂ : S) :
-    Type v → Type (max u uA v) :=
+abbrev ClientIndexed {S : Type uS} (P : Protocol.{uS, uA, uB} S) (s₁ s₂ : S) :
+    Type v → Type (max uS uA uB v) :=
   IPFunctor.FreeM₂ P.toIPFunctor s₁ s₂
 
 /-- Single-request client step in `ClientFamily` returning the response value
 indexed by the resulting successor state. -/
-def Protocol.step {S : Type u} (P : Protocol.{u, uA, u} S) {s : S} (r : P.Req s) :
+def Protocol.step {S : Type uS} (P : Protocol.{uS, uA, uB} S) {s : S} (r : P.Req s) :
     ClientFamily P (fun s' ↦ { resp : P.Resp s r // P.next s r resp = s' }) s :=
   IPFunctor.IFreeM.liftBind r (fun resp ↦ IPFunctor.IFreeM.pure ⟨resp, rfl⟩)
 
 /-- Single-request client step delegating to `IPFunctor.FreeM.lift`, enabling
-`PolyFun.IPFunctor.Notation.Deterministic` `do`-notation over `Client`. -/
-@[reducible] def Protocol.call {S : Type u} (P : Protocol.{u, uA, u} S) (s : S) (r : P.Req s) :
+`IPFunctor.Notation.Deterministic` `do`-notation over `Client`. -/
+@[reducible] def Protocol.call {S : Type uS} (P : Protocol.{uS, uA, uB} S) (s : S) (r : P.Req s) :
     Client P s (P.Resp s r) :=
   IPFunctor.FreeM.lift s r
 
@@ -137,67 +138,80 @@ def runSession {S : Type u} {P : Protocol.{u, uA, u} S} {m : Type u → Type v} 
     (client : ClientFamily P X s) : m (Σ s', X s') :=
   client.mapM (fun s' r ↦ srv ⟨s', r⟩) (fun s' x ↦ pure ⟨s', x⟩)
 
+@[simp] theorem runSession_pure {S : Type u} {P : Protocol.{u, uA, u} S}
+    {m : Type u → Type v} [Pure m] [Bind m] {X : S → Type u}
+    (srv : Server P.toTransitionSpec m) {s : S} (x : X s) :
+    runSession srv (IPFunctor.IFreeM.pure x) = pure ⟨s, x⟩ := rfl
+
+@[simp] theorem runSession_liftBind {S : Type u} {P : Protocol.{u, uA, u} S}
+    {m : Type u → Type v} [Pure m] [Bind m] {X : S → Type u}
+    (srv : Server P.toTransitionSpec m) {s : S} (r : P.Req s)
+    (k : (b : P.Resp s r) → ClientFamily P X (P.next s r b)) :
+    runSession srv (IPFunctor.IFreeM.liftBind r k) =
+      srv ⟨s, r⟩ >>= fun resp ↦ runSession srv (k resp) := rfl
+
 /-- Execute a constant-return client session directly via `IPFunctor.FreeM.mapM`,
 avoiding intermediate `Sigma` allocation and needing only `[Pure m] [Bind m]`. -/
-def runSessionVal {S : Type u} {P : Protocol.{u, uA, u} S} {m : Type u → Type v} [Pure m] [Bind m]
+def runSessionVal {S : Type uS} {P : Protocol.{uS, uA, u} S} {m : Type u → Type v} [Pure m] [Bind m]
     {α : Type u} (srv : Server P.toTransitionSpec m) {s : S}
     (client : Client P s α) : m α :=
   client.mapM (fun s' r ↦ srv ⟨s', r⟩)
 
 /-- Execute a two-index client session directly via `IPFunctor.FreeM₂.mapM`. -/
-def runSessionIndexed {S : Type u} {P : Protocol.{u, uA, u} S} {m : Type u → Type v}
+def runSessionIndexed {S : Type uS} {P : Protocol.{uS, uA, u} S} {m : Type u → Type v}
     [Pure m] [Bind m] {α : Type u} (srv : Server P.toTransitionSpec m) {s₁ s₂ : S}
     (client : ClientIndexed P s₁ s₂ α) : m α :=
   client.mapM (fun s' r ↦ srv ⟨s', r⟩)
 
 /-- Interpreting a client through `runSession` agrees with erasing its state
-indices via `IPFunctor.IFreeM.toSigmaFreeM` and folding with `PFunctor.FreeM.liftM`.
-Requires only `[Monad m]` (no `LawfulMonad`). -/
+indices via `IPFunctor.IFreeM.toSigmaFreeM` and folding with `PFunctor.FreeM.liftM`. -/
 theorem runSession_eq_liftM_toSigmaFreeM {S : Type u} {P : Protocol.{u, uA, u} S}
-    {m : Type u → Type v} [Monad m] {X : S → Type u}
+    {m : Type u → Type v} [Pure m] [Bind m] {X : S → Type u}
     (srv : Server P.toTransitionSpec m) {s : S} (client : ClientFamily P X s) :
     runSession srv client = (IPFunctor.IFreeM.toSigmaFreeM P.toIPFunctor client).liftM srv := by
   induction client using IPFunctor.IFreeM.inductionOn with
   | pure s' x => rfl
   | liftBind s' r k ih =>
-      simp only [runSession, IPFunctor.IFreeM.mapM_liftBind,
-        IPFunctor.IFreeM.toSigmaFreeM_liftBind]
-      change srv ⟨s', r⟩ >>= (fun resp ↦ runSession srv (k resp)) =
-        srv ⟨s', r⟩ >>= (fun resp ↦
-          (IPFunctor.IFreeM.toSigmaFreeM P.toIPFunctor (k resp)).liftM srv)
-      congr 1
-      funext resp
-      exact ih resp
+      simp only [runSession_liftBind,
+        IPFunctor.IFreeM.toSigmaFreeM_liftBind, PFunctor.FreeM.liftM_liftBind]
+      congr 1; funext resp; exact ih resp
 
 /-- Interpreting a constant-return client through `runSessionVal` agrees with
 erasing its state indices via `IPFunctor.FreeM.toSigmaFreeM` and folding with
-`PFunctor.FreeM.liftM`. Requires only `[Monad m]` (no `LawfulMonad`). -/
-theorem runSessionVal_eq_liftM_toSigmaFreeM {S : Type u} {P : Protocol.{u, uA, u} S}
-    {m : Type u → Type v} [Monad m] {α : Type u}
+`PFunctor.FreeM.liftM`. -/
+theorem runSessionVal_eq_liftM_toSigmaFreeM {S : Type uS} {P : Protocol.{uS, uA, u} S}
+    {m : Type u → Type v} [Pure m] [Bind m] {α : Type u}
     (srv : Server P.toTransitionSpec m) {s : S} (client : Client P s α) :
     runSessionVal srv client = (IPFunctor.FreeM.toSigmaFreeM P.toIPFunctor client).liftM srv := by
-  induction client using IPFunctor.FreeM.inductionOn with
+  induction client using IPFunctor.IFreeM.inductionOn with
   | pure _ _ => rfl
   | liftBind s' r k ih =>
-      simp only [runSessionVal, IPFunctor.FreeM.mapM_liftBind,
-        IPFunctor.FreeM.toSigmaFreeM_liftBind]
-      change srv ⟨s', r⟩ >>= (fun resp ↦ runSessionVal srv (k resp)) =
-        srv ⟨s', r⟩ >>= (fun resp ↦
-          (IPFunctor.FreeM.toSigmaFreeM P.toIPFunctor (k resp)).liftM srv)
-      congr 1
-      funext resp
-      exact ih resp
+      simp only [runSessionVal, IPFunctor.FreeM.mapM, IPFunctor.IFreeM.mapM_liftBind,
+        IPFunctor.FreeM.toSigmaFreeM]
+      congr 1; funext resp; exact ih resp
+
+/-- Running a leaf-mapped session maps the resulting sigma pair. -/
+@[simp] theorem runSession_imap {S : Type u} {P : Protocol.{u, uA, u} S}
+    {m : Type u → Type v} [Monad m] [LawfulMonad m] {X Y : S → Type u}
+    (srv : Server P.toTransitionSpec m) (f : ∀ s, X s → Y s) {s : S}
+    (client : ClientFamily P X s) :
+    runSession srv (client.imap f) =
+      (fun res : Σ s', X s' ↦ (⟨res.1, f res.1 res.2⟩ : Σ s', Y s')) <$> runSession srv client := by
+  rw [runSession_eq_liftM_toSigmaFreeM, runSession_eq_liftM_toSigmaFreeM,
+    IPFunctor.IFreeM.toSigmaFreeM_imap]
+  exact PFunctor.FreeM.liftM_map (fun res : Σ s', X s' ↦ (⟨res.1, f res.1 res.2⟩ : Σ s', Y s'))
+    srv (IPFunctor.IFreeM.toSigmaFreeM P.toIPFunctor client)
 
 /-- Annotate every leaf of a client program with a proof that its terminal state
 is attainable from the starting state `s` via `P.toTransitionSpec.Steps`. -/
 def ClientFamily.attachSteps {S : Type u} {P : Protocol.{u, uA, u} S} {X : S → Type u} :
     {s : S} → ClientFamily P X s →
       ClientFamily P (fun s' ↦ PLift (P.toTransitionSpec.Steps s s') × X s') s
-  | s, .pure x => .pure (⟨.refl s⟩, x)
+  | _, .pure x => .pure (⟨.refl⟩, x)
   | _, .liftBind r k =>
       .liftBind r fun resp ↦
         (ClientFamily.attachSteps (k resp)).imap fun _ p ↦
-          (⟨.head r resp rfl p.1.down⟩, p.2)
+          (⟨.head (.mk r resp) p.1.down⟩, p.2)
 
 /-- Running `client.attachSteps` in any lawful monad `m` produces the exact same
 trace and result distribution as `runSession`, while witnessing `P.Steps s s'` on
@@ -208,30 +222,12 @@ theorem runSession_attachSteps {S : Type u} {P : Protocol.{u, uA, u} S}
     (fun res : Σ s', PLift (P.toTransitionSpec.Steps s s') × X s' ↦
         (⟨res.1, res.2.2⟩ : Σ s', X s')) <$> runSession srv client.attachSteps =
       runSession srv client := by
-  have hmap : ∀ {s₁ s₀ sc : S}
-      (c : ClientFamily P (fun s' ↦ PLift (P.toTransitionSpec.Steps s₁ s') × X s') sc)
-      (f : ∀ s₂, P.toTransitionSpec.Steps s₁ s₂ → P.toTransitionSpec.Steps s₀ s₂),
-      (fun res : Σ s', PLift (P.toTransitionSpec.Steps s₀ s') × X s' ↦
-          (⟨res.1, res.2.2⟩ : Σ s', X s')) <$>
-        runSession srv (c.imap fun s₂ p ↦ (⟨f s₂ p.1.down⟩, p.2)) =
-      (fun res : Σ s', PLift (P.toTransitionSpec.Steps s₁ s') × X s' ↦
-          (⟨res.1, res.2.2⟩ : Σ s', X s')) <$>
-        runSession srv c := by
-    intro s₁ s₀ sc c f
-    induction c using IPFunctor.IFreeM.inductionOn with
-    | pure _ _ => simp [runSession]
-    | liftBind _ r' k' ih' =>
-        simp only [IPFunctor.IFreeM.imap_liftBind, runSession,
-          IPFunctor.IFreeM.mapM_liftBind, map_bind]
-        congr 1; funext resp'; exact ih' resp'
   induction client using IPFunctor.IFreeM.inductionOn with
-  | pure _ _ => simp [ClientFamily.attachSteps, runSession]
+  | pure _ _ => simp [ClientFamily.attachSteps]
   | liftBind s' r k ih =>
-      simp only [ClientFamily.attachSteps, runSession, IPFunctor.IFreeM.mapM_liftBind, map_bind]
-      congr 1
-      funext resp
-      exact (hmap (ClientFamily.attachSteps (k resp))
-        (fun _ h ↦ .head r resp rfl h)).trans (ih resp)
+      simp only [ClientFamily.attachSteps, runSession_liftBind, map_bind, runSession_imap,
+        Functor.map_map]
+      exact bind_congr ih
 
 /-- Pure (`Id`) execution of any client produces a terminal state reachable in
 zero or more steps from its starting state `s`. -/

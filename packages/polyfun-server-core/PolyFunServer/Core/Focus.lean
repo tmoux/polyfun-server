@@ -102,6 +102,12 @@ def Reindexing.sigmaLens {I : Type uI} {J : Type uJ}
     (h : Reindexing P Q f) (x : P.sigmaPFunctor.A) (b : Q.sigmaPFunctor.B (h.sigmaLens.toFunA x)) :
     h.sigmaLens.toFunB x b = h.arg x.1 x.2 b := rfl
 
+/-- Index transport on an `IFreeM` tree disappears under index erasure `IFreeM.toSigmaFreeM`. -/
+@[simp] theorem IFreeM.toSigmaFreeM_cast {I : Type uI} {Q : Endo.{uI, uA, uB} I}
+    {Y : I → Type v} {i j : I} (e : i = j) (u : IFreeM Q Y i) :
+    IFreeM.toSigmaFreeM Q (e ▸ u) = IFreeM.toSigmaFreeM Q u := by
+  cases e; rfl
+
 /-- Reindexing commutes with index erasure `IFreeM.toSigmaFreeM` via
 `PFunctor.FreeM.mapLens` along `Reindexing.sigmaLens`. -/
 theorem IFreeM.toSigmaFreeM_reindex {I : Type uI} {J : Type uJ}
@@ -119,11 +125,8 @@ theorem IFreeM.toSigmaFreeM_reindex {I : Type uI} {J : Type uJ}
         PFunctor.FreeM.mapLens_liftBind, PFunctor.FreeM.map_liftBind, Reindexing.sigmaLens]
       congr 1
       funext b
-      exact (toSigmaFreeM_cast (h.source s' a b) _).trans (ih (h.arg s' a b))
-where
-  toSigmaFreeM_cast {i j : J} (e : i = j) (u : IFreeM Q Y i) :
-      IFreeM.toSigmaFreeM Q (e ▸ u) = IFreeM.toSigmaFreeM Q u := by
-    cases e; rfl
+      rw [IFreeM.toSigmaFreeM_cast]
+      exact ih (h.arg s' a b)
 
 /-- Canonical lens erasing the outer index of `F.focus preview update` back to
 `F.sigmaPFunctor`. Pulls back inner handlers via `PFunctor.Handler.comapLens`. -/

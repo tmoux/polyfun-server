@@ -1,5 +1,6 @@
 module
 
+public import PolyFun.PFunctor.Free.Basic
 public import PolyFun.PFunctor.Handler
 public import PolyFun.PFunctor.Handler.Free
 public import PolyFun.PFunctor.Handler.Sum
@@ -21,6 +22,14 @@ and lift across `MonadLift` transformers.
 @[expose] public section
 
 universe u uA uA₁ uA₂ v w
+
+/-- Constructor-spelled node unfolding equation for `PFunctor.FreeM.liftM`,
+requiring only `[Pure m] [Bind m]`. -/
+@[freeM_unfold] theorem _root_.PFunctor.FreeM.liftM_liftBind
+    {P : PFunctor.{uA, u}} {m : Type u → Type v} [Pure m] [Bind m] {α : Type u}
+    (interp : (a : P.A) → m (P.B a)) (a : P.A) (cont : P.B a → PFunctor.FreeM P α) :
+    (PFunctor.FreeM.liftBind a cont).liftM interp = interp a >>= fun b ↦ (cont b).liftM interp :=
+  rfl
 
 namespace PolyFunServer.Core
 
@@ -57,6 +66,9 @@ class HasEffect (E : PFunctor.{uA, u}) (m : Type u → Type v) where
 def perform (E : PFunctor.{uA, u}) {m : Type u → Type v} [inst : HasEffect E m]
     (op : E.A) : m (E.B op) :=
   inst.handler op
+
+@[simp] theorem perform_eq (E : PFunctor.{uA, u}) {m : Type u → Type v} [inst : HasEffect E m]
+    (op : E.A) : perform E op = inst.handler op := rfl
 
 /-- Pull back a capability for `F` along a lens `l : PFunctor.Lens E F` to
 obtain a capability for `E` in any functor `m`. -/

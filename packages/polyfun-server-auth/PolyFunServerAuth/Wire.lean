@@ -13,13 +13,15 @@ state recorded in the token, decoding is state-dependent.
 
 ## Main definitions
 
-* `Envelope`, `Accepted`, `AuthError`, `StatelessF`, `StatelessApi`.
+* `Envelope`, `Accepted`, `AuthError`, `StatelessF`.
 * `ProtocolCodec P Wire WireResp DErr` and `ProtocolCodec.Lawful`.
-* `ProtocolCodec.json P`: the codec given by Phase 1 schemas for every request and response
-  type; lawful whenever the schemas are.
+* `ProtocolCodec.json P`: the codec given by `HasSchema` instances for every request and
+  response type; lawful whenever the schemas are.
 -/
 
 @[expose] public section
+
+universe uA
 
 namespace PolyFunServer.Auth
 
@@ -56,13 +58,9 @@ abbrev StatelessF (Tok Wire WireResp TokErr DErr : Type) : PFunctor.{0, 0} where
   A := Envelope Tok Wire
   B _ := Except (AuthError TokErr DErr) (Accepted Tok WireResp)
 
-/-- The stateless wire API as a one-state protocol. -/
-abbrev StatelessApi (Tok Wire WireResp TokErr DErr : Type) : Protocol PUnit :=
-  Protocol.ofPFunctor (StatelessF Tok Wire WireResp TokErr DErr)
-
 /-- How the requests and responses of `P` are carried on the wire. Requests are decoded at a
 given protocol state, responses for a given request. -/
-structure ProtocolCodec {S : Type} (P : Protocol.{0, 0, 0} S) (Wire WireResp DErr : Type) where
+structure ProtocolCodec {S : Type} (P : Protocol.{0, uA, 0} S) (Wire WireResp DErr : Type) where
   /-- Encode a request made at state `s`. -/
   encodeReq : (s : S) → P.Req s → Wire
   /-- Decode a request at state `s`. -/
@@ -74,7 +72,7 @@ structure ProtocolCodec {S : Type} (P : Protocol.{0, 0, 0} S) (Wire WireResp DEr
 
 namespace ProtocolCodec
 
-variable {S : Type} {P : Protocol.{0, 0, 0} S} {Wire WireResp DErr : Type}
+variable {S : Type} {P : Protocol.{0, uA, 0} S} {Wire WireResp DErr : Type}
 
 /-- Decoding inverts encoding, for requests and for responses. -/
 class Lawful (codec : ProtocolCodec P Wire WireResp DErr) : Prop where
@@ -85,7 +83,7 @@ class Lawful (codec : ProtocolCodec P Wire WireResp DErr) : Prop where
 
 attribute [simp] Lawful.decodeReq_encodeReq Lawful.decodeResp_encodeResp
 
-/-- JSON bodies through the Phase 1 schema of every request and response type. -/
+/-- JSON bodies through the `HasSchema` instance of every request and response type. -/
 def json (P : Protocol.{0, 0, 0} S) [∀ s, HasSchema (P.Req s)]
     [∀ s r, HasSchema (P.Resp s r)] : ProtocolCodec P Lean.Json Lean.Json DecodeError where
   encodeReq _ r := HasSchema.encodeJson r
