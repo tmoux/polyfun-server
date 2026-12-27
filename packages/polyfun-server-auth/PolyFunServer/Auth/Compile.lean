@@ -199,4 +199,53 @@ theorem compile_atMostOneAppCall [LE Time] [DecidableLE Time] (cfg : AuthConfig 
 
 end Compile
 
+/-! ## Record-shaped infrastructure bundle (`AuthInfra`) -/
+
+/-- Named record packaging the four infrastructure effect handlers required by `compile`
+(`ClockE`, `NullifierE`, `IssueE`, `VerifyE`), eliminating fragile nested `Handler.sum`
+assembly when wiring production or test backends. -/
+structure AuthInfra (m : Type → Type) (S Id Time Tok TokErr : Type) where
+  /-- Current-time effect handler. -/
+  clock : Handler m (ClockE Time)
+  /-- Atomic revocation-ID test-and-set store handler. -/
+  nullifier : Handler m (NullifierE Id Time)
+  /-- Token minting handler. -/
+  issue : Handler m (IssueE S Time Tok)
+  /-- Token verification handler. -/
+  verify : Handler m (VerifyE S Id Time Tok TokErr)
+
+namespace AuthInfra
+
+variable {m : Type → Type} {n : Type → Type} {S Id Time Tok TokErr : Type}
+
+/-- Assemble `AuthInfra` into a single `Handler m (Infra S Id Time Tok TokErr)`. -/
+def toHandler (infra : AuthInfra m S Id Time Tok TokErr) :
+    Handler m (Infra S Id Time Tok TokErr) :=
+  Handler.sum infra.clock (Handler.sum infra.nullifier (Handler.sum infra.issue infra.verify))
+
+/-- Pair `AuthInfra` with a context-aware application handler to produce a `ServerInner`
+backend ready for `Auth.compile`. -/
+def withApp {P : Protocol.{0, uA, 0} S} (infra : AuthInfra m S Id Time Tok TokErr)
+    (app : Handler m (WithCtx (Option (TokenClaims S Id Time)) P.toIPFunctor.sigmaPFunctor)) :
+    Handler m (ServerInner P Id Time Tok TokErr) :=
+  Handler.sum app infra.toHandler
+
+/-- Pair `AuthInfra` with a context-ignoring `Protocol.Server` to produce a `ServerInner`
+backend ready for `Auth.compile`. -/
+def withServer [Functor m] {P : Protocol.{0, uA, 0} S} (infra : AuthInfra m S Id Time Tok TokErr)
+    (srv : P.Server m) : Handler m (ServerInner P Id Time Tok TokErr) :=
+  infra.withApp (WithCtx.ignoring (Option (TokenClaims S Id Time)) srv)
+
+/-- Transport every handler in `AuthInfra` across a natural transformation
+`f : ∀ {α}, m α → n α`. -/
+def mapTarget (f : ∀ {α}, m α → n α) (infra : AuthInfra m S Id Time Tok TokErr) :
+    AuthInfra n S Id Time Tok TokErr where
+  clock := infra.clock.mapTarget @f
+  nullifier := infra.nullifier.mapTarget @f
+  issue := infra.issue.mapTarget @f
+  verify := infra.verify.mapTarget @f
+
+end AuthInfra
+
 end PolyFunServer.Auth
+

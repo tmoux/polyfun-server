@@ -256,7 +256,7 @@ example (srv : Handler Id (StatelessF SealedToken (HttpRequest HttpBody) (HttpRe
     (hNoLeadSp : ∀ t, env.token = some t →
       (TokenTextCodec.sealedToken.toText t).toList.head? ≠ some ' ')
     (hNoErr : lookupHeader acc.body.headers bearerCfg.authErrorHeader = none)
-    (hNoTok : acc.newToken = none → lookupHeader acc.body.headers bearerCfg.newTokenHeader = none)
+    (hNoTok : lookupHeader acc.body.headers bearerCfg.newTokenHeader = none)
     (hok : srv env = pure (.ok acc)) :
     ((bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).andThen
       (bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken)).apply srv env =
@@ -298,7 +298,7 @@ def makeConcurrentServer : IO (Handler IO (HttpWire HttpBody)) := do
     let okGet99 := match rGet99 with | .ok (.error .missing) => true | _ => false
     let okCreate := match rCreate with | .ok s => s == "created:alice:secret" | _ => false
     let okWrongState := match rWrongState with
-      | .error (.auth (.badRequest .notFound)) => true
+      | .error (.auth (.badRequest .forbidden)) => true
       | _ => false
     let okLogout := match rLogout, tok2? with
       | .ok (), some tok2 => tok2 != tok1
@@ -364,6 +364,117 @@ example (tok' : SealedToken)
   loginEp.invokeGuard_toSessionClientWith_bearerServer_ok sessionApi bearerCfg
     TokenTextCodec.sealedToken (by decide) SessionClientError.auth SessionClientError.decode
     srv none (some tok') PUnit.unit "alice" "welcome:alice"
-    rfl (fun _ h ↦ nomatch h) rfl (fun h ↦ nomatch h) hok
+    rfl (fun _ h ↦ nomatch h) rfl rfl hok
+
+-- 12. `TokenTextCodec.keyedToken` round-trip and lawfulness.
+#guard
+  let kt : KeyedToken := ⟨"k1", "payload".toUTF8, "tag".toUTF8⟩
+  (TokenTextCodec.keyedToken.ofText (TokenTextCodec.keyedToken.toText kt)).toOption == some kt
+
+-- 13. Distinct 401 (`unauthenticated`), 403 (`forbidden`), 404 (`not_found`) round-trip tags.
+#guard
+  let r401 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg false
+    ⟨.post, ["logout"], [], [], .empty, none⟩ (.badRequest .notFound)
+  let r403 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg true
+    ⟨.post, ["logout"], [], [], .empty, none⟩ (.badRequest .notFound)
+  let r404 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg true
+    ⟨.get, ["nope"], [], [], .empty, none⟩ (.badRequest .notFound)
+  (match decodeBearerResponse bearerCfg TokenTextCodec.sealedToken r401 with
+   | .error (.badRequest .unauthorized) => true | _ => false) &&
+  (match decodeBearerResponse bearerCfg TokenTextCodec.sealedToken r403 with
+   | .error (.badRequest .forbidden) => true | _ => false) &&
+  (match decodeBearerResponse bearerCfg TokenTextCodec.sealedToken r404 with
+   | .error (.badRequest .notFound) => true | _ => false) &&
+  r401.status.toCode == 401 && r403.status.toCode == 403 && r404.status.toCode == 404
+
+-- 14. `ApiSpec.DisjointWith` on disjoint vs overlapping APIs.
+#guard publicApi.DisjointWith sessionApi == true
+#guard sessionApi.DisjointWith sessionApi == false
+
+-- 15. `AuthInfra` + `ApiGroup.toSessionClient` + compile-time state-tracked `SessionHandle`.
+structure AuthTestGroup where
+  login : Endpoint SessionState := loginEp
+  logout : Endpoint SessionState := logoutEp
+  deriving ApiGroup
+
+abbrev authTestRoutes : AuthTestGroup := {}
+
+def keyedTestSealer : Sealer (TokenClaims SessionState Nat Nat) KeyedToken Unit
+    (SealError DecodeError) :=
+  Sealer.hmacKeyRing (KeyRing.single "k1" "test-secret".toUTF8) (ByteCodec.binary _)
+
+def authTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
+  let infra : AuthInfra (StateT RefStore Id) SessionState Nat Nat KeyedToken
+      (SealError DecodeError) :=
+    { clock := ⟨fun _ ↦ pure 10⟩
+      nullifier := ⟨fun q ↦ do
+        let st ← get
+        if q.1 ∈ st.spent then pure false
+        else set { st with spent := q.1 :: st.spent }; pure true⟩
+      issue := ⟨fun q ↦ do
+        let st ← get
+        set { st with counter := st.counter + 1 }
+        pure (keyedTestSealer.mint ⟨q.1, st.counter, q.2⟩ ())⟩
+      verify := ⟨fun tok ↦ pure (keyedTestSealer.verify tok)⟩ }
+  let srvM : sessionProto.Server (StateT RefStore Id) :=
+    ApiSpec.ServerT.toServer (ApiSpec.ServerT.hoist (fun x ↦ pure x) sessionHandlers)
+  ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.keyedToken).andThen
+    (compile (AuthConfig.ofTtl (fun _ ↦ some 60)) sessionCodec)).apply
+      (infra.withServer srvM)
+
+#guard
+  let cli := ApiGroup.toSessionClient authTestRoutes bearerCfg TokenTextCodec.keyedToken
+    authTestServer
+  let ((r1, t1?), st1) := (cli.login none "alice").run {}
+  match r1, t1? with
+  | .ok msg, some t1 =>
+    let ((r2, t2?), _) := (cli.logout (some t1) "alice").run st1
+    msg == "welcome:alice" &&
+      (match r2 with | .ok () => true | _ => false) &&
+      (match t2? with | some t2 => t2 != t1 | none => false)
+  | _, _ => false
+
+-- 16. `ApiGroup.toHandleClient` auto-discharges `hc`, and `callBorrowHandle` works on `.borrow`.
+#guard
+  let hCli := ApiGroup.toHandleClient authTestRoutes bearerCfg TokenTextCodec.keyedToken
+    authTestServer
+  let h0 := SessionHandle.init KeyedToken SessionState.anon
+  let (resLogin, st1) := (hCli.login h0 "alice").run {}
+  match resLogin with
+  | .ok ⟨msg, hActive⟩ =>
+    let (resLogout, _) := (hCli.logout hActive ()).run st1
+    msg == "welcome:alice" &&
+      (match resLogout with
+       | .ok ⟨(), hAnon⟩ => hAnon.token.isSome
+       | .error _ => false)
+  | .error _ => false
+
+-- 17. `mountPublicAndSession` tags merged 405 with `x-auth-error: method_not_allowed`.
+#guard
+  let stub : Handler Id (HttpWire HttpBody) :=
+    ⟨fun _ ↦ (⟨.notFound, [], .empty⟩ : HttpResponse)⟩
+  let mounted := mountPublicAndSession publicApi sessionApi stub stub
+  let r405 : HttpResponse := mounted ⟨.delete, ["items"], [], [], .empty, none⟩
+  r405.status.toCode == 405 &&
+    lookupHeader r405.headers bearerCfg.authErrorHeader == some "method_not_allowed"
+
+#guard
+  let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.keyedToken).apply authTestServer
+  let h0 : SessionHandle KeyedToken SessionState.anon :=
+    SessionHandle.init KeyedToken SessionState.anon
+  let (resLogin, st1) :=
+    (loginEp.callHandle SessionClientError.auth SessionClientError.decode
+      sessCli h0 "alice").run {}
+  match resLogin with
+  | .ok ⟨msg, hActive⟩ =>
+    -- `hActive` has static type `SessionHandle KeyedToken (SessionState.active "alice")`!
+    let (resLogout, _) :=
+      (logoutEp.callHandle SessionClientError.auth SessionClientError.decode
+        sessCli hActive ()).run st1
+    msg == "welcome:alice" &&
+      (match resLogout with
+       | .ok ⟨(), hAnon⟩ => hAnon.token.isSome
+       | .error _ => false)
+  | .error _ => false
 
 end PolyFunServer.AuthTest.Http
