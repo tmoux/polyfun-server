@@ -98,24 +98,46 @@ def computeDeadlineMs (requestTimeoutMs? : Option Nat) : IO (Option Nat) := do
   | some total => pure (some ((← IO.monoMsNow) + total))
 
 /-- Race an `Async (Except TransportError α)` against a cancellable `Std.Async.Sleep` timer,
-stopping the timer on completion so fast-path operations do not leave dangling timers. Returns
-`.error .timedOut` deterministically when `timeoutMs? = some 0`. -/
-private def withTimeout {α : Type} [Inhabited α] (timeoutMs? : Option Nat)
-    (op : Async (Except TransportError α)) : Async (Except TransportError α) := do
+stopping the timer on completion. Uses an atomic `IO.Ref.swap` claim so `onTimeout` and an `.ok`
+return from `op` are mutually exclusive: if the timer claims ownership first, `op` returns
+`.error .timedOut` even if it finishes before `onTimeout` completes. Returns `.error .timedOut`
+deterministically (without calling `onTimeout`) when `timeoutMs? = some 0`. -/
+def withTimeout {α : Type} [Inhabited α] (timeoutMs? : Option Nat)
+    (op : Async (Except TransportError α)) (onTimeout : IO Unit := pure ()) :
+    Async (Except TransportError α) := do
   match timeoutMs? with
   | none => op
   | some 0 => pure (.error .timedOut)
   | some ms =>
+    let claimedRef ← (IO.mkRef false : IO (IO.Ref Bool))
     let sleeper ← Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat ms)
     try
+      let wrappedOp : Async (Except TransportError α) := do
+        let res ←
+          try
+            op
+          catch err =>
+            let _ ← (claimedRef.swap true : IO Bool)
+            throw err
+        if ← (claimedRef.swap true : IO Bool) then
+          pure (.error .timedOut)
+        else
+          pure res
       let timer : Async (Except TransportError α) := do
-        try
-          sleeper.wait
-          pure (.error .timedOut)
-        catch _ =>
-          pure (.error .timedOut)
-      Async.race op timer
+        if ← (claimedRef.get : IO Bool) then
+          return .error .timedOut
+        let fired ←
+          try
+            sleeper.wait
+            pure true
+          catch _ =>
+            pure false
+        if fired && !(← (claimedRef.swap true : IO Bool)) then
+          try (onTimeout : IO Unit) catch _ => pure ()
+        pure (.error .timedOut)
+      Async.race wrappedOp timer
     finally
+      try (claimedRef.swap true : IO Bool) |> fun _ ↦ pure () catch _ => pure ()
       try (sleeper.stop : IO Unit) catch _ => pure ()
 
 /-- Receive up to `recvSize` bytes from `socket`, honoring per-read and total-deadline timeouts. -/
@@ -200,7 +222,8 @@ where
           pure (.ok ())
         catch err =>
           pure (.error (.ioError (toString err)))
-      match ← withTimeout sendTimeout? doSend with
+      let closeSock : IO Unit := try (socket.close : IO Unit) catch _ => pure ()
+      match ← withTimeout sendTimeout? doSend closeSock with
       | .ok () => pure ()
       | .error err => return ⟨.error err, gotBytes⟩
     let mut head? := respHead?
@@ -297,10 +320,11 @@ def connectSocket (addr : Std.Net.SocketAddress) (connectTimeoutMs? : Option Nat
         pure (.ok ())
       catch err =>
         pure (.error (.connectFailed (toString err)))
-    match ← withTimeout connectTimeoutMs? doConnect with
+    let closeSock : IO Unit := try (sock.close : IO Unit) catch _ => pure ()
+    match ← withTimeout connectTimeoutMs? doConnect closeSock with
     | .ok () => return .ok sock
     | .error err =>
-      try (sock.close : IO Unit) catch _ => pure ()
+      closeSock
       return .error err
 
 /-- Send a single `HttpRequest HttpBody` over a fresh TCP connection and return the decoded

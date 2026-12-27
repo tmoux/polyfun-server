@@ -280,6 +280,117 @@ private def runPoolTests : IO Unit := do
     try (slowSock.close : IO Unit) catch _ => pure ()
     let _ ← IO.wait slowTask
 
+/-- Exercise `HttpPool` `maxInFlight` concurrency cap, `acquireTimeoutMs` (including `some 0`),
+slot leak freedom after timeout, `maxInFlight = some 0`, and `HttpPool.close` waking blocked
+waiters. Uses `IO.Promise` latches instead of blind sleeps for holder synchronization. -/
+private def runPoolConcurrencyTests : IO Unit := do
+  -- `maxInFlight = some 0` fails immediately instead of deadlocking.
+  HttpPool.withPool { client := ClientConfig.loopback 1, maxInFlight := some 0 } fun zeroPool ↦ do
+    match ← zeroPool.send ⟨.get, [], [], [], .empty, none⟩ with
+    | .error (.ioError _) => pure ()
+    | other => throw (IO.userError s!"expected maxInFlight=0 error, got {repr other}")
+  let stats ← Std.Mutex.new ((0 : Nat), (0 : Nat))
+  let enteredRef ← IO.mkRef (none : Option (IO.Promise Unit))
+  let releaseRef ← IO.mkRef (none : Option (IO.Promise Unit))
+  let slowHandler : Handler IO (HttpWire HttpBody) :=
+    ⟨fun req ↦ do
+      stats.atomically do
+        let (cur, peak) ← get
+        let cur' := cur + 1
+        set (cur', max peak cur')
+      try
+        if req.path == ["latch"] then
+          if let some p ← enteredRef.get then p.resolve ()
+          if let some rel ← releaseRef.get then
+            let _ ← IO.wait rel.result?
+        else
+          IO.sleep 80
+        pure ⟨.ok, [], .raw "text/plain; charset=utf-8" "ok".toUTF8⟩
+      finally
+        stats.atomically do
+          let (cur, peak) ← get
+          set (cur - 1, peak)⟩
+  withServer ServerConfig.loopbackEphemeral slowHandler fun srv ↦ do
+    let some localAddr := srv.localAddr
+      | throw (IO.userError "expected bound localAddr on concurrency server")
+    let clientCfg := ClientConfig.loopback localAddr.port
+    -- 1. 6 concurrent requests with maxInFlight = some 2 -> peak ≤ 2 and all 6 succeed.
+    HttpPool.withPool { client := clientCfg, maxIdle := 4, maxInFlight := some 2,
+                        acquireTimeoutMs := some 3000 } fun pool ↦ do
+      let mut tasks : Array
+          (Task (Except IO.Error (Except TransportError (HttpResponse HttpBody)))) := #[]
+      for _ in [0:6] do
+        let t ← IO.asTask (pool.send ⟨.get, [], [], [], .empty, none⟩)
+        tasks := tasks.push t
+      for t in tasks do
+        match ← IO.wait t with
+        | .ok (.ok r) => assertEq "maxInFlight req status" r.status.toCode 200
+        | .ok (.error e) => throw (IO.userError s!"maxInFlight transport error: {e}")
+        | .error e => throw e
+    let (curAfter1, peak) ← stats.atomically get
+    assertEq "all handlers exited after maxInFlight test" curAfter1 0
+    if peak > 2 || peak == 0 then
+      throw (IO.userError s!"expected 1 ≤ peak ≤ 2 with maxInFlight=2, got peak={peak}")
+    -- 2. acquireTimeoutMs (both `some 0` and `some 50`) times out without leaking slots.
+    HttpPool.withPool { client := clientCfg, maxInFlight := some 1,
+                        acquireTimeoutMs := some 50 } fun pool ↦ do
+      let entered ← IO.Promise.new
+      let release ← IO.Promise.new
+      enteredRef.set (some entered)
+      releaseRef.set (some release)
+      let holder ← IO.asTask (pool.send ⟨.get, ["latch"], [], [], .empty, none⟩)
+      let _ ← IO.wait entered.result?
+      match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .error .timedOut => pure ()
+      | other => throw (IO.userError s!"expected acquire timedOut, got {repr other}")
+      release.resolve ()
+      match ← IO.wait holder with
+      | .ok (.ok r) => assertEq "slot holder status" r.status.toCode 200
+      | other => throw (IO.userError s!"slot holder failed: {repr other}")
+      match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .ok r => assertEq "post-timeout slot reusable" r.status.toCode 200
+      | .error e => throw (IO.userError s!"post-timeout slot leaked: {e}")
+    HttpPool.withPool { client := clientCfg, maxInFlight := some 1,
+                        acquireTimeoutMs := some 0 } fun pool0 ↦ do
+      let entered ← IO.Promise.new
+      let release ← IO.Promise.new
+      enteredRef.set (some entered)
+      releaseRef.set (some release)
+      let holder ← IO.asTask (pool0.send ⟨.get, ["latch"], [], [], .empty, none⟩)
+      let _ ← IO.wait entered.result?
+      match ← pool0.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .error .timedOut => pure ()
+      | other => throw (IO.userError s!"expected acquireTimeoutMs=0 timedOut, got {repr other}")
+      release.resolve ()
+      match ← IO.wait holder with
+      | .ok (.ok r) => assertEq "holder0 status" r.status.toCode 200
+      | other => throw (IO.userError s!"holder0 failed: {repr other}")
+    -- 3. HttpPool.close wakes blocked waiters promptly with closed error.
+    let closePool ← HttpPool.new { client := clientCfg, maxInFlight := some 1,
+                                   acquireTimeoutMs := some 5000 }
+    let entered ← IO.Promise.new
+    let release ← IO.Promise.new
+    enteredRef.set (some entered)
+    releaseRef.set (some release)
+    let holder ← IO.asTask (closePool.send ⟨.get, ["latch"], [], [], .empty, none⟩)
+    let _ ← IO.wait entered.result?
+    let waiter ← IO.asTask (closePool.send ⟨.get, [], [], [], .empty, none⟩)
+    IO.sleep 30
+    let t0 ← IO.monoMsNow
+    closePool.close
+    match ← IO.wait waiter with
+    | .ok (.error (.ioError _)) => pure ()
+    | other => throw (IO.userError s!"expected closed wakeup error, got {repr other}")
+    let elapsed := (← IO.monoMsNow) - t0
+    if elapsed ≥ 1000 then
+      throw (IO.userError s!"close wakeup took too long ({elapsed}ms)")
+    release.resolve ()
+    match ← IO.wait holder with
+    | .ok (.ok r) => assertEq "close holder finished cleanly" r.status.toCode 200
+    | other => throw (IO.userError s!"close holder failed: {repr other}")
+    let (curFinal, _) ← stats.atomically get
+    assertEq "all handlers exited after concurrency tests" curFinal 0
+
 /-- Run all live loopback HTTP/1.1 tests. -/
 def runTests : IO Unit := do
   -- Sanity-check wall and monotonic clocks.
@@ -449,6 +560,8 @@ def runTests : IO Unit := do
     | other => throw (IO.userError s!"expected request timedOut, got {repr other}")
   -- 10d. Run dedicated HttpPool keep-alive, stale-retry, HTTP/1.0, and timeout tests.
   runPoolTests
+  -- 10e. Run HttpPool maxInFlight concurrency cap, acquireTimeoutMs, and close-wakeup tests.
+  runPoolConcurrencyTests
   -- 11. Verify withServer propagates action exceptions cleanly after shutdown.
   let propagated ←
     try

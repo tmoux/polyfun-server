@@ -28,6 +28,12 @@ structure PoolConfig where
   /-- Number of fresh-connection retries allowed when a reused pooled socket fails on an
   idempotent request before receiving any response bytes. -/
   maxRetriesOnStale : Nat := 1
+  /-- Optional upper bound on simultaneous in-flight requests through the pool. `none` means
+  unbounded. -/
+  maxInFlight : Option Nat := none
+  /-- Optional timeout in milliseconds while waiting for an in-flight slot when `maxInFlight`
+  is reached. `none` waits until a slot opens or the pool closes. -/
+  acquireTimeoutMs : Option Nat := some 5000
 
 private structure PooledSocket where
   socket : TCP.Socket.Client
@@ -36,6 +42,9 @@ private structure PooledSocket where
 private structure PoolState where
   idle : Array PooledSocket := #[]
   closed : Bool := false
+  inFlight : Nat := 0
+  nextWaiterId : Nat := 0
+  waiters : Array (Nat × IO.Promise Bool) := #[]
 
 /-- Thread-safe HTTP/1.1 keep-alive connection pool for a single target `PoolConfig.client`. -/
 structure HttpPool where
@@ -62,15 +71,17 @@ def new (config : PoolConfig) : IO HttpPool := do
   let st ← Std.Mutex.new ({} : PoolState)
   pure ⟨config, st⟩
 
-/-- Close all idle sockets currently in the pool and mark the pool closed so future returns
-close sockets immediately instead of retaining them. -/
+/-- Close all idle sockets currently in the pool, mark the pool closed, and wake any callers
+blocked waiting for an in-flight slot. -/
 def close (pool : HttpPool) : IO Unit := do
-  let toClose ← pool.state.atomically do
+  let (toClose, toWake) ← pool.state.atomically do
     let st ← get
-    set { idle := #[], closed := true : PoolState }
-    pure st.idle
+    set { st with idle := #[], closed := true, waiters := #[] }
+    pure (st.idle, st.waiters)
   for entry in toClose do
     try (entry.socket.close : IO Unit) catch _ => pure ()
+  for (_, prom) in toWake do
+    prom.resolve false
 
 /-- Bracket an `IO` computation with an `HttpPool`, closing all pooled sockets on exit. -/
 def withPool {α : Type} (config : PoolConfig) (f : HttpPool → IO α) : IO α := do
@@ -79,6 +90,93 @@ def withPool {α : Type} (config : PoolConfig) (f : HttpPool → IO α) : IO α 
     f pool
   finally
     pool.close
+
+/-- Release one in-flight slot, transferring ownership directly to the oldest waiting caller
+when present and the pool is still open. -/
+private def releaseSlot (pool : HttpPool) : IO Unit := do
+  if pool.config.maxInFlight.isNone then
+    return ()
+  let waiter? ← pool.state.atomically do
+    let st ← get
+    if !st.closed && !st.waiters.isEmpty then
+      match st.waiters[0]? with
+      | some (_, prom) =>
+        set { st with waiters := st.waiters.extract 1 st.waiters.size }
+        pure (some prom)
+      | none =>
+        set { st with inFlight := st.inFlight - 1 }
+        pure none
+    else
+      set { st with inFlight := st.inFlight - 1 }
+      pure none
+  if let some prom := waiter? then
+    prom.resolve true
+
+/-- Acquire one in-flight slot respecting `config.maxInFlight`, `config.acquireTimeoutMs`,
+and the overall request deadline. Handles `maxInFlight = some 0`, already-elapsed deadlines,
+`acquireTimeoutMs = some 0`, pool shutdown, exceptions during waiting, and waiter races on
+timeout without leaking slots. -/
+private def acquireSlot (pool : HttpPool) (deadlineMs? : Option Nat) :
+    IO (Except TransportError Unit) := do
+  let some cap := pool.config.maxInFlight
+    | return .ok ()
+  let dlEff? ← effectiveTimeoutMs none deadlineMs?
+  if dlEff? == some 0 then
+    return .error .timedOut
+  let eff? ← effectiveTimeoutMs pool.config.acquireTimeoutMs deadlineMs?
+  let fast ← pool.state.atomically do
+    let st ← get
+    if st.closed then
+      pure (Sum.inl (Except.error (.ioError "HTTP connection pool is closed")))
+    else if cap == 0 then
+      pure (Sum.inl (Except.error (.ioError "HTTP connection pool maxInFlight is 0")))
+    else if st.inFlight < cap then
+      set { st with inFlight := st.inFlight + 1 }
+      pure (Sum.inl (Except.ok ()))
+    else if eff? == some 0 then
+      pure (Sum.inl (Except.error .timedOut))
+    else
+      let wid := st.nextWaiterId
+      let prom ← liftM (IO.Promise.new : IO (IO.Promise Bool))
+      set { st with nextWaiterId := wid + 1, waiters := st.waiters.push (wid, prom) }
+      pure (Sum.inr (wid, prom))
+  match fast with
+  | .inl res => pure res
+  | .inr (wid, prom) =>
+    let cancelWaiter (retErr : TransportError) : IO (Except TransportError Unit) := do
+      let stillQueued ← pool.state.atomically do
+        let st ← get
+        let filtered := st.waiters.filter (fun (id, _) ↦ id != wid)
+        if filtered.size < st.waiters.size then
+          set { st with waiters := filtered }
+          pure true
+        else
+          pure false
+      if stillQueued then
+        pure (.error retErr)
+      else
+        -- `releaseSlot` or `close` already popped us and will resolve `prom`.
+        match prom.result?.get with
+        | some true =>
+          releaseSlot pool
+          pure (.error retErr)
+        | _ =>
+          pure (.error (.ioError "HTTP connection pool is closed"))
+    let pTask : Async (Except TransportError Bool) := do
+      try
+        pure (.ok (← Async.ofPurePromise (pure prom)))
+      catch _ =>
+        pure (.error (.ioError "HTTP connection pool is closed"))
+    let waitRes ←
+      try
+        Async.block (withTimeout eff? pTask)
+      catch err =>
+        let _ ← cancelWaiter .timedOut
+        throw err
+    match waitRes with
+    | .ok true => pure (.ok ())
+    | .ok false => pure (.error (.ioError "HTTP connection pool is closed"))
+    | .error err => cancelWaiter err
 
 /-- Pop the freshest non-expired idle socket, returning any expired sockets to close outside
 the mutex. Reads the monotonic clock inside the lock to avoid scheduling skew. -/
@@ -126,16 +224,23 @@ private def isClosed (pool : HttpPool) : IO Bool :=
     pure (← get).closed
 
 /-- Send one `HttpRequest HttpBody` using a pooled keep-alive connection when available.
-Enforces a single overall `ClientConfig.requestTimeoutMs` deadline across attempts. Retries
-on a fresh connection up to `config.maxRetriesOnStale` times only when a reused socket fails
-with a retryable stale-socket error on an idempotent method before receiving response bytes. -/
+Enforces `config.maxInFlight` and a single overall `ClientConfig.requestTimeoutMs` deadline
+across attempts. Retries on a fresh connection up to `config.maxRetriesOnStale` times only when
+a reused socket fails with a retryable stale-socket error on an idempotent method before
+receiving response bytes. -/
 partial def send (pool : HttpPool) (req : HttpRequest HttpBody) :
     IO (Except TransportError (HttpResponse HttpBody)) :=
   match toStdRequestHead pool.config.client.effectiveHostHeader req with
   | .error msg => pure (.error (.invalidRequest msg))
   | .ok (head, reqBytes) => do
     let deadlineMs? ← computeDeadlineMs pool.config.client.requestTimeoutMs
-    attempt req head reqBytes deadlineMs? true pool.config.maxRetriesOnStale
+    match ← acquireSlot pool deadlineMs? with
+    | .error err => pure (.error err)
+    | .ok () =>
+      try
+        attempt req head reqBytes deadlineMs? true pool.config.maxRetriesOnStale
+      finally
+        releaseSlot pool
 where
   attempt (req : HttpRequest HttpBody) (head : Std.Http.Request.Head) (reqBytes : ByteArray)
       (deadlineMs? : Option Nat) (allowPooled : Bool) (retriesLeft : Nat) :
