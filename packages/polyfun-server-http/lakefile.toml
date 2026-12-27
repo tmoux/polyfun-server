@@ -27,6 +27,10 @@ name = "PolyFunServer.Http"
 roots = ["PolyFunServer.Http"]
 globs = ["PolyFunServer.Http", "PolyFunServer.Http.+"]
 
+[[lean_lib]]
+name = "PolyFunServer.HttpTest"
+globs = ["PolyFunServer.HttpTest.+"]
+
 [[lean_exe]]
 name = "http_test"
 root = "PolyFunServer.HttpTest.Main"

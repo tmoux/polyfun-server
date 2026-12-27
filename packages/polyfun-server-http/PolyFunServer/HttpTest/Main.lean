@@ -1,4 +1,5 @@
 import PolyFunServer.Http
+import PolyFunServer.HttpTest.Middleware
 
 /-!
 # Live loopback TCP integration tests for `PolyFunServer.Http`
@@ -562,6 +563,8 @@ def runTests : IO Unit := do
   runPoolTests
   -- 10e. Run HttpPool maxInFlight concurrency cap, acquireTimeoutMs, and close-wakeup tests.
   runPoolConcurrencyTests
+  -- 10f. Run W2.3 middleware and observability tests.
+  runMiddlewareTests
   -- 11. Verify withServer propagates action exceptions cleanly after shutdown.
   let propagated ←
     try
