@@ -71,8 +71,12 @@ structure ClientConfig where
   maxResponseBytes : Nat := 8 * 1024 * 1024
   /-- Size of each socket `recv` chunk in bytes (clamped to at least `1`). -/
   recvChunkSize : UInt64 := 8192
+  /-- Optional TCP connect timeout in milliseconds (`none` disables the timeout). -/
+  connectTimeoutMs : Option Nat := some 5000
   /-- Optional per-read socket timeout in milliseconds (`none` disables the timeout). -/
-  readTimeoutMs : Option Nat := none
+  readTimeoutMs : Option Nat := some 30000
+  /-- Optional total request deadline in milliseconds (`none` disables the deadline). -/
+  requestTimeoutMs : Option Nat := some 60000
   /-- Underlying HTTP/1.1 parser configuration. -/
   h1Config : Std.Http.Protocol.H1.Config := {}
 

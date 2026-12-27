@@ -87,6 +87,199 @@ def assertEq {α : Type} [BEq α] [Repr α] (label : String) (actual expected : 
   if actual != expected then
     throw (IO.userError s!"[{label}] expected {repr expected}, got {repr actual}")
 
+/-- Run a minimal raw TCP server serving a scripted list of `(response, closeAfter)` pairs,
+re-accepting when the client closes an idle socket, tracking total accepted connections, and
+always closing sockets before returning. -/
+private def withRawServer (responses : List (String × Bool))
+    (f : UInt16 → IO.Ref Nat → IO Unit) : IO Unit := do
+  let srvSock ← (Std.Async.TCP.Socket.Server.mk : IO Std.Async.TCP.Socket.Server)
+  srvSock.bind (mkSocketAddress (.v4 (.ofParts 127 0 0 1)) 0)
+  srvSock.listen 8
+  let addr ← srvSock.getSockName
+  let acceptCount ← IO.mkRef 0
+  let task ← IO.asTask do
+    Std.Async.Async.block do
+      let mut conn? : Option Std.Async.TCP.Socket.Client := none
+      try
+        for (respStr, closeAfter) in responses do
+          let c ← match conn? with
+            | some existing =>
+              match ← existing.recv? 4096 with
+              | some _ => pure existing
+              | none =>
+                try (existing.close : IO Unit) catch _ => pure ()
+                conn? := none
+                acceptCount.modify (· + 1)
+                let next ← srvSock.accept
+                let _ ← next.recv? 4096
+                pure next
+            | none =>
+              acceptCount.modify (· + 1)
+              let next ← srvSock.accept
+              let _ ← next.recv? 4096
+              pure next
+          c.send respStr.toUTF8
+          if closeAfter then
+            try (c.close : IO Unit) catch _ => pure ()
+            conn? := none
+          else
+            conn? := some c
+      finally
+        if let some c := conn? then
+          try (c.close : IO Unit) catch _ => pure ()
+        try (srvSock.close : IO Unit) catch _ => pure ()
+  try
+    f addr.port acceptCount
+  finally
+    try (srvSock.close : IO Unit) catch _ => pure ()
+    let _ ← IO.wait task
+
+/-- Verify `HttpPool` keep-alive reuse, `204`/`HEAD`/`Content-Length: 0`, multiple `Connection`
+headers, stale-socket retry (GET vs POST), HTTP/1.0, trailing bytes, `maxIdle = 0`, idle expiry,
+and timeout non-retry. -/
+private def runPoolTests : IO Unit := do
+  -- 5 requests on 1 keep-alive socket (including 204, HEAD, Content-Length: 0), then
+  -- Connection: close (second connection), then another keep-alive request (still conn #2).
+  withRawServer [
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok", false),
+    ("HTTP/1.1 204 No Content\r\n\r\n", false),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", false),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", false),
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi", false),
+    ("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n" ++
+      "Connection: close\r\nContent-Length: 3\r\n\r\nbye", true),
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok", true)
+  ] fun kaPort kaAccepts ↦ do
+    HttpPool.withPool { client := ClientConfig.loopback kaPort, maxIdle := 4 } fun pool ↦ do
+      match ← pool.send ⟨.get, ["a"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "ka 200" r.status.toCode 200
+      | .error e => throw (IO.userError s!"ka 200 error: {e}")
+      match ← pool.send ⟨.delete, ["b"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "ka 204" r.status.toCode 204
+      | .error e => throw (IO.userError s!"ka 204 error: {e}")
+      match ← pool.send ⟨.head, ["c"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "ka HEAD" r.status.toCode 200
+      | .error e => throw (IO.userError s!"ka HEAD error: {e}")
+      match ← pool.send ⟨.get, ["d"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "ka CL:0" r.status.toCode 200
+      | .error e => throw (IO.userError s!"ka CL:0 error: {e}")
+      match ← pool.send ⟨.get, ["e"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "ka 5th reuse" r.status.toCode 200
+      | .error e => throw (IO.userError s!"ka 5th error: {e}")
+      assertEq "ka reused 1 TCP connection" (← kaAccepts.get) 1
+      match ← pool.send ⟨.get, ["f"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "ka multi-connection close" r.status.toCode 200
+      | .error e => throw (IO.userError s!"ka multi-conn error: {e}")
+      match ← pool.send ⟨.get, ["g"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "ka after close" r.status.toCode 200
+      | .error e => throw (IO.userError s!"ka after close error: {e}")
+      assertEq "ka opened 2nd TCP connection after close" (← kaAccepts.get) 2
+  -- Stale retry: GET retries on fresh conn; POST does NOT retry.
+  withRawServer [
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nfirst", true),
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nrecovered", true)
+  ] fun stalePort staleAccepts ↦ do
+    HttpPool.withPool { client := ClientConfig.loopback stalePort } fun pool ↦ do
+      match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .ok r =>
+        match r.body with
+        | .raw _ bs => assertEq "stale GET req1" (String.fromUTF8? bs) (some "first")
+        | other => throw (IO.userError s!"unexpected req1 body: {repr other}")
+      | .error e => throw (IO.userError s!"stale GET req1 error: {e}")
+      IO.sleep 30
+      match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .ok r =>
+        match r.body with
+        | .raw _ bs => assertEq "stale GET req2" (String.fromUTF8? bs) (some "recovered")
+        | other => throw (IO.userError s!"unexpected req2 body: {repr other}")
+      | .error e => throw (IO.userError s!"stale GET req2 error: {e}")
+      assertEq "stale GET dialed fresh conn" (← staleAccepts.get) 2
+  withRawServer [
+    ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok", true)
+  ] fun postPort postAccepts ↦ do
+    HttpPool.withPool { client := ClientConfig.loopback postPort } fun pool ↦ do
+      match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .ok r => assertEq "stale POST setup" r.status.toCode 200
+      | .error e => throw (IO.userError s!"stale POST setup error: {e}")
+      IO.sleep 30
+      match ← pool.send ⟨.post, [], [], [], .empty, none⟩ with
+      | .error _ => pure ()
+      | .ok r => throw (IO.userError s!"expected POST failure without retry, got {r.status.toCode}")
+      assertEq "stale POST did not dial 2nd conn" (← postAccepts.get) 1
+  -- HTTP/1.0, trailing bytes, maxIdle=0, idleTimeoutMs, and connectTimeoutMs=some 0.
+  withRawServer [
+    ("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nv1", true),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", true),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true)
+  ] fun miscPort miscAccepts ↦ do
+    HttpPool.withPool { client := ClientConfig.loopback miscPort } fun pool ↦ do
+      match ← pool.send ⟨.get, ["h10"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "HTTP/1.0 status" r.status.toCode 200
+      | .error e => throw (IO.userError s!"HTTP/1.0 error: {e}")
+      match ← pool.send ⟨.get, ["trail"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "trailing bytes status" r.status.toCode 200
+      | .error e => throw (IO.userError s!"trailing bytes error: {e}")
+      match ← pool.send ⟨.get, ["after"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "after trailing status" r.status.toCode 200
+      | .error e => throw (IO.userError s!"after trailing error: {e}")
+      assertEq "HTTP/1.0 and trailing bytes not reused" (← miscAccepts.get) 3
+  withRawServer [
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true)
+  ] fun max0Port max0Accepts ↦ do
+    HttpPool.withPool { client := ClientConfig.loopback max0Port, maxIdle := 0 } fun pool ↦ do
+      let _ ← pool.send ⟨.get, [], [], [], .empty, none⟩
+      let _ ← pool.send ⟨.get, [], [], [], .empty, none⟩
+      assertEq "maxIdle=0 opens new connection each time" (← max0Accepts.get) 2
+  let zeroConnCfg := { ClientConfig.loopback 1 with connectTimeoutMs := some 0 }
+  match ← sendHttpRequest zeroConnCfg ⟨.get, [], [], [], .empty, none⟩ with
+  | .error .timedOut => pure ()
+  | other => throw (IO.userError s!"expected connectTimeoutMs=0 timedOut, got {repr other}")
+  withRawServer [
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true)
+  ] fun idlePort idleAccepts ↦ do
+    HttpPool.withPool { client := ClientConfig.loopback idlePort, idleTimeoutMs := 20 }
+      fun pool ↦ do
+      let _ ← pool.send ⟨.get, [], [], [], .empty, none⟩
+      IO.sleep 45
+      let _ ← pool.send ⟨.get, [], [], [], .empty, none⟩
+      assertEq "idleTimeoutMs evicted old socket" (← idleAccepts.get) 2
+  -- `.timedOut` on a reused socket does NOT retry (no doubled wait).
+  let slowSock ← (Std.Async.TCP.Socket.Server.mk : IO Std.Async.TCP.Socket.Server)
+  slowSock.bind (mkSocketAddress (.v4 (.ofParts 127 0 0 1)) 0)
+  slowSock.listen 4
+  let slowAddr ← slowSock.getSockName
+  let slowAccepts ← IO.mkRef 0
+  let slowTask ← IO.asTask do
+    Std.Async.Async.block do
+      slowAccepts.modify (· + 1)
+      let c ← slowSock.accept
+      try
+        let _ ← c.recv? 1024
+        c.send "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".toUTF8
+        let _ ← c.recv? 1024
+        Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 250)
+      finally
+        try (c.close : IO Unit) catch _ => pure ()
+        try (slowSock.close : IO Unit) catch _ => pure ()
+  try
+    let slowCfg := { ClientConfig.loopback slowAddr.port with
+      readTimeoutMs := some 60, requestTimeoutMs := some 500 }
+    HttpPool.withPool { client := slowCfg, maxRetriesOnStale := 2 } fun pool ↦ do
+      let _ ← pool.send ⟨.get, [], [], [], .empty, none⟩
+      let t0 ← IO.monoMsNow
+      match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .error .timedOut => pure ()
+      | other => throw (IO.userError s!"expected reused timedOut, got {repr other}")
+      let elapsed := (← IO.monoMsNow) - t0
+      assertEq "reused timeout did not retry (no extra accept)" (← slowAccepts.get) 1
+      if elapsed ≥ 180 then
+        throw (IO.userError s!"reused timeout took too long ({elapsed}ms), likely retried")
+  finally
+    try (slowSock.close : IO Unit) catch _ => pure ()
+    let _ ← IO.wait slowTask
+
 /-- Run all live loopback HTTP/1.1 tests. -/
 def runTests : IO Unit := do
   -- Sanity-check wall and monotonic clocks.
@@ -107,6 +300,11 @@ def runTests : IO Unit := do
         remoteSeen.set req.remoteAddr
       if req.path == ["boom"] then
         throw (IO.userError "simulated handler crash")
+      if req.path == ["close-me"] then
+        return ⟨.ok, [("connection", "close")], .raw "text/plain; charset=utf-8" "bye".toUTF8⟩
+      if req.path == ["slow"] then
+        IO.sleep 250
+        return ⟨.ok, [], .raw "text/plain; charset=utf-8" "late".toUTF8⟩
       baseHandler req⟩
   -- Small body limit (256 bytes) + throwing onHandlerError callback to test guard safety.
   let cfg : ServerConfig :=
@@ -227,6 +425,30 @@ def runTests : IO Unit := do
     let seen ← remoteSeen.get
     if seen.isNone then
       throw (IO.userError "expected RemoteAddr to be populated by Std.Http.Server")
+    -- 10b. Verify HttpPool keep-alive reuse, Connection: close handling, and typed pool client.
+    HttpPool.withPool { client := clientCfg, maxIdle := 4 } fun pool ↦ do
+      let poolCli := pool.apiClient testApi
+      for _ in [0:5] do
+        match ← ExceptT.run poolCli.left with
+        | .ok (.ok body) => assertEq "pool keep-alive body" body.text "alive"
+        | other => throw (IO.userError s!"expected alive from pool, got {repr other}")
+      match ← pool.send ⟨.get, ["close-me"], [], [], .empty, none⟩ with
+      | .ok r => assertEq "pool Connection: close status" r.status.toCode 200
+      | .error e => throw (IO.userError s!"pool close-me error: {e}")
+      match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+      | .ok r => assertEq "pool post-close status" r.status.toCode 200
+      | .error e => throw (IO.userError s!"pool post-close error: {e}")
+    -- 10c. Verify readTimeoutMs and requestTimeoutMs both trigger TransportError.timedOut.
+    let readTimeoutCfg := { clientCfg with readTimeoutMs := some 50, requestTimeoutMs := some 500 }
+    match ← sendHttpRequest readTimeoutCfg ⟨.get, ["slow"], [], [], .empty, none⟩ with
+    | .error .timedOut => pure ()
+    | other => throw (IO.userError s!"expected read timedOut, got {repr other}")
+    let reqTimeoutCfg := { clientCfg with readTimeoutMs := none, requestTimeoutMs := some 50 }
+    match ← sendHttpRequest reqTimeoutCfg ⟨.get, ["slow"], [], [], .empty, none⟩ with
+    | .error .timedOut => pure ()
+    | other => throw (IO.userError s!"expected request timedOut, got {repr other}")
+  -- 10d. Run dedicated HttpPool keep-alive, stale-retry, HTTP/1.0, and timeout tests.
+  runPoolTests
   -- 11. Verify withServer propagates action exceptions cleanly after shutdown.
   let propagated ←
     try

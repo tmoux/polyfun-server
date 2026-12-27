@@ -4,7 +4,6 @@ public import Std.Async.TCP
 public import Std.Async.Timer
 public import Std.Http.Protocol.H1
 public import Std.Http.Transport
-public import PolyFunServer.Core
 public import PolyFunServer.Api.Middleware
 public import PolyFunServer.Http.Config
 public import PolyFunServer.Http.Codec
@@ -14,7 +13,9 @@ public import PolyFunServer.Http.Codec
 
 Implements a `PFunctor.Handler (ExceptT TransportError IO) (HttpWire HttpBody)` over
 `Std.Async.TCP` driven by Lean's sans-I/O `Std.Http.Protocol.H1.Machine .sending` state
-machine (supporting both `Content-Length` and chunked transfer encoding).
+machine (supporting both `Content-Length` and chunked transfer encoding), with connect,
+write, per-read, and overall request deadline timeouts plus reusable keep-alive socket
+exchange primitives shared with `PolyFunServer.Http.Pool`.
 -/
 
 public section
@@ -29,7 +30,7 @@ inductive TransportError where
   | invalidRequest (detail : String)
   /-- Failed to establish a TCP connection to the target address. -/
   | connectFailed (detail : String)
-  /-- Socket read timed out before receiving a complete response. -/
+  /-- Connect, write, read, or overall request deadline timed out. -/
   | timedOut
   /-- Socket read/write failure during the exchange. -/
   | ioError (detail : String)
@@ -45,7 +46,7 @@ instance : ToString TransportError where
   toString
     | .invalidRequest d => s!"invalid request: {d}"
     | .connectFailed d => s!"connect failed: {d}"
-    | .timedOut => "socket read timed out"
+    | .timedOut => "socket operation timed out"
     | .ioError d => s!"I/O error: {d}"
     | .protocolError d => s!"HTTP protocol error: {d}"
     | .responseTooLarge n => s!"response body exceeded limit of {n} bytes"
@@ -73,14 +74,62 @@ private partial def drainPulledBody (machine : H1.Machine .sending) (maxBytes : 
         else
           drainPulledBody machine maxBytes nextPieces nextTotal
 
-/-- Receive up to `recvSize` bytes from `socket`, honoring an optional per-read timeout. -/
+/-- Compute the effective timeout (in ms) for the next socket operation given an optional
+per-operation timeout and an optional absolute monotonic deadline. Returns `some 0` when the
+deadline has already elapsed. -/
+def effectiveTimeoutMs (opTimeoutMs? : Option Nat) (deadlineMs? : Option Nat) :
+    IO (Option Nat) := do
+  match deadlineMs? with
+  | none => pure opTimeoutMs?
+  | some deadline =>
+    let now ← IO.monoMsNow
+    if now ≥ deadline then
+      pure (some 0)
+    else
+      let rem := deadline - now
+      pure <| some <| match opTimeoutMs? with
+        | none => rem
+        | some r => min r rem
+
+/-- Compute an absolute monotonic deadline (in ms) from an optional total request timeout. -/
+def computeDeadlineMs (requestTimeoutMs? : Option Nat) : IO (Option Nat) := do
+  match requestTimeoutMs? with
+  | none => pure none
+  | some total => pure (some ((← IO.monoMsNow) + total))
+
+/-- Race an `Async (Except TransportError α)` against a cancellable `Std.Async.Sleep` timer,
+stopping the timer on completion so fast-path operations do not leave dangling timers. Returns
+`.error .timedOut` deterministically when `timeoutMs? = some 0`. -/
+private def withTimeout {α : Type} [Inhabited α] (timeoutMs? : Option Nat)
+    (op : Async (Except TransportError α)) : Async (Except TransportError α) := do
+  match timeoutMs? with
+  | none => op
+  | some 0 => pure (.error .timedOut)
+  | some ms =>
+    let sleeper ← Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat ms)
+    try
+      let timer : Async (Except TransportError α) := do
+        try
+          sleeper.wait
+          pure (.error .timedOut)
+        catch _ =>
+          pure (.error .timedOut)
+      Async.race op timer
+    finally
+      try (sleeper.stop : IO Unit) catch _ => pure ()
+
+/-- Receive up to `recvSize` bytes from `socket`, honoring per-read and total-deadline timeouts. -/
 private def recvWithTimeout (socket : Std.Async.TCP.Socket.Client) (recvSize : UInt64)
-    (timeoutMs? : Option Nat) : Async (Except TransportError (Option ByteArray)) := do
+    (readTimeoutMs? : Option Nat) (deadlineMs? : Option Nat) :
+    Async (Except TransportError (Option ByteArray)) := do
+  let eff? ← (effectiveTimeoutMs readTimeoutMs? deadlineMs? : IO (Option Nat))
   try
-    match timeoutMs? with
+    match eff? with
     | none =>
       let chunk? ← socket.recv? recvSize
       pure (.ok chunk?)
+    | some 0 =>
+      pure (.error .timedOut)
     | some ms =>
       let timerSel ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat ms)
       Selectable.one #[
@@ -90,18 +139,44 @@ private def recvWithTimeout (socket : Std.Async.TCP.Socket.Client) (recvSize : U
   catch err =>
     pure (.error (.ioError (toString err)))
 
+/-- Check whether any `Connection` header line contains the `close` token (case-insensitive). -/
+def hasConnectionClose (headers : List (String × String)) : Bool :=
+  headers.any fun (k, v) ↦
+    normalizeHeaderName k == "connection" &&
+      (v.splitOn ",").any fun tok ↦ asciiToLower tok.trimAscii.toString == "close"
+
+/-- Outcome of a single HTTP/1.1 exchange over a connected socket. -/
+structure ExchangeOutcome where
+  /-- Result of the exchange: `(response, socketReusable)` on success. -/
+  result : Except TransportError (HttpResponse HttpBody × Bool)
+  /-- Whether any response bytes were received before completion/failure (used by `HttpPool`
+  to decide whether retrying on a stale pooled socket is safe). -/
+  receivedAnyBytes : Bool
+
+/-- Protocol error message when the peer closes before sending response headers. -/
+def errClosedBeforeHeaders : String := "connection closed before response headers"
+
+/-- Protocol error message when the peer hits EOF mid-response. -/
+def errUnexpectedEof : String := "unexpected EOF while reading response"
+
 /-- Drive an `H1.Machine .sending` over a connected TCP socket until one complete
-HTTP/1.1 response is received or a `TransportError` occurs. -/
-private partial def exchangeOverSocket (config : ClientConfig)
+HTTP/1.1 response is received or a `TransportError` occurs. Returns `socketReusable = true`
+only when keep-alive is enabled on both client config and machine, the peer stayed open,
+the reader completed cleanly, and no trailing/pipelined bytes remain buffered. -/
+partial def exchangeOverSocket (config : ClientConfig)
     (socket : Std.Async.TCP.Socket.Client) (req : HttpRequest HttpBody)
-    (head : Std.Http.Request.Head) (reqBytes : ByteArray) :
-    Async (Except TransportError (HttpResponse HttpBody)) := do
+    (head : Std.Http.Request.Head) (reqBytes : ByteArray)
+    (enableKeepAlive : Bool) (deadlineMs? : Option Nat := none) : Async ExchangeOutcome := do
+  let effDeadline? ← match deadlineMs? with
+    | some d => pure (some d)
+    | none => (computeDeadlineMs config.requestTimeoutMs : IO (Option Nat))
+  let effKeepAlive := enableKeepAlive && config.h1Config.enableKeepAlive
   let wireAllowance :=
     max config.h1Config.maxBodySize
       (config.maxResponseBytes + max 4096 config.maxResponseBytes)
   let h1Cfg : H1.Config :=
     { config.h1Config with
-      enableKeepAlive := false
+      enableKeepAlive := effKeepAlive
       maxBodySize := wireAllowance
       maxChunkSize := max config.h1Config.maxChunkSize config.maxResponseBytes }
   let recvSize : UInt64 := max 1 config.recvChunkSize
@@ -109,20 +184,29 @@ private partial def exchangeOverSocket (config : ClientConfig)
   let m1 := m0.setKnownSize (.fixed reqBytes.size)
   let m2 := if reqBytes.isEmpty then m1 else m1.sendData #[{ data := reqBytes }]
   let m3 := (m2.send head).userClosedBody
-  loop recvSize m3 none [] 0 false
+  loop effKeepAlive effDeadline? recvSize m3 none [] 0 false false false
 where
-  loop (recvSize : UInt64) (machine : H1.Machine .sending)
-      (respHead? : Option Std.Http.Response.Head)
-      (pieces : List ByteArray) (total : Nat) (peerClosed : Bool) :
-      Async (Except TransportError (HttpResponse HttpBody)) := do
+  loop (effKeepAlive : Bool) (deadlineMs? : Option Nat) (recvSize : UInt64)
+      (machine : H1.Machine .sending) (respHead? : Option Std.Http.Response.Head)
+      (pieces : List ByteArray) (total : Nat) (peerClosed : Bool) (gotBytes : Bool)
+      (sawClose : Bool) :
+      Async ExchangeOutcome := do
     let (machine, stepRes) := machine.step
     if !stepRes.output.isEmpty then
-      try
-        Std.Http.Transport.sendAll socket stepRes.output.data
-      catch err =>
-        return .error (.ioError (toString err))
+      let sendTimeout? ← (effectiveTimeoutMs config.readTimeoutMs deadlineMs? : IO (Option Nat))
+      let doSend : Async (Except TransportError Unit) := do
+        try
+          Std.Http.Transport.sendAll socket stepRes.output.data
+          pure (.ok ())
+        catch err =>
+          pure (.error (.ioError (toString err)))
+      match ← withTimeout sendTimeout? doSend with
+      | .ok () => pure ()
+      | .error err => return ⟨.error err, gotBytes⟩
     let mut head? := respHead?
     let mut needData := false
+    let mut gotNext := false
+    let mut closeSeen := sawClose
     for ev in stepRes.events do
       match ev with
       | .endHeaders h =>
@@ -130,53 +214,73 @@ where
           head? := some h
       | .needMoreData _ =>
         needData := true
+      | .next =>
+        gotNext := true
+      | .close =>
+        closeSeen := true
       | .failed err =>
         match err with
-        | .entityTooLarge => return .error (.responseTooLarge config.maxResponseBytes)
-        | _ => return .error (.protocolError (toString err))
+        | .entityTooLarge => return ⟨.error (.responseTooLarge config.maxResponseBytes), gotBytes⟩
+        | .connectionClosed =>
+          let msg := if head?.isNone then errClosedBeforeHeaders else errUnexpectedEof
+          return ⟨.error (.protocolError msg), gotBytes⟩
+        | _ => return ⟨.error (.protocolError (toString err)), gotBytes⟩
       | _ => pure ()
     let (machine, pieces, total) ←
       match drainPulledBody machine config.maxResponseBytes pieces total with
       | .ok triple => pure triple
-      | .error err => return .error err
+      | .error err => return ⟨.error err, gotBytes⟩
     if machine.failed then
       match machine.error with
-      | some .entityTooLarge => return .error (.responseTooLarge config.maxResponseBytes)
-      | some err => return .error (.protocolError (toString err))
-      | none => return .error (.protocolError "HTTP state machine failed")
-    let readerDone := machine.isReaderComplete || machine.isReaderClosed || machine.halted
+      | some .entityTooLarge =>
+        return ⟨.error (.responseTooLarge config.maxResponseBytes), gotBytes⟩
+      | some .connectionClosed =>
+        let msg := if head?.isNone then errClosedBeforeHeaders else errUnexpectedEof
+        return ⟨.error (.protocolError msg), gotBytes⟩
+      | some err => return ⟨.error (.protocolError (toString err)), gotBytes⟩
+      | none => return ⟨.error (.protocolError "HTTP state machine failed"), gotBytes⟩
+    let readerDone :=
+      gotNext || machine.isReaderComplete || machine.isReaderClosed || machine.halted
     if readerDone then
       match head? with
-      | none => return .error (.protocolError "connection closed before response headers")
+      | none =>
+        return ⟨.error (.protocolError errClosedBeforeHeaders), gotBytes⟩
       | some respHead =>
         let rawBytes := joinReversedChunks pieces total
+        let hdrPairs := headersToPairs respHead.headers
         let ct? := (respHead.headers.get? Std.Http.Header.Name.contentType).map (·.value)
         let allowEmptyRaw :=
           respHead.status != .noContent && respHead.status != .notModified && req.method != .head
         match decodeWireBody ct? rawBytes allowEmptyRaw with
-        | .error msg => return .error (.invalidResponseBody msg)
+        | .error msg => return ⟨.error (.invalidResponseBody msg), gotBytes⟩
         | .ok body =>
-          return .ok
-            { status := respHead.status
-              headers := headersToPairs respHead.headers
-              body := body }
+          let reusable :=
+            effKeepAlive && machine.keepAlive && !peerClosed && !closeSeen &&
+              !machine.isReaderClosed && !machine.halted && !machine.canPullBody &&
+              machine.reader.remainingBytes == 0 && !hasConnectionClose hdrPairs
+          return ⟨.ok ({ status := respHead.status, headers := hdrPairs, body := body }, reusable),
+            gotBytes⟩
     else if needData || machine.canPullBody then
       if peerClosed then
-        return .error (.protocolError "unexpected EOF while reading response")
-      match ← recvWithTimeout socket recvSize config.readTimeoutMs with
-      | .error err => return .error err
+        return ⟨.error (.protocolError errUnexpectedEof), gotBytes⟩
+      match ← recvWithTimeout socket recvSize config.readTimeoutMs deadlineMs? with
+      | .error err => return ⟨.error err, gotBytes⟩
       | .ok (some bytes) =>
         if bytes.isEmpty then
-          return .error (.ioError "zero-byte socket read")
+          return ⟨.error (.ioError "zero-byte socket read"), gotBytes⟩
         else
-          loop recvSize (machine.feed bytes) head? pieces total false
+          loop effKeepAlive deadlineMs? recvSize (machine.feed bytes) head? pieces total
+            false true closeSeen
       | .ok none =>
-        loop recvSize machine.noMoreInput head? pieces total true
+        loop effKeepAlive deadlineMs? recvSize machine.noMoreInput head? pieces total
+          true gotBytes closeSeen
     else
-      loop recvSize machine head? pieces total peerClosed
+      loop effKeepAlive deadlineMs? recvSize machine head? pieces total peerClosed gotBytes
+        closeSeen
 
-/-- Open and connect a TCP client socket, closing it if `connect` or `noDelay` fails. -/
-private def connectSocket (addr : Std.Net.SocketAddress) :
+/-- Open and connect a TCP client socket, honoring `connectTimeoutMs?`. Stops the timeout timer
+on completion and closes the socket on any error or timeout. -/
+def connectSocket (addr : Std.Net.SocketAddress) (connectTimeoutMs? : Option Nat := some 5000) :
     Async (Except TransportError Std.Async.TCP.Socket.Client) := do
   let s ←
     try
@@ -186,26 +290,35 @@ private def connectSocket (addr : Std.Net.SocketAddress) :
   match s with
   | .error err => return .error err
   | .ok sock =>
-    try
-      sock.connect addr
-      sock.noDelay
-      return .ok sock
-    catch err =>
+    let doConnect : Async (Except TransportError Unit) := do
+      try
+        sock.connect addr
+        sock.noDelay
+        pure (.ok ())
+      catch err =>
+        pure (.error (.connectFailed (toString err)))
+    match ← withTimeout connectTimeoutMs? doConnect with
+    | .ok () => return .ok sock
+    | .error err =>
       try (sock.close : IO Unit) catch _ => pure ()
-      return .error (.connectFailed (toString err))
+      return .error err
 
-/-- Send a single `HttpRequest HttpBody` over TCP and return the decoded `HttpResponse`. -/
+/-- Send a single `HttpRequest HttpBody` over a fresh TCP connection and return the decoded
+`HttpResponse`. -/
 def sendHttpRequest (config : ClientConfig) (req : HttpRequest HttpBody) :
     IO (Except TransportError (HttpResponse HttpBody)) :=
   match toStdRequestHead config.effectiveHostHeader req with
   | .error msg => pure (.error (.invalidRequest msg))
-  | .ok (head, reqBytes) =>
+  | .ok (head, reqBytes) => do
+    let deadlineMs? ← computeDeadlineMs config.requestTimeoutMs
+    let connTimeout? ← effectiveTimeoutMs config.connectTimeoutMs deadlineMs?
     Async.block do
-      match ← connectSocket config.socketAddress with
+      match ← connectSocket config.socketAddress connTimeout? with
       | .error err => return .error err
       | .ok sock =>
         try
-          exchangeOverSocket config sock req head reqBytes
+          let outcome ← exchangeOverSocket config sock req head reqBytes false deadlineMs?
+          pure (outcome.result.map Prod.fst)
         finally
           try (sock.close : IO Unit) catch _ => pure ()
 
