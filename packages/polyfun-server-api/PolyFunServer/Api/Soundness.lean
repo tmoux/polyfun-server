@@ -36,28 +36,73 @@ universe v
 
 open PFunctor PolyFunServer.Core PolyFunServer.Schema
 
-/-! ## Lawfulness predicates and structural preservation lemmas -/
+/-! ## Lawfulness typeclasses and structural instances -/
 
 /-- Lawfulness of a single `RoutePart`'s embedded atom/schema codec. -/
-@[reducible] def RoutePart.Lawful : RoutePart → Prop
-  | .lit _ => True
-  | .capture _ α codec => @LawfulHasAtom α codec
-  | .queryParam _ α codec => @LawfulHasAtom α codec
-  | .queryParamReq _ α codec => @LawfulHasAtom α codec
-  | .queryFlag _ => True
-  | .header _ α codec => @LawfulHasAtom α codec
-  | .headerReq _ α codec => @LawfulHasAtom α codec
-  | .jsonBody α codec => @LawfulHasSchema α codec
-  | .rawBody _ => True
+class RoutePart.Lawful (part : RoutePart) : Prop where
+  /-- Underlying codec lawfulness proof. -/
+  lawful : match part with
+    | .lit _ => True
+    | .capture _ α codec => @LawfulHasAtom α codec
+    | .queryParam _ α codec => @LawfulHasAtom α codec
+    | .queryParamReq _ α codec => @LawfulHasAtom α codec
+    | .queryFlag _ => True
+    | .header _ α codec => @LawfulHasAtom α codec
+    | .headerReq _ α codec => @LawfulHasAtom α codec
+    | .jsonBody α codec => @LawfulHasSchema α codec
+    | .rawBody _ => True
+
+namespace RoutePart.Lawful
+
+instance instLit (s : String) : (RoutePart.lit s).Lawful := ⟨trivial⟩
+instance instCapture (name : String) (α : Type) (codec : HasAtom α) [h : @LawfulHasAtom α codec] :
+    (RoutePart.capture name α codec).Lawful := ⟨h⟩
+instance instQueryParam (name : String) (α : Type) (codec : HasAtom α)
+    [h : @LawfulHasAtom α codec] : (RoutePart.queryParam name α codec).Lawful := ⟨h⟩
+instance instQueryParamReq (name : String) (α : Type) (codec : HasAtom α)
+    [h : @LawfulHasAtom α codec] : (RoutePart.queryParamReq name α codec).Lawful := ⟨h⟩
+instance instQueryFlag (name : String) : (RoutePart.queryFlag name).Lawful := ⟨trivial⟩
+instance instHeader (name : String) (α : Type) (codec : HasAtom α)
+    [h : @LawfulHasAtom α codec] : (RoutePart.header name α codec).Lawful := ⟨h⟩
+instance instHeaderReq (name : String) (α : Type) (codec : HasAtom α)
+    [h : @LawfulHasAtom α codec] : (RoutePart.headerReq name α codec).Lawful := ⟨h⟩
+instance instJsonBody (α : Type) (codec : HasSchema α) [h : @LawfulHasSchema α codec] :
+    (RoutePart.jsonBody α codec).Lawful := ⟨h⟩
+instance instRawBody (ct : String) : (RoutePart.rawBody ct).Lawful := ⟨trivial⟩
+
+end RoutePart.Lawful
 
 /-- Lawfulness of every codec in a `RoutePart` list. -/
-@[reducible] def RequestSpec.LawfulParts : List RoutePart → Prop
-  | [] => True
-  | p :: rest => p.Lawful ∧ LawfulParts rest
+class RequestSpec.LawfulParts (parts : List RoutePart) : Prop where
+  /-- Every route part in `parts` has a lawful codec. -/
+  lawful : ∀ p ∈ parts, p.Lawful
+
+namespace RequestSpec.LawfulParts
+
+instance instNil : RequestSpec.LawfulParts [] where
+  lawful _ h := by cases h
+
+instance instCons (p : RoutePart) (rest : List RoutePart)
+    [hp : p.Lawful] [hr : RequestSpec.LawfulParts rest] :
+    RequestSpec.LawfulParts (p :: rest) where
+  lawful q hq := by
+    rcases List.mem_cons.mp hq with rfl | hmem
+    · exact hp
+    · exact hr.lawful q hmem
+
+theorem head {p : RoutePart} {rest : List RoutePart} (h : RequestSpec.LawfulParts (p :: rest)) :
+    p.Lawful :=
+  h.lawful p List.mem_cons_self
+
+theorem tail {p : RoutePart} {rest : List RoutePart} (h : RequestSpec.LawfulParts (p :: rest)) :
+    RequestSpec.LawfulParts rest :=
+  ⟨fun q hq ↦ h.lawful q (List.mem_cons_of_mem p hq)⟩
+
+end RequestSpec.LawfulParts
 
 /-- Lawfulness of an `Endpoint`: lawful request parts, lawful wire response codec,
 and lossless response refinement round-trip. -/
-structure Endpoint.Lawful {S_in S_out : Type} (ep : Endpoint S_in S_out) : Prop where
+class Endpoint.Lawful {S_in S_out : Type} (ep : Endpoint S_in S_out) : Prop where
   /-- All request part codecs are lawful. -/
   partsLawful : RequestSpec.LawfulParts ep.parts
   /-- The static wire response codec is lawful. -/
@@ -67,19 +112,125 @@ structure Endpoint.Lawful {S_in S_out : Type} (ep : Endpoint S_in S_out) : Prop 
     ep.decodeResp (c := c) (p := p) (ep.encodeResp r) = .ok r
 
 /-- Structural lawfulness of an `ApiSpec`. -/
-def ApiSpec.Lawful {S_in S_out : Type} : ApiSpec S_in S_out → Prop
-  | .empty => True
-  | .endpoint ep => ep.Lawful
-  | .alt l r => l.Lawful ∧ r.Lawful
+class ApiSpec.Lawful {S_in S_out : Type} (api : ApiSpec S_in S_out) : Prop where
+  /-- Every endpoint in `api` is lawful. -/
+  lawful : ∀ ep ∈ api.endpoints, ep.Lawful
 
 namespace Endpoint.Lawful
+
+/-- Any unrefined endpoint (`encodeResp := id`, `decodeResp := .ok`) with lawful request parts
+and response codec is automatically lawful. -/
+instance instUnrefined {S_in S_out : Type}
+    (guard : StateGuard S_in) (parts : List RoutePart) (method : Std.Http.Method)
+    (status : Std.Http.Status) (RawResp : Type) (respCodec : HttpResponseCodec status RawResp)
+    (usage : guard.Ctx → RequestSpec.Params parts → TokenUsage)
+    (next : (s : S_in) → (c : guard.Ctx) → guard.check s = some c →
+      (p : RequestSpec.Params parts) → RawResp → S_out)
+    (summary : Option String)
+    [hp : RequestSpec.LawfulParts parts]
+    [hlc : @LawfulHttpResponseCodec status RawResp respCodec] :
+    Endpoint.Lawful (S_in := S_in) (S_out := S_out)
+      (Endpoint.mk guard parts method status RawResp respCodec
+        (fun _ _ ↦ RawResp) (fun r ↦ r) (fun r ↦ .ok r) usage next summary) where
+  partsLawful := hp
+  respCodecLawful := hlc
+  refine_roundtrip _ _ _ := rfl
+
+/-- Any `WireRep`-refined dependent endpoint with lawful request parts, lawful wire response codec,
+and lawful `WireRep` is automatically lawful. -/
+instance (priority := 900) instWireRep {S_in S_out : Type}
+    (guard : StateGuard S_in) (parts : List RoutePart) (method : Std.Http.Method)
+    (status : Std.Http.Status) (RawResp : Type) (respCodec : HttpResponseCodec status RawResp)
+    (Resp : guard.Ctx → Type) (wire : ∀ c, WireRep (Resp c) RawResp)
+    (usage : guard.Ctx → RequestSpec.Params parts → TokenUsage)
+    (next : (s : S_in) → (c : guard.Ctx) → guard.check s = some c →
+      (p : RequestSpec.Params parts) → Resp c → S_out)
+    (summary : Option String)
+    [hp : RequestSpec.LawfulParts parts]
+    [hlc : @LawfulHttpResponseCodec status RawResp respCodec]
+    [hlw : ∀ c, @LawfulWireRep (Resp c) RawResp (wire c)] :
+    Endpoint.Lawful (S_in := S_in) (S_out := S_out)
+      (Endpoint.mk guard parts method status RawResp respCodec
+        (fun c _ ↦ Resp c) (fun {c _} r ↦ (wire c).toRaw r)
+        (fun {c _} raw ↦ (wire c).ofRaw raw) usage next summary) where
+  partsLawful := hp
+  respCodecLawful := hlc
+  refine_roundtrip c _ r := (hlw c).ofRaw_toRaw r
+
+/-- Non-cyclic helper witnessing that `parts` is obtained by prepending zero or more lawful
+`RoutePart`s to `base`, so `LawfulParts base → LawfulParts parts`. -/
+class RequestSpec.PartsExtendLawful (parts base : List RoutePart) : Prop where
+  /-- Lift `LawfulParts` from `base` to `parts`. -/
+  extend : RequestSpec.LawfulParts base → RequestSpec.LawfulParts parts
+
+instance RequestSpec.PartsExtendLawful.refl (base : List RoutePart) :
+    RequestSpec.PartsExtendLawful base base where
+  extend h := h
+
+instance RequestSpec.PartsExtendLawful.cons (p : RoutePart) (rest base : List RoutePart)
+    [hp : p.Lawful] [hr : RequestSpec.PartsExtendLawful rest base] :
+    RequestSpec.PartsExtendLawful (p :: rest) base where
+  extend h := @RequestSpec.LawfulParts.instCons p rest hp (hr.extend h)
+
+/-- Any endpoint wrapping an inner `[ep.Lawful]` endpoint with the same `parts`, `respCodec`,
+`Resp`, `encodeResp`, and `decodeResp` (covering `withSummary`, `consume`, `consumeWithParams`,
+and `consumeOnOk`) preserves `Endpoint.Lawful`. -/
+instance (priority := low) instPreserveSameParts {S_in S_out S_out' : Type}
+    (ep : Endpoint S_in S_out) [h : ep.Lawful]
+    (method : Std.Http.Method)
+    (usage : ep.guard.Ctx → RequestSpec.Params ep.parts → TokenUsage)
+    (next : (s : S_in) → (c : ep.guard.Ctx) → ep.guard.check s = some c →
+      (p : RequestSpec.Params ep.parts) → ep.Resp c p → S_out')
+    (summary : Option String) :
+    Endpoint.Lawful (S_in := S_in) (S_out := S_out')
+      (Endpoint.mk ep.guard ep.parts method ep.status ep.RawResp ep.respCodec
+        ep.Resp ep.encodeResp ep.decodeResp usage next summary) where
+  partsLawful := h.partsLawful
+  respCodecLawful := h.respCodecLawful
+  refine_roundtrip := h.refine_roundtrip
+
+/-- Any endpoint prepending a literal segment to an inner `[ep.Lawful]` endpoint
+preserves `Endpoint.Lawful`. -/
+instance (priority := low) instPreservePrependLit {S_in S_out S_out' : Type}
+    (ep : Endpoint S_in S_out) [h : ep.Lawful]
+    (seg : String) (method : Std.Http.Method)
+    (usage : ep.guard.Ctx → RequestSpec.Params ep.parts → TokenUsage)
+    (next : (s : S_in) → (c : ep.guard.Ctx) → ep.guard.check s = some c →
+      (p : RequestSpec.Params ep.parts) → ep.Resp c p → S_out')
+    (summary : Option String) :
+    Endpoint.Lawful (S_in := S_in) (S_out := S_out')
+      (Endpoint.mk ep.guard (.lit seg :: ep.parts) method ep.status ep.RawResp ep.respCodec
+        ep.Resp ep.encodeResp ep.decodeResp usage next summary) where
+  partsLawful := @RequestSpec.LawfulParts.instCons (.lit seg) ep.parts inferInstance h.partsLawful
+  respCodecLawful := h.respCodecLawful
+  refine_roundtrip := h.refine_roundtrip
+
+/-- Any endpoint wrapping an inner `[ep.Lawful]` endpoint while preserving `respCodec`,
+`encodeResp`, and `decodeResp` up to parameter projection `proj` (covering `prependPart`)
+automatically preserves `Endpoint.Lawful`. -/
+instance (priority := low) instPreserveResp {S_in S_out S_out' : Type}
+    (ep : Endpoint S_in S_out) [h : ep.Lawful]
+    (parts : List RoutePart) (method : Std.Http.Method)
+    (proj : RequestSpec.Params parts → RequestSpec.Params ep.parts)
+    (usage : ep.guard.Ctx → RequestSpec.Params parts → TokenUsage)
+    (next : (s : S_in) → (c : ep.guard.Ctx) → ep.guard.check s = some c →
+      (p : RequestSpec.Params parts) → ep.Resp c (proj p) → S_out')
+    (summary : Option String)
+    [hext : RequestSpec.PartsExtendLawful parts ep.parts] :
+    Endpoint.Lawful (S_in := S_in) (S_out := S_out')
+      (Endpoint.mk ep.guard parts method ep.status ep.RawResp ep.respCodec
+        (fun c p ↦ ep.Resp c (proj p)) (fun r ↦ ep.encodeResp r) (fun raw ↦ ep.decodeResp raw)
+        usage next summary) where
+  partsLawful := hext.extend h.partsLawful
+  respCodecLawful := h.respCodecLawful
+  refine_roundtrip c p r := h.refine_roundtrip c (proj p) r
 
 /-- Any `Verb` endpoint with a lawful response codec is lawful. -/
 theorem ofVerb {S : Type} (method : Std.Http.Method) (status : Std.Http.Status) (resp : Type)
     [HttpResponseCodec status resp] [law : LawfulHttpResponseCodec status resp]
     (guard : StateGuard S := StateGuard.any S) :
     (Verb method status resp guard).Lawful :=
-  ⟨trivial, law, fun _ _ _ ↦ rfl⟩
+  ⟨inferInstance, law, fun _ _ _ ↦ rfl⟩
 
 /-- Any `Transition` endpoint with lawful parts and response codec is lawful. -/
 theorem ofTransition {S_in S_out : Type}
@@ -88,52 +239,104 @@ theorem ofTransition {S_in S_out : Type}
     [HttpResponseCodec status resp] [law : LawfulHttpResponseCodec status resp]
     (usage : TokenUsage) (next : S_in → RequestSpec.Params parts → resp → S_out)
     (guard : StateGuard S_in := StateGuard.any S_in)
-    (hparts : RequestSpec.LawfulParts parts) :
+    (hparts : RequestSpec.LawfulParts parts := by infer_instance) :
     (Transition method parts status resp usage next guard).Lawful :=
   ⟨hparts, law, fun _ _ _ ↦ rfl⟩
 
 /-- Prepending a literal segment preserves `Endpoint.Lawful`. -/
 theorem prependLit {S_in S_out : Type} (seg : String) {ep : Endpoint S_in S_out}
     (h : ep.Lawful) : (ep.prependLit seg).Lawful :=
-  ⟨⟨trivial, h.partsLawful⟩, h.respCodecLawful, h.refine_roundtrip⟩
+  ⟨@RequestSpec.LawfulParts.instCons (.lit seg) ep.parts inferInstance h.partsLawful,
+    h.respCodecLawful, h.refine_roundtrip⟩
 
 /-- Prepending a lawful `RoutePart` preserves `Endpoint.Lawful`. -/
 theorem prependPart {S_in S_out : Type} {part : RoutePart} (hp : part.Lawful)
     {ep : Endpoint S_in S_out} (h : ep.Lawful) : (ep.prependPart part).Lawful :=
-  ⟨⟨hp, h.partsLawful⟩, h.respCodecLawful,
+  ⟨@RequestSpec.LawfulParts.instCons part ep.parts hp h.partsLawful,
+    h.respCodecLawful,
     fun c p r ↦ h.refine_roundtrip c (RequestSpec.tailParams part ep.parts p) r⟩
 
 /-- Focusing an endpoint preserves `Endpoint.Lawful`. -/
-theorem focus {S_in S_out P Q : Type} (preview : P → Option S_in) (update : P → S_out → Q)
-    {ep : Endpoint S_in S_out} (h : ep.Lawful) : (ep.focus preview update).Lawful :=
-  ⟨h.partsLawful, h.respCodecLawful,
-    fun c p r ↦ h.refine_roundtrip (StateGuard.preimage_Ctx preview ep.guard ▸ c) p r⟩
+instance focus {S_in S_out P Q : Type} (preview : P → Option S_in) (update : P → S_out → Q)
+    (ep : Endpoint S_in S_out) [h : ep.Lawful] : (ep.focus preview update).Lawful where
+  partsLawful := h.partsLawful
+  respCodecLawful := h.respCodecLawful
+  refine_roundtrip c p r := h.refine_roundtrip (StateGuard.preimage_Ctx preview ep.guard ▸ c) p r
 
 end Endpoint.Lawful
 
 namespace ApiSpec.Lawful
 
+theorem left {S_in S_out : Type} {l r : ApiSpec S_in S_out}
+    (h : (ApiSpec.alt l r).Lawful) : l.Lawful :=
+  ⟨fun ep he ↦ h.lawful ep (by simp [ApiSpec.endpoints, he])⟩
+
+theorem right {S_in S_out : Type} {l r : ApiSpec S_in S_out}
+    (h : (ApiSpec.alt l r).Lawful) : r.Lawful :=
+  ⟨fun ep he ↦ h.lawful ep (by simp [ApiSpec.endpoints, he])⟩
+
+theorem ofEndpoint {S_in S_out : Type} {ep : Endpoint S_in S_out}
+    (h : (ApiSpec.endpoint ep).Lawful) : ep.Lawful :=
+  h.lawful ep (by simp [ApiSpec.endpoints])
+
+instance instEmpty {S_in S_out : Type} :
+    (ApiSpec.empty (S_in := S_in) (S_out := S_out)).Lawful where
+  lawful _ h := by simp [ApiSpec.endpoints] at h
+
+instance instEndpoint {S_in S_out : Type} (ep : Endpoint S_in S_out) [h : ep.Lawful] :
+    (ApiSpec.endpoint ep).Lawful where
+  lawful ep' hmem := by
+    simp only [ApiSpec.endpoints, List.mem_singleton] at hmem
+    exact hmem ▸ h
+
+instance instAlt {S_in S_out : Type} (l r : ApiSpec S_in S_out) [hl : l.Lawful] [hr : r.Lawful] :
+    (ApiSpec.alt l r).Lawful where
+  lawful ep hmem := by
+    simp only [ApiSpec.endpoints, List.mem_append] at hmem
+    exact hmem.elim (hl.lawful ep) (hr.lawful ep)
+
 /-- Focusing an `ApiSpec` preserves `ApiSpec.Lawful`. -/
-theorem focus {S_in S_out P Q : Type} (preview : P → Option S_in) (update : P → S_out → Q) :
-    ∀ {api : ApiSpec S_in S_out}, api.Lawful → (api.focus preview update).Lawful
-  | .empty, _ => trivial
-  | .endpoint _, h => Endpoint.Lawful.focus preview update h
-  | .alt _ _, ⟨hl, hr⟩ => ⟨focus preview update hl, focus preview update hr⟩
+instance focus {S_in S_out P Q : Type} (preview : P → Option S_in) (update : P → S_out → Q)
+    (api : ApiSpec S_in S_out) [h : api.Lawful] : (api.focus preview update).Lawful where
+  lawful _ hmem := by
+    rcases List.mem_map.mp (ApiSpec.endpoints_focus preview update api ▸ hmem) with ⟨ep, hep, rfl⟩
+    exact @Endpoint.Lawful.focus _ _ _ _ preview update ep (h.lawful ep hep)
 
 /-- Prepending a literal segment to an `ApiSpec` preserves `ApiSpec.Lawful`. -/
-theorem prefixSeg {S_in S_out : Type} (seg : String) :
-    ∀ {api : ApiSpec S_in S_out}, api.Lawful → (api.prefixSeg seg).Lawful
-  | .empty, _ => trivial
-  | .endpoint _, h => Endpoint.Lawful.prependLit seg h
-  | .alt _ _, ⟨hl, hr⟩ => ⟨prefixSeg seg hl, prefixSeg seg hr⟩
+instance prefixSeg {S_in S_out : Type} (seg : String)
+    (api : ApiSpec S_in S_out) [h : api.Lawful] : (api.prefixSeg seg).Lawful where
+  lawful _ hmem := by
+    rcases List.mem_map.mp (ApiSpec.endpoints_prefixSeg seg api ▸ hmem) with ⟨ep, hep, rfl⟩
+    exact Endpoint.Lawful.prependLit seg (h.lawful ep hep)
+
+/-- Prepending a lawful `RoutePart` to an `ApiSpec` preserves `ApiSpec.Lawful`. -/
+instance prefixPart {S_in S_out : Type} (part : RoutePart) [hp : part.Lawful]
+    (api : ApiSpec S_in S_out) [h : api.Lawful] : (api.prefixPart part).Lawful where
+  lawful _ hmem := by
+    rcases List.mem_map.mp (ApiSpec.endpoints_prefixPart part api ▸ hmem) with ⟨ep, hep, rfl⟩
+    exact Endpoint.Lawful.prependPart hp (h.lawful ep hep)
 
 /-- Prepending a list of literal segments to an `ApiSpec` preserves `ApiSpec.Lawful`. -/
-theorem prefixPath {S_in S_out : Type} :
-    ∀ (segs : List String) {api : ApiSpec S_in S_out}, api.Lawful → (api.prefixPath segs).Lawful
-  | [], _, h => h
-  | seg :: rest, _, h => prefixSeg seg (prefixPath rest h)
+instance prefixPath {S_in S_out : Type} (segs : List String)
+    (api : ApiSpec S_in S_out) [h : api.Lawful] : (api.prefixPath segs).Lawful := by
+  induction segs with
+  | nil => exact h
+  | cons seg rest ih => exact @prefixSeg S_in S_out seg (api.prefixPath rest) ih
 
 end ApiSpec.Lawful
+
+/-- Discharge `ApiSpec.Lawful` goals of arbitrary size by decomposing structural `ApiSpec`
+combinators so each leaf endpoint runs an independent typeclass search (avoiding `maxSize` limits
+on large APIs). -/
+macro (name := tacticApiLawful) "api_lawful" : tactic =>
+  `(tactic| (
+    repeat first
+      | apply PolyFunServer.Api.ApiSpec.Lawful.instAlt
+      | apply PolyFunServer.Api.ApiSpec.Lawful.focus
+      | apply PolyFunServer.Api.ApiSpec.Lawful.prefixSeg
+      | apply PolyFunServer.Api.ApiSpec.Lawful.prefixPart
+      | apply PolyFunServer.Api.ApiSpec.Lawful.prefixPath
+    all_goals infer_instance))
 
 /-! ## Well-formedness predicates -/
 
@@ -344,17 +547,18 @@ private theorem decodePart_encodePart (part : RoutePart) (hl : part.Lawful)
   cases part with
   | lit _ => cases v; simp [encodePart, decodePart]
   | capture _ α codec =>
-    simp [encodePart, decodePart, @LawfulHasAtom.decodeText_encodeText α codec hl, Except.map]
+    simp [encodePart, decodePart,
+      @LawfulHasAtom.decodeText_encodeText α codec hl.lawful, Except.map]
   | queryParam name α codec =>
     have hqk := hq name (by simp [queryNames])
     cases v with
     | none => simp [encodePart, decodePart, hqk, hqEmpty name (by simp [queryNames])]
     | some _ =>
-      simp [encodePart, decodePart, hqk, @LawfulHasAtom.decodeText_encodeText α codec hl,
+      simp [encodePart, decodePart, hqk, @LawfulHasAtom.decodeText_encodeText α codec hl.lawful,
         Except.map]
   | queryParamReq name α codec =>
     simp [encodePart, decodePart, hq name (by simp [queryNames]),
-      @LawfulHasAtom.decodeText_encodeText α codec hl, Except.map]
+      @LawfulHasAtom.decodeText_encodeText α codec hl.lawful, Except.map]
   | queryFlag name =>
     have hqk := hq name (by simp [queryNames])
     cases v with
@@ -365,14 +569,14 @@ private theorem decodePart_encodePart (part : RoutePart) (hl : part.Lawful)
     cases v with
     | none => simp [encodePart, decodePart, hhk, hhEmpty name (by simp [headerNames])]
     | some _ =>
-      simp [encodePart, decodePart, hhk, @LawfulHasAtom.decodeText_encodeText α codec hl,
+      simp [encodePart, decodePart, hhk, @LawfulHasAtom.decodeText_encodeText α codec hl.lawful,
         Except.map]
   | headerReq name α codec =>
     simp [encodePart, decodePart, hh name (by simp [headerNames]),
-      @LawfulHasAtom.decodeText_encodeText α codec hl, Except.map]
+      @LawfulHasAtom.decodeText_encodeText α codec hl.lawful, Except.map]
   | jsonBody α codec =>
     simp [encodePart, decodePart, hb (by simp [bodyCount]),
-      @LawfulHasSchema.decodeJson_encodeJson α codec hl, Except.map]
+      @LawfulHasSchema.decodeJson_encodeJson α codec hl.lawful, Except.map]
   | rawBody _ =>
     simp [encodePart, decodePart, hb (by simp [bodyCount])]
 
@@ -399,7 +603,9 @@ private theorem decodeParts_encodeParts_aux (method : Std.Http.Method) :
       (bodyCount parts > 0 → req.body = (encodeParts method parts p).body) →
       decodeParts parts (encodeParts method parts p).path req = .ok p
   | [], _, _, PUnit.unit, _, _, _, _ => rfl
-  | part :: rest, ⟨hl1, hlr⟩, hwf, p, req, hq, hh, hb => by
+  | part :: rest, hlParts, hwf, p, req, hq, hh, hb => by
+    have hl1 : part.Lawful := hlParts.head
+    have hlr : LawfulParts rest := hlParts.tail
     obtain ⟨hwfRest, hqDisj, hhDisj, hbc⟩ := partsWF_cons hwf
     have hstep : ∀ (v : part.Param) (pr : Params rest),
         let reqRest := encodeParts method rest pr
@@ -554,22 +760,23 @@ theorem ApiSpec.matchRequestAt_encodeRequestAt {S_in S_out : Type} :
       rcases req with ⟨⟨_, hc⟩, _⟩
       simpa [ApiSpec.WellFormedAt, ApiSpec.endpointsWF, ApiSpec.activeEndpoints,
         ApiSpec.endpoints, hc] using hwf
-    exact ep.matchRequestAt_encodeRequest hl hparts s req
-  | .alt l _, ⟨hlL, _⟩, s, hwf, .inl req => by
+    exact ep.matchRequestAt_encodeRequest (ApiSpec.Lawful.ofEndpoint hl) hparts s req
+  | .alt l _, hl, s, hwf, .inl req => by
     rw [ApiSpec.wellFormedAt_alt_iff] at hwf
     simp only [ApiSpec.matchRequestAt, ApiSpec.encodeRequestAt,
-      matchRequestAt_encodeRequestAt l hlL s hwf.1 req, MatchResult.map, MatchResult.orElse]
+      matchRequestAt_encodeRequestAt l (ApiSpec.Lawful.left hl) s hwf.1 req,
+      MatchResult.map, MatchResult.orElse]
     rfl
-  | .alt l r, ⟨_, hlR⟩, s, hwf, .inr req => by
+  | .alt l r, hl, s, hwf, .inr req => by
     rw [ApiSpec.wellFormedAt_alt_iff] at hwf
     obtain ⟨ep, hmem, hm, hp⟩ := encodeRequestAt_pattern r s req
     have hnoL := matchRequestAt_not_ok_of_disjoint l s (r.encodeRequestAt s req)
       (RoutePattern.ofEndpoint ep) ⟨hm, hp⟩
       (fun e₁ h₁ ↦ (RoutePattern.disjoint_symm _ _).symm ▸ hwf.2.2 e₁ h₁ ep hmem)
-    have hR := matchRequestAt_encodeRequestAt r hlR s hwf.2.1 req
+    have hR := matchRequestAt_encodeRequestAt r (ApiSpec.Lawful.right hl) s hwf.2.1 req
     simp only [ApiSpec.matchRequestAt, ApiSpec.encodeRequestAt, hR, MatchResult.map]
-    cases hl : l.matchRequestAt s (r.encodeRequestAt s req) with
-    | ok a => exact absurd hl (hnoL a)
+    cases hl' : l.matchRequestAt s (r.encodeRequestAt s req) with
+    | ok a => exact absurd hl' (hnoL a)
     | _ => rfl
 
 /-- Decoding an encoded response always recovers the exact typed (possibly refined) response. -/
@@ -579,15 +786,16 @@ theorem ApiSpec.decodeResponseAt_encodeResponseAt {S_in S_out : Type} :
         api.decodeResponseAt s req (api.encodeResponseAt s req resp) = .ok resp
   | .empty, _, _, e, _ => nomatch e
   | .endpoint ep, hl, _, ⟨⟨c, _⟩, p⟩, resp => by
+    have hlep := ApiSpec.Lawful.ofEndpoint hl
     simp only [ApiSpec.decodeResponseAt, ApiSpec.encodeResponseAt,
       Endpoint.decodeResponse, Endpoint.encodeResponse,
-      @LawfulHttpResponseCodec.decode_encode ep.status ep.RawResp ep.respCodec hl.respCodecLawful,
+      @LawfulHttpResponseCodec.decode_encode ep.status ep.RawResp ep.respCodec hlep.respCodecLawful,
       bind, Except.bind]
-    exact hl.refine_roundtrip c p resp
-  | .alt l _, ⟨hlL, _⟩, s, .inl req, resp =>
-    decodeResponseAt_encodeResponseAt l hlL s req resp
-  | .alt _ r, ⟨_, hlR⟩, s, .inr req, resp =>
-    decodeResponseAt_encodeResponseAt r hlR s req resp
+    exact hlep.refine_roundtrip c p resp
+  | .alt l _, hl, s, .inl req, resp =>
+    decodeResponseAt_encodeResponseAt l (ApiSpec.Lawful.left hl) s req resp
+  | .alt _ r, hl, s, .inr req, resp =>
+    decodeResponseAt_encodeResponseAt r (ApiSpec.Lawful.right hl) s req resp
 
 /-! ## Stateless HTTP middleware soundness and charge bounds -/
 

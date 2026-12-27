@@ -21,28 +21,13 @@ structure Item where
   id : Nat
   /-- Item title. -/
   title : String
-  deriving DecidableEq, Repr
-
-instance : HasSchema Item :=
-  HasSchema.ofRetraction (α := Nat × String) (fun (it : Item) ↦ (it.id, it.title))
-    (fun (id, title) ↦ ⟨id, title⟩)
-
-instance : LawfulHasSchema Item :=
-  LawfulHasSchema.ofRetraction (α := Nat × String) (fun (it : Item) ↦ (it.id, it.title))
-    (fun (id, title) ↦ ⟨id, title⟩) (fun ⟨_, _⟩ ↦ rfl)
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
 /-- Request payload for creating a new item. -/
 structure CreateItem where
   /-- New item title. -/
   title : String
-  deriving DecidableEq, Repr
-
-instance : HasSchema CreateItem :=
-  HasSchema.ofRetraction (α := String) (fun (c : CreateItem) ↦ c.title) (fun t ↦ ⟨t⟩)
-
-instance : LawfulHasSchema CreateItem :=
-  LawfulHasSchema.ofRetraction (α := String) (fun (c : CreateItem) ↦ c.title) (fun t ↦ ⟨t⟩)
-    (fun ⟨_⟩ ↦ rfl)
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
 /-- Typed domain error for fallible endpoints. -/
 inductive ItemErr where
@@ -50,24 +35,7 @@ inductive ItemErr where
   | notFound
   /-- Conflicting item or credentials. -/
   | conflict
-  deriving DecidableEq, Repr
-
-instance : HasSchema ItemErr :=
-  HasSchema.ofPrism (α := String)
-    (fun | .notFound => "not_found" | .conflict => "conflict")
-    (fun
-      | "not_found" => .ok .notFound
-      | "conflict" => .ok .conflict
-      | s => .error (.parseError "ItemErr" s))
-
-instance : LawfulHasSchema ItemErr :=
-  LawfulHasSchema.ofPrism (α := String) (β := ItemErr)
-    (fun | .notFound => "not_found" | .conflict => "conflict")
-    (fun
-      | "not_found" => .ok .notFound
-      | "conflict" => .ok .conflict
-      | s => .error (.parseError "ItemErr" s))
-    (fun e ↦ by cases e <;> rfl)
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
 instance : HttpErrorCodec ItemErr where
   toStatus
@@ -80,40 +48,32 @@ instance : LawfulHttpErrorCodec ItemErr where
 /-! ## Stateless API specification -/
 
 /-- `GET /health` returning plain text. -/
-abbrev healthEp : Endpoint PUnit PUnit :=
+abbrev healthEp : Endpoint :=
   "health" :> Get PlainText
 
 /-- `GET /items?limit=<Nat>&verbose` returning JSON list. -/
-abbrev listItemsEp : Endpoint PUnit PUnit :=
+abbrev listItemsEp : Endpoint :=
   "items" :> QueryParam "limit" Nat :> QueryFlag "verbose" :> Get (List Item)
 
 /-- `GET /items/:id` with optional header, typed response header, and fallible body. -/
-abbrev getItemEp : Endpoint PUnit PUnit :=
+abbrev getItemEp : Endpoint :=
   "items" :> Capture "id" Nat :> Header "x-trace" String :>
     Get (WithHeader "x-item-id" Nat (Except ItemErr Item))
 
 /-- `POST /items` with required API key header and JSON body returning `201 Created`. -/
-abbrev createItemEp : Endpoint PUnit PUnit :=
+abbrev createItemEp : Endpoint :=
   "items" :> HeaderReq "x-api-key" String :> ReqBody CreateItem :>
     PostCreated (Except ItemErr Item)
 
 /-- `DELETE /items/:id` returning `204 No Content`. -/
-abbrev deleteItemEp : Endpoint PUnit PUnit :=
+abbrev deleteItemEp : Endpoint :=
   "items" :> Capture "id" Nat :> DeleteNoContent
 
 /-- Combined stateless test API. -/
-abbrev statelessApi : ApiSpec PUnit PUnit :=
+abbrev statelessApi : ApiSpec :=
   healthEp :<|> listItemsEp :<|> getItemEp :<|> createItemEp :<|> deleteItemEp
 
-theorem statelessApi_lawful : statelessApi.Lawful := by
-  dsimp [statelessApi, healthEp, listItemsEp, getItemEp, createItemEp, deleteItemEp,
-    ApiSpec.Lawful, Endpoint.Lawful, ApiPrefix.prepend, ApiAlt.combine]
-  exact
-    ⟨⟨⟨trivial, trivial⟩, inferInstance, fun _ _ _ ↦ rfl⟩,
-     ⟨⟨trivial, inferInstance, trivial, trivial⟩, inferInstance, fun _ _ _ ↦ rfl⟩,
-     ⟨⟨trivial, inferInstance, inferInstance, trivial⟩, inferInstance, fun _ _ _ ↦ rfl⟩,
-     ⟨⟨trivial, inferInstance, inferInstance, trivial⟩, inferInstance, fun _ _ _ ↦ rfl⟩,
-     ⟨⟨trivial, inferInstance, trivial⟩, inferInstance, fun _ _ _ ↦ rfl⟩⟩
+theorem statelessApi_lawful : statelessApi.Lawful := inferInstance
 
 theorem statelessApi_wf : statelessApi.WellFormedAt PUnit.unit = true := by
   decide
@@ -307,14 +267,11 @@ theorem fallible_ok_roundtrip :
     ((httpClient fallibleApi).andThen (httpServerExcept fallibleApi)).apply
       (Handler.exceptAnswers fallibleServer) ⟨⟨PUnit.unit, rfl⟩, (7 : Nat)⟩ =
       pure (.ok ⟨7, "classified"⟩) :=
-  httpClient_apply_httpServerExcept_ok fallibleApi
-    (by
-      dsimp [fallibleApi, fallibleEp, ApiSpec.Lawful, Endpoint.Lawful, ApiPrefix.prepend]
-      exact ⟨⟨trivial, inferInstance, trivial⟩, inferInstance, fun _ _ _ ↦ rfl⟩)
+  httpClient_apply_httpServerExcept_ok fallibleApi inferInstance
     (by decide) (Handler.exceptAnswers fallibleServer) ⟨⟨PUnit.unit, rfl⟩, (7 : Nat)⟩
     ⟨7, "classified"⟩ rfl
 
-/-! ## Stateful two-index API with `ApiSpec.focus` and dependent refinements -/
+/-! ## Stateful two-index API with `ApiSpec.focus`, `deriving StateGuards`, and `WireRep` -/
 
 /-- Protocol states for the stateful test API. -/
 inductive SessionState where
@@ -324,7 +281,7 @@ inductive SessionState where
   | active (uid : Nat)
   /-- Terminated session. -/
   | closed
-  deriving DecidableEq, Repr
+  deriving DecidableEq, Repr, StateGuards
 
 /-- Vault item carrying owner and item identifiers. -/
 structure OwnedItem where
@@ -334,21 +291,10 @@ structure OwnedItem where
   itemId : Nat
   /-- Display label. -/
   label : String
-  deriving DecidableEq, Repr
-
-instance : HasSchema OwnedItem :=
-  HasSchema.ofRetraction (α := Nat × Nat × String)
-    (fun (it : OwnedItem) ↦ (it.owner, it.itemId, it.label))
-    (fun (o, i, l) ↦ ⟨o, i, l⟩)
-
-instance : LawfulHasSchema OwnedItem :=
-  LawfulHasSchema.ofRetraction (α := Nat × Nat × String)
-    (fun (it : OwnedItem) ↦ (it.owner, it.itemId, it.label))
-    (fun (o, i, l) ↦ ⟨o, i, l⟩)
-    (fun ⟨_, _, _⟩ ↦ rfl)
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
 /-- Active-user endpoint with dependent response refinement `owner = uid ∧ itemId = id`. -/
-def getOwnedEndpoint : Endpoint Nat Nat where
+def getOwnedEndpoint : Endpoint Nat where
   guard := StateGuard.id Nat
   parts := [.lit "vault", Capture "id" Nat]
   method := .get
@@ -373,41 +319,33 @@ def updateActive (_ : SessionState) (uid : Nat) : SessionState :=
   .active uid
 
 /-- Login transition from `.unauth` to `.active uid`. -/
-def loginEp : Endpoint SessionState SessionState :=
-  Transition .post [.lit "login", Capture "uid" Nat] .ok Nat .consume
-    (fun _ uid _ ↦ .active uid) (StateGuard.when (· == .unauth))
+abbrev loginEp : Endpoint SessionState :=
+  "login" :> Capture "uid" Nat :> Post Nat SessionState.unauthGuard
+    |>.consumeWithParams fun _ uid _ ↦ .active uid
 
 /-- Logout transition from `.active _` to `.closed`. -/
-def logoutEp : Endpoint SessionState SessionState :=
-  Transition .post [.lit "logout"] .noContent Unit .consume
-    (fun _ _ _ ↦ .closed) (StateGuard.ofPrism previewActive)
+abbrev logoutEp : Endpoint SessionState :=
+  "logout" :> PostNoContent Unit SessionState.activeGuard
+    |>.consume fun _ _ ↦ .closed
 
 /-- Combined stateful API using `ApiSpec.focus`. -/
-def statefulApi : ApiSpec SessionState SessionState :=
+abbrev statefulApi : ApiSpec SessionState :=
   loginEp :<|>
   (ApiSpec.endpoint getOwnedEndpoint).focus previewActive updateActive :<|>
   logoutEp
 
-theorem getOwnedEndpoint_lawful : getOwnedEndpoint.Lawful :=
-  ⟨⟨trivial, inferInstance, trivial⟩,
-    show LawfulHttpResponseCodec .ok OwnedItem from inferInstance,
-    fun _ _ r ↦ by
-      dsimp [getOwnedEndpoint]
-      rw [dite_eq_left r.property]
-      exact congrArg Except.ok (Subtype.eta r _)⟩
+instance getOwnedEndpoint_lawful : getOwnedEndpoint.Lawful where
+  partsLawful := by dsimp only [getOwnedEndpoint]; infer_instance
+  respCodecLawful := (inferInstance : LawfulHttpResponseCodec .ok OwnedItem)
+  refine_roundtrip _ _ r := by
+    dsimp only [getOwnedEndpoint]
+    rw [dite_eq_left r.property]
+    exact congrArg Except.ok (Subtype.eta r _)
 
-theorem statefulApi_lawful : statefulApi.Lawful :=
-  ⟨Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, inferInstance, trivial⟩,
-    Endpoint.Lawful.focus previewActive updateActive getOwnedEndpoint_lawful,
-    Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, trivial⟩⟩
+theorem statefulApi_lawful : statefulApi.Lawful := inferInstance
 
-theorem statefulApi_wf (s : SessionState) : statefulApi.WellFormedAt s = true := by
-  cases s with
-  | unauth => decide
-  | active _ =>
-    change statefulApi.WellFormedAt (.active 0) = true
-    decide
-  | closed => decide
+theorem statefulApi_wf (s : SessionState) : statefulApi.WellFormedAt s = true :=
+  statefulApi.wellFormedAt_of_globallyWellFormed (by decide) s
 
 theorem stateful_match_roundtrip (s : SessionState)
     (req : statefulApi.toTransitionSpec.Req s) :
@@ -432,17 +370,213 @@ example :
     statefulApi.routeHintIgnoringGuards ⟨.get, ["missing"], [], [], .empty, none⟩ = .notFound := rfl
 
 -- `ApiSpec.toProtocol` via `BorrowStays` composition lemmas.
-theorem statefulApi_borrowStays : statefulApi.BorrowStays := by
-  dsimp only [statefulApi, ApiSpec.BorrowStays, ApiSpec.focus, ApiAlt.combine]
-  exact ⟨(fun _ _ _ _ _ hu ↦ nomatch hu),
-    ⟨Endpoint.BorrowStays.focus previewActive updateActive
-      (fun ps s hp ↦ by cases ps <;> simp_all [previewActive, updateActive])
-      (fun _ _ _ _ _ _ ↦ rfl),
-    (fun _ _ _ _ _ hu ↦ nomatch hu)⟩⟩
+theorem statefulApi_borrowStays : statefulApi.BorrowStays :=
+  @ApiSpec.BorrowStays.instAlt _ _ _ inferInstance
+    (@ApiSpec.BorrowStays.instAlt _ _ _
+      (ApiSpec.BorrowStays.focus previewActive updateActive
+        (fun ps s hp ↦ by cases ps <;> simp_all [previewActive, updateActive])
+        (@ApiSpec.BorrowStays.instEndpoint _ getOwnedEndpoint ⟨fun _ _ _ _ _ _ ↦ rfl⟩))
+      inferInstance)
 
 /-- Compiled core `Protocol` derived from `statefulApi`. -/
 def statefulProtocol : Protocol SessionState :=
   statefulApi.toProtocol .unauth statefulApi_borrowStays
+
+/-! ## Ergonomic dependent verbs (`GetDep`, `PostCreatedDep`, `consumeOnOk`, `guardBorrow`,
+`prefixPart`, `when%`, `prism%`, `StateGuard.or`) -/
+
+/-- Parameterized state machine testing `deriving StateGuards` with type parameters and
+multi-argument constructors. -/
+inductive PolyState (U : Type) where
+  | idle
+  | pending (user : U) (tries : Nat)
+  | authed (user : U)
+  | locked (user : U)
+  deriving DecidableEq, Repr, StateGuards
+
+abbrev anyUserGuard : StateGuard (PolyState Nat) :=
+  PolyState.authedGuard.or PolyState.lockedGuard
+
+abbrev prismUserGuard : StateGuard (PolyState Nat) :=
+  prism% | .authed u | .locked u => u
+
+abbrev idleOrPendingGuard : StateGuard (PolyState Nat) :=
+  when% | .idle | .pending _ _
+
+example : anyUserGuard.check (.locked 7) = some 7 := rfl
+example : prismUserGuard.check (.authed 3) = some 3 := rfl
+example : idleOrPendingGuard.check (PolyState.pending (7 : Nat) 2) = some PUnit.unit := rfl
+example : (StateGuard.eq SessionState.unauth).check .unauth = some PUnit.unit := rfl
+
+/-- Dependent sub-API using `GetDep`, `PostCreatedDep`, `PutDep`, `PatchDep`, `DeleteDep`,
+`WithHeader` + `Option` + `List` `WireRep`, `Capture :> (...)` (`prefixPart`), `consumeOnOk`,
+and `ApiSpec.guardBorrow`, with fully automatic `Lawful` and `BorrowStays`. -/
+abbrev ownedItemListEp : Endpoint Nat :=
+  GetDep (StateGuard.id Nat) (fun uid ↦ List { it : OwnedItem // it.owner = uid })
+
+abbrev ownedItemCreateEp : Endpoint Nat :=
+  ReqBody CreateItem :>
+    PostCreatedDep (StateGuard.id Nat)
+      (fun uid ↦ WithHeader "x-owner" Nat (Except ItemErr { it : OwnedItem // it.owner = uid }))
+
+abbrev ownedItemReadEp : Endpoint Nat :=
+  GetDep (StateGuard.id Nat) (fun uid ↦ Option { it : OwnedItem // it.owner = uid })
+
+abbrev ownedItemUpdateEp : Endpoint Nat :=
+  ReqBody CreateItem :>
+    PutDep (StateGuard.id Nat) (fun uid ↦ Except ItemErr { it : OwnedItem // it.owner = uid })
+
+abbrev ownedItemPatchEp : Endpoint Nat :=
+  ReqBody CreateItem :>
+    PatchDep (StateGuard.id Nat) (fun uid ↦ Except ItemErr { it : OwnedItem // it.owner = uid })
+
+abbrev ownedItemDeleteEp : Endpoint Nat :=
+  DeleteDep (StateGuard.id Nat) (fun uid ↦ Except ItemErr { it : OwnedItem // it.owner = uid })
+
+abbrev itemByIdApi : ApiSpec Nat :=
+  "items" :> (
+    ownedItemListEp :<|>
+    ownedItemCreateEp :<|>
+    Capture "id" Nat :> (
+      ownedItemReadEp :<|> ownedItemUpdateEp :<|> ownedItemPatchEp :<|> ownedItemDeleteEp)
+  )
+
+abbrev beginAuthEp : Endpoint (PolyState Nat) :=
+  "auth" :> "begin" :> Post (Except ItemErr Nat) PolyState.idleGuard
+    |>.consumeOnOk fun _ uid ↦ .pending uid 3
+
+abbrev completeAuthEp : Endpoint (PolyState Nat) :=
+  "auth" :> "complete" :> Post (Except ItemErr Unit) PolyState.pendingGuard
+    |>.consume fun (uid, n) resp ↦
+      match resp with
+      | .ok () => .authed uid
+      | .error _ => if n ≤ 1 then .idle else .pending uid (n - 1)
+
+abbrev stepUpDepEp : Endpoint (PolyState Nat) :=
+  "auth" :> "promote" :>
+    PostDep PolyState.authedGuard (fun uid ↦ Except ItemErr { it : OwnedItem // it.owner = uid })
+    |>.consumeOnOk fun uid _ ↦ .locked uid
+
+abbrev ergonomicApi : ApiSpec (PolyState Nat) :=
+  beginAuthEp :<|>
+  completeAuthEp :<|>
+  stepUpDepEp :<|>
+  ApiSpec.guardBorrow PolyState.authedGuard itemByIdApi
+
+-- Fully automatic `Lawful`, `BorrowStays`, `WellFormedAt`, and `toProtocol`!
+example : ergonomicApi.Lawful := by api_lawful
+example : ergonomicApi.BorrowStays := by api_borrow_stays
+example : ∀ s, ergonomicApi.WellFormedAt s = true :=
+  ergonomicApi.wellFormedAt_of_globallyWellFormed (by decide)
+def ergonomicProto : Protocol (PolyState Nat) :=
+  ergonomicApi.toProtocol .idle
+
+-- Instantiate `ergonomicApi.ServerT Id` and verify request matching & response encoding.
+def itemByIdHandlers : (ApiSpec.guardBorrow PolyState.authedGuard itemByIdApi).ServerT Id :=
+  ⟨fun uid ↦ [⟨⟨uid, 1, "a"⟩, rfl⟩],
+   fun uid body ↦ ⟨uid, .ok ⟨⟨uid, 2, body.title⟩, rfl⟩⟩,
+   fun uid id ↦ some ⟨⟨uid, id, "got"⟩, rfl⟩,
+   fun uid id body ↦ .ok ⟨⟨uid, id, body.title⟩, rfl⟩,
+   fun uid id body ↦ .ok ⟨⟨uid, id, body.title⟩, rfl⟩,
+   fun uid id ↦ .ok ⟨⟨uid, id, "del"⟩, rfl⟩⟩
+
+def ergonomicHandlers : ergonomicApi.ServerT Id :=
+  (.ok 7 : beginAuthEp.HandlerT Id) :<|>
+  (fun (_ : Nat × Nat) ↦ (.ok () : Id (Except ItemErr Unit))) :<|>
+  (fun (uid : Nat) ↦ (.ok ⟨⟨uid, 1, "key"⟩, rfl⟩ : Id _)) :<|>
+  itemByIdHandlers
+
+example :
+    match ergonomicApi.matchRequestAt (.authed 7)
+        ⟨.get, ["items", "42"], [], [], .empty, none⟩ with
+    | .ok _ => true
+    | _ => false := rfl
+
+-- Regression tests for `deriving StateGuards`, `when%`, `prism%`, `StateGuard.or`,
+-- and `Lawful`/`BorrowStays` synthesis on `def`-bound and `focus`-ed endpoints.
+
+private inductive PrivateState where
+  | a
+  | b (x : Nat)
+  deriving StateGuards
+
+example : PrivateState.aGuard.check .a = some PUnit.unit := rfl
+example : PrivateState.bGuard.check (.b 5) = some 5 := rfl
+
+inductive EmptyState where
+  deriving StateGuards
+
+inductive SingleState where
+  | only (n : Nat)
+  deriving StateGuards
+
+example : SingleState.onlyGuard.check (.only 9) = some 9 := rfl
+
+inductive DepParamState (n : Nat) (h : n > 0) where
+  | ready (k : Fin n)
+  deriving StateGuards
+
+example : (DepParamState.readyGuard (n := 2) (h := by omega)).check
+    (.ready ⟨1, by omega⟩) = some ⟨1, by omega⟩ := rfl
+
+inductive ImplicitFieldState where
+  | tagged {tag : Nat} [Inhabited Nat] (val : String)
+  deriving StateGuards
+
+example : ImplicitFieldState.taggedGuard.check (@ImplicitFieldState.tagged 1 _ "ok") =
+    some "ok" := rfl
+
+-- `when%` and `prism%`: exhaustive, wildcard, multi-arm, and nested inside outer `match`.
+abbrev exhaustiveWhen : StateGuard SessionState :=
+  when% | .unauth | .active _ | .closed
+
+abbrev wildcardPrism : StateGuard SessionState :=
+  prism%
+  | .active u => u
+  | _ => 0
+
+def guardInOuterMatch (flag : Bool) : StateGuard SessionState :=
+  match flag with
+  | true => when% | .unauth
+  | false =>
+    let _ : StateGuard SessionState := prism% | .active u => u | .unauth => 0 | .closed => 0
+    StateGuard.any _
+
+example : exhaustiveWhen.check .closed = some PUnit.unit := rfl
+example : wildcardPrism.check .unauth = some 0 := rfl
+example : (guardInOuterMatch true).check .unauth = some PUnit.unit := rfl
+
+-- `StateGuard.or` combining `.pred` and `.prism PUnit` preserves `.pred` (no extra `PUnit` arg).
+inductive MixState where
+  | a
+  | b (u : PUnit)
+  deriving StateGuards
+
+abbrev mixPredOrPrism : StateGuard MixState :=
+  MixState.aGuard.or MixState.bGuard
+
+example : ("x" :> Get Nat mixPredOrPrism).HandlerT Id = Id Nat := rfl
+
+-- `Lawful` and `BorrowStays` synthesize on wrapped `def`-bound & `focus`-ed endpoints,
+-- including focusing `.consume` sub-APIs with a non-constant `update`.
+instance getOwnedEndpoint_borrowStays : getOwnedEndpoint.BorrowStays where
+  stay _ _ _ _ _ _ := rfl
+
+example : ("v1" :> getOwnedEndpoint).Lawful := inferInstance
+example : ("v1" :> getOwnedEndpoint).BorrowStays := inferInstance
+example : (Capture "k" Nat :> getOwnedEndpoint).Lawful := inferInstance
+example : (Capture "k" Nat :> getOwnedEndpoint).BorrowStays := inferInstance
+example : (getOwnedEndpoint.withSummary "read").Lawful := inferInstance
+example : (getOwnedEndpoint.withSummary "read").BorrowStays := inferInstance
+example : (getOwnedEndpoint.consumeWithParams fun uid _ _ ↦ uid).Lawful := inferInstance
+example : ("v1" :> getOwnedEndpoint.focus previewActive updateActive).Lawful := inferInstance
+
+abbrev innerConsumeEp : Endpoint Nat :=
+  "bump" :> Post Nat (StateGuard.id Nat) |>.consume fun uid _ ↦ uid + 1
+
+example : (innerConsumeEp.focus previewActive updateActive).BorrowStays := inferInstance
+example : ((ApiSpec.endpoint innerConsumeEp).focus previewActive updateActive).BorrowStays :=
+  inferInstance
 
 -- State-aware well-formedness: the same `(GET, /status)` route can be reused across
 -- disjoint states (`GloballyWellFormed = false`, yet `∀ s, WellFormedAt s = true`).

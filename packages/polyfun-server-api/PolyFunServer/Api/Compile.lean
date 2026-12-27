@@ -66,13 +66,17 @@ theorem borrowStays_toTransitionSpec {S : Type} :
         api.toTransitionSpec.usage s r = .borrow →
         api.toTransitionSpec.next s r resp = s
   | .empty, _, _, e, _, _ => nomatch e
-  | .endpoint _, hb, s, ⟨⟨c, hc⟩, p⟩, resp, hu => hb s c hc p resp hu
-  | .alt l _, ⟨hl, _⟩, s, .inl r, resp, hu => borrowStays_toTransitionSpec l hl s r resp hu
-  | .alt _ r, ⟨_, hr⟩, s, .inr req, resp, hu => borrowStays_toTransitionSpec r hr s req resp hu
+  | .endpoint _, hb, s, ⟨⟨c, hc⟩, p⟩, resp, hu =>
+    (ApiSpec.BorrowStays.ofEndpoint hb).stay s c hc p resp hu
+  | .alt l _, hb, s, .inl r, resp, hu =>
+    borrowStays_toTransitionSpec l (ApiSpec.BorrowStays.left hb) s r resp hu
+  | .alt _ r, hb, s, .inr req, resp, hu =>
+    borrowStays_toTransitionSpec r (ApiSpec.BorrowStays.right hb) s req resp hu
 
 /-- Package an endomorphic `ApiSpec S S` with an initial state `init` and a proof that
 every `.borrow` endpoint preserves state into a `PolyFunServer.Core.Protocol S`. -/
-def toProtocol {S : Type} (api : ApiSpec S S) (init : S) (hb : api.BorrowStays) :
+def toProtocol {S : Type} (api : ApiSpec S S) (init : S)
+    (hb : api.BorrowStays := by api_borrow_stays) :
     Protocol.{0, 0, 0} S where
   toTransitionSpec := api.toTransitionSpec
   init := init

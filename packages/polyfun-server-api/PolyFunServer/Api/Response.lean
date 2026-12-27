@@ -234,4 +234,111 @@ instance instPreservesStatusWithHeader (status : Std.Http.Status)
     PreservesStatus status (WithHeader name α resp) where
   status_eq w := ps.status_eq w.body
 
+/-! ## Wire representation erasure and refinement (`WireRep`) -/
+
+/-- Relates a refined domain response type `Refined` (such as a dependent subtype
+`{ x : α // P x }` or `Except E { x : α // P x }`) to its static wire type `Raw`,
+allowing dependent endpoints to infer `RawResp`, `encodeResp`, and `decodeResp`
+automatically.
+
+Note: the low-priority `instWireRepId` fallback matches any type with `Raw = Refined`, so
+forgetting a `[DecidablePred P]` instance on a subtype falls back to `Raw = { x // P x }`
+and surfaces a missing `HttpResponseCodec` error for the subtype. -/
+class WireRep (Refined : Type) (Raw : outParam Type) where
+  /-- Erase a refined value to its static wire type. -/
+  toRaw : Refined → Raw
+  /-- Validate and reconstruct a refined value from a decoded wire value. -/
+  ofRaw : Raw → Except DecodeError Refined
+
+/-- Lawfulness witness that `ofRaw ∘ toRaw = .ok`. -/
+class LawfulWireRep (Refined : Type) {Raw : Type} [inst : WireRep Refined Raw] : Prop where
+  /-- Reconstructing an erased value always recovers the original refined value. -/
+  ofRaw_toRaw : ∀ r : Refined, inst.ofRaw (inst.toRaw r) = .ok r
+
+attribute [simp] LawfulWireRep.ofRaw_toRaw
+
+/-- Low-priority identity wire representation for unrefined response types. -/
+instance (priority := low) instWireRepId (α : Type) : WireRep α α where
+  toRaw a := a
+  ofRaw a := .ok a
+
+instance (priority := low) instLawfulWireRepId (α : Type) : LawfulWireRep α where
+  ofRaw_toRaw _ := rfl
+
+/-- Wire representation for any decidable subtype `{ x : α // P x }`, composing with
+an inner `WireRep α Raw`. -/
+instance instWireRepSubtype {α Raw : Type} (P : α → Prop) [DecidablePred P]
+    [inner : WireRep α Raw] : WireRep { x : α // P x } Raw where
+  toRaw x := inner.toRaw x.val
+  ofRaw raw := do
+    let a ← inner.ofRaw raw
+    if h : P a then
+      pure ⟨a, h⟩
+    else
+      .error (.parseError "refinement" "predicate not satisfied")
+
+instance instLawfulWireRepSubtype {α Raw : Type} (P : α → Prop) [DecidablePred P]
+    [inner : WireRep α Raw] [LawfulWireRep α] : LawfulWireRep { x : α // P x } where
+  ofRaw_toRaw x := by
+    simp [WireRep.toRaw, WireRep.ofRaw, x.property, bind, Except.bind, pure, Except.pure]
+
+/-- Wire representation lifting a refined payload through `Option ·`. -/
+instance instWireRepOption {Refined Raw : Type} [inner : WireRep Refined Raw] :
+    WireRep (Option Refined) (Option Raw) where
+  toRaw o := o.map inner.toRaw
+  ofRaw
+    | none => .ok none
+    | some raw => (inner.ofRaw raw).map some
+
+instance instLawfulWireRepOption {Refined Raw : Type} [inner : WireRep Refined Raw]
+    [LawfulWireRep Refined] : LawfulWireRep (Option Refined) where
+  ofRaw_toRaw
+    | none => rfl
+    | some r => by simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+
+/-- Wire representation lifting a refined element type through `List ·`. -/
+instance instWireRepList {Refined Raw : Type} [inner : WireRep Refined Raw] :
+    WireRep (List Refined) (List Raw) where
+  toRaw xs := xs.map inner.toRaw
+  ofRaw xs := xs.mapM inner.ofRaw
+
+instance instLawfulWireRepList {Refined Raw : Type} [inner : WireRep Refined Raw]
+    [LawfulWireRep Refined] : LawfulWireRep (List Refined) where
+  ofRaw_toRaw xs := by
+    induction xs with
+    | nil => rfl
+    | cons x rest ih =>
+      simp only [WireRep.toRaw, WireRep.ofRaw, List.map_cons, List.mapM_cons] at ih ⊢
+      simp [ih, bind, Except.bind, pure, Except.pure]
+
+/-- Wire representation lifting a refined success payload through `Except E ·`. -/
+instance instWireRepExcept {E Refined Raw : Type}
+    [inner : WireRep Refined Raw] : WireRep (Except E Refined) (Except E Raw) where
+  toRaw
+    | .error e => .error e
+    | .ok r => .ok (inner.toRaw r)
+  ofRaw
+    | .error e => .ok (.error e)
+    | .ok raw => (inner.ofRaw raw).map .ok
+
+instance instLawfulWireRepExcept {E Refined Raw : Type}
+    [inner : WireRep Refined Raw] [LawfulWireRep Refined] :
+    LawfulWireRep (Except E Refined) where
+  ofRaw_toRaw
+    | .error _ => rfl
+    | .ok r => by simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+
+/-- Wire representation lifting a refined body through `WithHeader name α ·`. -/
+instance instWireRepWithHeader {name : String} {α Refined Raw : Type}
+    [HasAtom α] [inner : WireRep Refined Raw] :
+    WireRep (WithHeader name α Refined) (WithHeader name α Raw) where
+  toRaw w := ⟨w.headerVal, inner.toRaw w.body⟩
+  ofRaw w := (inner.ofRaw w.body).map (WithHeader.mk w.headerVal)
+
+instance instLawfulWireRepWithHeader {name : String} {α Refined Raw : Type}
+    [HasAtom α] [inner : WireRep Refined Raw] [LawfulWireRep Refined] :
+    LawfulWireRep (WithHeader name α Refined) where
+  ofRaw_toRaw w := by
+    simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+
 end PolyFunServer.Api
