@@ -12,6 +12,7 @@ public import PolyFunServer.Api.Introspect
 public import PolyFunServer.Api.Group
 public import PolyFunServer.Api.Route
 public import PolyFunServer.Api.Middleware
+public import PolyFunServer.Api.TrieRouter
 public import PolyFunServer.Api.Soundness
 public import PolyFunServer.Api.Derive
 

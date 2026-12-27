@@ -266,7 +266,7 @@ def orElse {α : Type} : MatchResult α → MatchResult α → MatchResult α
   | .badRequest d, _ => .badRequest d
   | _, .badRequest d => .badRequest d
   | .methodNotAllowed m₁, .methodNotAllowed m₂ =>
-    .methodNotAllowed (m₁ ++ m₂).eraseDups
+    .methodNotAllowed ((m₁ ++ m₂).eraseDupsBy (fun a b ↦ decide (a = b)))
   | .methodNotAllowed m, .notFound => .methodNotAllowed m
   | .notFound, .methodNotAllowed m => .methodNotAllowed m
   | .notFound, .notFound => .notFound
