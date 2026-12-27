@@ -1,0 +1,90 @@
+module
+
+public import PolyFunServer.Core
+public import PolyFunServer.Schema
+
+/-!
+# Session tokens and the effects of a stateless server
+
+A stateless server keeps no per-client session state: each client holds a token attesting to
+its current protocol state. Everything the server still needs to *remember* or *ask* is an
+effect, so that it can be implemented by an in-memory store in tests, by a database or a
+signing service in production, and by an adversary in security proofs.
+
+## Main definitions
+
+* `TokenClaims S Id Time`: what a token attests to: a protocol state, a revocation identifier,
+  and an optional expiry time.
+* `NullifierE Id Time`: the atomic test-and-set store of spent revocation identifiers.
+* `IssueE`, `VerifyE`, `TokenE`: minting tokens for claims (the backend picks the identifier)
+  and verifying tokens. Verification is an effect, not a pure function, so that an ideal world
+  can answer it symbolically (only minted claims verify).
+* `Infra`: all infrastructure effects of the compiled server, `ClockE + (NullifierE + TokenE)`.
+-/
+
+@[expose] public section
+
+namespace PolyFunServer.Auth
+
+open PFunctor PolyFunServer.Core PolyFunServer.Schema
+
+/-- What a session token attests to. -/
+structure TokenClaims (S Id Time : Type) where
+  /-- The protocol state the holder has reached. -/
+  state : S
+  /-- The revocation identifier: spending the token on a linear transition burns it. -/
+  id : Id
+  /-- The time at which the token stops being accepted, if any. -/
+  exp : Option Time
+
+namespace TokenClaims
+
+variable {S Id Time : Type}
+
+/-- Whether the claims have expired at time `now`: their expiry time is at or before `now`. -/
+def expired [LE Time] [DecidableRel (α := Time) (· ≤ ·)] (c : TokenClaims S Id Time)
+    (now : Time) : Bool :=
+  c.exp.any fun e ↦ decide (e ≤ now)
+
+/-- Claims as a triple, for serialization. -/
+def toTriple (c : TokenClaims S Id Time) : S × Id × Option Time := (c.state, c.id, c.exp)
+
+/-- Claims from a triple. -/
+def ofTriple (t : S × Id × Option Time) : TokenClaims S Id Time := ⟨t.1, t.2.1, t.2.2⟩
+
+instance [HasSchema S] [HasSchema Id] [HasSchema Time] : HasSchema (TokenClaims S Id Time) :=
+  HasSchema.ofRetraction toTriple ofTriple
+
+instance [HasSchema S] [LawfulHasSchema S] [HasSchema Id] [LawfulHasSchema Id] [HasSchema Time]
+    [LawfulHasSchema Time] : LawfulHasSchema (TokenClaims S Id Time) :=
+  LawfulHasSchema.ofRetraction toTriple ofTriple fun _ ↦ rfl
+
+end TokenClaims
+
+/-- The nullifier store. `burn (id, exp)` atomically marks `id` as spent and answers whether it
+was fresh, that is, not spent before. The expiry time lets an implementation forget `id` once
+any token carrying it has expired. -/
+abbrev NullifierE (Id Time : Type) : PFunctor.{0, 0} where
+  A := Id × Option Time
+  B _ := Bool
+
+/-- Minting tokens: `issue (s, exp)` returns a token for claims with state `s`, expiry `exp`,
+and a fresh revocation identifier chosen by the backend. -/
+abbrev IssueE (S Time Tok : Type) : PFunctor.{0, 0} where
+  A := S × Option Time
+  B _ := Tok
+
+/-- Verifying tokens: `verify tok` returns the claims `tok` attests to, or why it is rejected. -/
+abbrev VerifyE (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} where
+  A := Tok
+  B _ := Except TokErr (TokenClaims S Id Time)
+
+/-- The token service: minting and verification. -/
+abbrev TokenE (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=
+  IssueE S Time Tok + VerifyE S Id Time Tok TokErr
+
+/-- All infrastructure effects of the compiled stateless server. -/
+abbrev Infra (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=
+  ClockE Time + (NullifierE Id Time + TokenE S Id Time Tok TokErr)
+
+end PolyFunServer.Auth

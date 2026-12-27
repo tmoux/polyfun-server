@@ -3,11 +3,18 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-echo "==> Building, testing, and linting polyfun-server-core"
-(
-  cd "$REPO_ROOT/packages/polyfun-server-core"
-  lake build
-  lake test
-  lake lint
-)
+for pkg in \
+  polyfun-server-core \
+  polyfun-server-seal \
+  polyfun-server-auth \
+  polyfun-server-throttle; do
+  echo "==> Building, testing, and linting $pkg"
+  (
+    cd "$REPO_ROOT/packages/$pkg"
+    lake build
+    lake test
+    lake lint
+  )
+done
+
 echo "==> All checks passed."

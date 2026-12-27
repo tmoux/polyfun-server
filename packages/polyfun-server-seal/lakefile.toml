@@ -1,0 +1,27 @@
+name = "polyfun-server-seal"
+defaultTargets = ["PolyFunServerSeal"]
+packagesDir = "../../.lake/packages"
+testDriver = "PolyFunServerSealTest"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["PolyFunServerSeal"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "polyfun-server-core"
+path = "../polyfun-server-core"
+
+[[lean_lib]]
+name = "PolyFunServerSeal"
+roots = ["PolyFunServerSeal"]
+globs = ["PolyFunServerSeal", "PolyFunServerSeal.+"]
+
+[[lean_lib]]
+name = "PolyFunServerSealTest"
+globs = ["PolyFunServerSealTest.+"]

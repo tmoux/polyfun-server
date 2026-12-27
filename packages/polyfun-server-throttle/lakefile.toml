@@ -1,0 +1,27 @@
+name = "polyfun-server-throttle"
+defaultTargets = ["PolyFunServerThrottle"]
+packagesDir = "../../.lake/packages"
+testDriver = "PolyFunServerThrottleTest"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["PolyFunServerThrottle"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "polyfun-server-core"
+path = "../polyfun-server-core"
+
+[[lean_lib]]
+name = "PolyFunServerThrottle"
+roots = ["PolyFunServerThrottle"]
+globs = ["PolyFunServerThrottle", "PolyFunServerThrottle.+"]
+
+[[lean_lib]]
+name = "PolyFunServerThrottleTest"
+globs = ["PolyFunServerThrottleTest.+"]
