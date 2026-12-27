@@ -5,6 +5,7 @@ public import PolyFunServer.Schema.Schema
 public import PolyFunServer.Schema.UrlCodec
 public import PolyFunServer.Schema.JsonCodec
 public import PolyFunServer.Schema.Classes
+public import PolyFunServer.Schema.Derive
 public import PolyFunServer.Schema.Soundness
 
 /-!
