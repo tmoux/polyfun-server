@@ -2,6 +2,7 @@ import Biscuit
 import BiscuitExtern
 import PolyFunServer.Seal
 import PolyFunServer.Auth.Http
+import PolyFunServer.Biscuit.HttpFacts
 
 /-!
 # Biscuit token backend and key-ring rotation
@@ -330,13 +331,15 @@ def attenuateBiscuit {m : Type → Type} [Monad m]
   | .ok tok' => pure (.ok ⟨tok'.toBytes⟩)
   | .error e => pure (.error (.biscuit e))
 
-/-- Verify a `BiscuitToken` using only public keys: resolve `rootKeyId`, verify the full
-cryptographic signature chain, evaluate the Datalog authorizer (including all attenuation-block
-checks), extract the unique well-formed claims fact strictly from authority block 0, and decode
-via `codec`. -/
-def verifyBiscuit {m : Type → Type} [Monad m] {C : Type} {E : Type u}
+/-- Verify a `BiscuitToken` using only public keys, injecting structured `extraFacts` (such as
+per-request HTTP and `ApiSpec` route facts) into the Datalog `Authorizer` before evaluation.
+Validates the full cryptographic signature chain, all attenuation-block checks, and the authorizer
+policy, then extracts the unique well-formed claims fact strictly from authority block 0 and
+decodes via `codec`. -/
+def verifyBiscuitWithFacts {m : Type → Type} [Monad m] {C : Type} {E : Type u}
     (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
-    (codec : ByteCodec C E) (tok : BiscuitToken) : Except (BiscuitError E) C := do
+    (codec : ByteCodec C E) (tok : BiscuitToken) (extraFacts : List DatalogFact := []) :
+    Except (BiscuitError E) C := do
   let raw ← match decodeRawToken tok.bytes cfg.decodeLimits with
     | .ok r => pure r
     | .error e => throw (.biscuit (.decode e))
@@ -353,11 +356,79 @@ def verifyBiscuit {m : Type → Type} [Monad m] {C : Type} {E : Type u}
   let auth ← match auth.addCode cfg.authorizerCode cfg.authorizerParams with
     | .ok a => pure a
     | .error e => throw (.biscuit e)
+  let auth := addDatalogFacts auth extraFacts
   match auth.authorize with
   | .deny reason => throw (.biscuit reason)
   | .allow _ =>
     let claimsBytes ← extractAuthorityClaims parsed cfg.claimsPredicate
     (codec.decode claimsBytes).mapError .badPayload
+
+/-- Verify a `BiscuitToken` using only public keys: resolve `rootKeyId`, verify the full
+cryptographic signature chain, evaluate the Datalog authorizer (including all attenuation-block
+checks), extract the unique well-formed claims fact strictly from authority block 0, and decode
+via `codec`. -/
+def verifyBiscuit {m : Type → Type} [Monad m] {C : Type} {E : Type u}
+    (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
+    (codec : ByteCodec C E) (tok : BiscuitToken) : Except (BiscuitError E) C :=
+  verifyBiscuitWithFacts suite kr cfg codec tok []
+
+/-- Raw identity `ByteCodec` used by `biscuitRequestPolicyMiddleware` when checking Datalog
+attenuation policies prior to state-typed claim decoding inside `Auth.compile`. -/
+private def rawClaimsCodec : ByteCodec ByteArray Unit where
+  encode bs := bs
+  decode bs := .ok bs
+
+/-- Enforce Biscuit Datalog authorization (including offline client attenuation blocks) against
+live per-request HTTP facts (`httpRequestFacts`), matched `ApiSpec` route facts (`apiRouteFacts`),
+and optional application `extraFacts` **before** delegating to `inner` (so unauthorized attenuated
+tokens never burn nullifiers in `Auth.compile`).
+
+`extraFacts` shares authorizer provenance with built-in facts and must not reuse reserved
+predicate names (`http_method`, `http_path`, `http_segment`, `operation`, `route_template`,
+`route_param`, `resource_id`).
+
+Requests without an `Authorization` header pass straight through to `inner`. On allow, the
+original `req` (with `Authorization` intact) is forwarded so downstream `bearerServerMiddleware`
+can decode claims (which verifies the token header again). Malformed headers or invalid token
+signatures return `401 Unauthorized` (`x-auth-error: bad_token`); Datalog policy or attenuation
+denials return `403 Forbidden` (`x-auth-error: forbidden`); Datalog runtime/config errors return
+`500 Internal Server Error` (`x-auth-error: policy_error`). -/
+@[simps]
+def biscuitRequestPolicyMiddleware {S : Type} (api : PolyFunServer.Api.ApiSpec S S)
+    (kr : BiscuitPublicKeyRing) (cfg : BiscuitConfig := {})
+    (bearerCfg : BearerConfig := {})
+    (extraFacts : PolyFunServer.Api.HttpRequest PolyFunServer.Api.HttpBody → List DatalogFact :=
+      fun _ ↦ [])
+    (maxSegments : Nat := defaultMaxHttpSegments)
+    (suite : SignatureSuite IO := BiscuitExtern.suite)
+    (inner : Handler IO (PolyFunServer.Api.HttpWire PolyFunServer.Api.HttpBody)) :
+    Handler IO (PolyFunServer.Api.HttpWire PolyFunServer.Api.HttpBody) where
+  toFun req := do
+    match parseBearerRequest bearerCfg TokenTextCodec.biscuitToken req with
+    | .error msg =>
+      pure (tagAuthErrorHeader bearerCfg "bad_token"
+        (PolyFunServer.Api.HttpError.unauthorized msg))
+    | .ok ⟨none, _⟩ => inner req
+    | .ok ⟨some tok, _⟩ =>
+      let facts := httpRequestFacts req maxSegments ++ apiRouteFacts api req ++ extraFacts req
+      match verifyBiscuitWithFacts suite kr cfg rawClaimsCodec tok facts with
+      | .ok _ => inner req
+      | .error (.biscuit (.unauthorized _ _))
+      | .error (.biscuit (.noMatchingPolicy _)) =>
+        pure (tagAuthErrorHeader bearerCfg "forbidden"
+          (PolyFunServer.Api.HttpError.forbidden "token policy denied request"))
+      | .error (.biscuit (.datalog _))
+      | .error (.biscuit (.parse _))
+      | .error (.biscuit (.invalidPolicy _ _))
+      | .error (.biscuit .invalidAuthorizerScope) =>
+        pure (tagAuthErrorHeader bearerCfg "policy_error"
+          (PolyFunServer.Api.HttpError.internalServerError "token policy evaluation failed"))
+      | .error (.unknownRootKey _) =>
+        pure (tagAuthErrorHeader bearerCfg "bad_token"
+          (PolyFunServer.Api.HttpError.unauthorized "unknown token root key"))
+      | .error _ =>
+        pure (tagAuthErrorHeader bearerCfg "bad_token"
+          (PolyFunServer.Api.HttpError.unauthorized "invalid session token"))
 
 /-- Test-only adapter exposing a pure deterministic `SignatureSuite Id` as a
 `PolyFunServer.Seal.Sealer`.

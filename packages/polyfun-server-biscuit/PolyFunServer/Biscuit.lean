@@ -1,3 +1,4 @@
+import PolyFunServer.Biscuit.HttpFacts
 import PolyFunServer.Biscuit.Sealer
 
 /-!

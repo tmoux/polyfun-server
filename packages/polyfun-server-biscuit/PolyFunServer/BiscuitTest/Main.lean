@@ -16,9 +16,14 @@ Exercises `PolyFunServer.Biscuit` with real cryptographic Ed25519 signatures via
    `claimsPredicate`, `{claims}` leakage in `extraAuthorityCode`, `decodeLimits` size cap,
    `badPayload`, and sealed tokens with `allowSealed := false` / `attenuateBiscuit`.
 8. `biscuitIssueHandler` + `biscuitVerifyHandler` (public-key-only) round-trip.
+9. Per-request HTTP and `ApiSpec` route facts with offline attenuation, unauthenticated
+   pass-through, duplicate `Authorization` rejection, injection resistance, and
+   `extractEndpointCaptures` soundness.
 -/
 
 open PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Biscuit
+open PolyFunServer.Api
+open scoped PolyFunServer.Api.Notation
 
 private structure TestClaims where
   user : String
@@ -35,6 +40,84 @@ private def genEd25519 : IO Biscuit.Crypto.KeyPair := do
   match ← BiscuitExtern.suite.keygen .ed25519 with
   | .ok kp => pure kp
   | .error _ => throw (IO.userError "FAIL: Ed25519 keygen failed")
+
+private def runHttpPolicyTests (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
+    (tok1 : BiscuitToken) : IO Unit := do
+  let epGet : Endpoint Unit :=
+    "vault" :> QueryParam "v" Nat :> "entries" :> Capture "id" String :> Get PlainText
+  let epDel : Endpoint Unit :=
+    "vault" :> "entries" :> Capture "id" String :> DeleteNoContent
+  let vaultApi : ApiSpec Unit Unit := epGet :<|> epDel
+  let innerCalls ← IO.mkRef 0
+  let innerHandler : PFunctor.Handler IO (HttpWire HttpBody) :=
+    ⟨fun _ ↦ do
+      innerCalls.modify (· + 1)
+      pure ⟨.ok, [], .empty⟩⟩
+  let policyHandler :=
+    biscuitRequestPolicyMiddleware vaultApi pk2 cfg (inner := innerHandler)
+  -- Unauthenticated request passes straight through.
+  let rAnon ← policyHandler ⟨.get, ["vault", "entries", "42"], [], [], .empty, none⟩
+  expect "unauthenticated request passes through"
+    (rAnon.status.toCode == 200 && (← innerCalls.get) == 1)
+  let readOnlyTok ← match ← attenuateBiscuit BiscuitExtern.suite pk2 cfg tok1
+      "check if operation(\"read\");" with
+    | .ok t => pure t
+    | .error _ => throw (IO.userError "FAIL: readOnly attenuation failed")
+  -- Duplicate Authorization header rejected with 401 bad_token.
+  let rDup ← policyHandler
+    ⟨.get, ["vault", "entries", "42"], [],
+      [("authorization", "Bearer " ++ readOnlyTok.toText),
+       ("Authorization", "Bearer " ++ readOnlyTok.toText)], .empty, none⟩
+  expect "duplicate Authorization header rejected (401)"
+    (rDup.status.toCode == 401 && lookupHeader rDup.headers "x-auth-error" == some "bad_token" &&
+      (← innerCalls.get) == 1)
+  let rGet ← policyHandler
+    ⟨.get, ["vault", "entries", "42"], [],
+      [("authorization", "Bearer " ++ readOnlyTok.toText)], .empty, none⟩
+  expect "read-only attenuated token allows GET /vault/entries/42"
+    (rGet.status.toCode == 200 && (← innerCalls.get) == 2)
+  let rDel ← policyHandler
+    ⟨.delete, ["vault", "entries", "42"], [],
+      [("authorization", "Bearer " ++ readOnlyTok.toText)], .empty, none⟩
+  expect "read-only attenuated token denies DELETE without calling inner"
+    (rDel.status.toCode == 403 &&
+      lookupHeader rDel.headers "x-auth-error" == some "forbidden" &&
+      (← innerCalls.get) == 2)
+  let scopedTok ← match ← attenuateBiscuit BiscuitExtern.suite pk2 cfg tok1
+      "check if route_template(\"/vault/entries/:id\"); check if resource_id(\"42\");" with
+    | .ok t => pure t
+    | .error _ => throw (IO.userError "FAIL: resource-scoped attenuation failed")
+  let rScopedOk ← policyHandler
+    ⟨.get, ["vault", "entries", "42"], [],
+      [("authorization", "Bearer " ++ scopedTok.toText)], .empty, none⟩
+  let rScopedDeny ← policyHandler
+    ⟨.get, ["vault", "entries", "99"], [],
+      [("authorization", "Bearer " ++ scopedTok.toText)], .empty, none⟩
+  expect "resource-scoped token allows id=42 (with interleaved QueryParam)"
+    (rScopedOk.status.toCode == 200 && (← innerCalls.get) == 3)
+  expect "resource-scoped token denies id=99 without calling inner"
+    (rScopedDeny.status.toCode == 403 &&
+      lookupHeader rScopedDeny.headers "x-auth-error" == some "forbidden" &&
+      (← innerCalls.get) == 3)
+  -- Injection attempt in URL segment is stored literally as Term.string and never bypasses policy
+  let rInject ← policyHandler
+    ⟨.get, ["vault", "entries", "\"); allow if true; //"], [],
+      [("authorization", "Bearer " ++ scopedTok.toText)], .empty, none⟩
+  expect "Datalog injection payload in URL segment denied safely"
+    (rInject.status.toCode == 403 &&
+      lookupHeader rInject.headers "x-auth-error" == some "forbidden" &&
+      (← innerCalls.get) == 3)
+  -- Standalone `extractEndpointCaptures` rejects mismatched literals and short paths.
+  expect "extractEndpointCaptures rejects mismatched literal"
+    (extractEndpointCaptures [.lit "a", Capture "id" String] ["b", "1"] == none)
+  expect "extractEndpointCaptures rejects short path"
+    (extractEndpointCaptures [.lit "a", Capture "id" String, CaptureAll "rest" String] ["a"] ==
+      none)
+  -- `httpRequestFacts` bounds `http_segment` emission by `maxSegments`.
+  let longReq : HttpRequest HttpBody :=
+    ⟨.get, List.replicate 100 "seg", [], [], .empty, none⟩
+  let segCount := (httpRequestFacts longReq 10).filter (·.predicate == "http_segment") |>.length
+  expect "httpRequestFacts respects maxSegments cap" (segCount == 10)
 
 /-- Run all live Biscuit backend integration tests. -/
 def main : IO UInt32 := do
@@ -203,5 +286,7 @@ def main : IO UInt32 := do
     (match verified with
      | .ok c => c.state == "active" && c.id == 7 && c.exp == some 12345
      | .error _ => false)
+  -- 9. Per-request HTTP and ApiSpec route facts with offline attenuation
+  runHttpPolicyTests pk2 cfg tok1
   IO.println "All PolyFunServer.Biscuit live Ed25519 tests passed!"
   return 0
