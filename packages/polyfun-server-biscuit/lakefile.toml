@@ -27,10 +27,10 @@ path = "../polyfun-server-seal"
 name = "polyfun-server-auth"
 path = "../polyfun-server-auth"
 
-# Local path until the Lean 4.37.0 upgrade in biscuit-lean is published upstream.
 [[require]]
 name = "biscuit"
-path = "/home/tmou/Github/biscuit-lean"
+git = "https://github.com/tmoux/biscuit-lean"
+rev = "745d254fda1fb65e52b7a13f36a6338598adac2e"
 
 [[lean_lib]]
 name = "PolyFunServer.Biscuit"
