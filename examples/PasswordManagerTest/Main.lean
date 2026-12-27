@@ -6,7 +6,9 @@ import PasswordManager
 Runs real HTTP/1.1 servers bound to `127.0.0.1:0` backed by a temporary SQLite database file,
 verifying:
 1. Public `/health`, `/register` (duplicate `409 Conflict`, NUL/control-char/empty validation).
-2. Unauthenticated `401` + `WWW-Authenticate: Bearer` and tampered HMAC token rejection.
+2. Unauthenticated `401` (`AuthError.badRequest .unauthorized` + `WWW-Authenticate: Bearer`),
+   state-mismatch `403` (`AuthError.badRequest .forbidden`), unknown path `404`
+   (`AuthError.badRequest .notFound`), and tampered `KeyedToken` rejection.
 3. Login + `mfaPending` state enforcement (`403` on vault reads) + bad MFA retry + replay
    rejection (`409 Conflict`) + valid MFA + same-window MFA code anti-replay + MFA brute-force
    attempt-budget lockout to `.closed`.
@@ -17,10 +19,12 @@ verifying:
 7. Lock / unlock lifecycle + replay rejection of pre-lock token.
 8. Step-up export (`403` without step-up, `200` with step-up, `409` on replaying step-up token).
 9. Logout (`closed` state blocks all endpoints and rejects replay of old active token).
-10. Full SQLite persistence across server shutdown & restart (vault entries AND spent nullifiers
-    survive restart, while unconsumed HMAC tokens remain valid) + token expiration (`401` /
-    `AuthError.expired`) + `pruneExpiredNullifiers`.
-11. Live TCP weighted rate limiting (`429 Too Many Requests` + RFC 9110 `Retry-After`) with
+10. Full SQLite persistence across server shutdown & restart, zero-downtime `KeyRing` signing-key
+    rotation (`k1` → `k2` with `k1` retired, then `k1` pruned), token expiration (`401` /
+    `AuthError.expired`), and `pruneExpiredNullifiers`.
+11. Compile-time state-tracked `SessionHandle` client (`c.handleClient`) over `HttpPool`
+    keep-alive connections (including `204 No Content` endpoints `delete`, `lock`, and `logout`).
+12. Live TCP weighted rate limiting (`429 Too Many Requests` + RFC 9110 `Retry-After`) with
     `/health` exemption.
 -/
 
@@ -65,7 +69,7 @@ private def pickBadMfaCode (mfaSecret : String) (step : Nat) : String :=
 
 /-- Exercise registration, login, MFA anti-replay & lockout, returning Alice's active token. -/
 private def runAuthAndMfaTests (client : VaultClient) (mfaStep : Nat)
-    (aliceMfaSecret charlieMfaSecret : String) : IO SealedToken := do
+    (aliceMfaSecret charlieMfaSecret : String) : IO KeyedToken := do
   -- 1. Health + Register + input validation + duplicate username 409
   let healthTxt ← expectOk "health" (← client.health)
   expect "GET /health returns ok" (healthTxt.text == "ok")
@@ -82,12 +86,25 @@ private def runAuthAndMfaTests (client : VaultClient) (mfaStep : Nat)
   let regDup ← expectOk "register duplicate alice"
     (← client.register ⟨"alice", "other", "other"⟩)
   expect "duplicate register returns VaultError.userExists" (regDup == .error .userExists)
-  -- 2. Unauthenticated access (401 + WWW-Authenticate) & tampered HMAC token
+  -- 2. Unauthenticated 401 + unknown 404 decoded distinctly through bearerClientMiddleware.
   let unauthRaw ← expectOk "unauth raw"
     (← client.sendRaw ⟨.get, ["vault", "entries"], [], [], .empty, none⟩)
   expect "unauthenticated /vault/entries -> 401 + WWW-Authenticate"
     (unauthRaw.status.toCode == 401 &&
      lookupHeader unauthRaw.headers "www-authenticate" == some "Bearer")
+  let unauthTyped ← client.sessionClient.entries.list none "alice" |> ExceptT.run
+  expect "unauthenticated typed client -> AuthError.badRequest .unauthorized"
+    (match unauthTyped with
+     | .ok (.error (.auth (.badRequest .unauthorized)), _) => true
+     | _ => false)
+  let sessWire :=
+    (bearerClientMiddleware client.bearer TokenTextCodec.keyedToken).apply client.wireHandler
+  let notFoundTyped ← ExceptT.run (sessWire ⟨none, ⟨.get, ["no", "such", "route"], [], [],
+    .empty, none⟩⟩)
+  expect "unknown path -> AuthError.badRequest .notFound"
+    (match notFoundTyped with
+     | .ok (.error (.badRequest .notFound)) => true
+     | _ => false)
   -- 3. Login + MFA retry + consumed replay + valid MFA + same-window MFA anti-replay
   let (badLogin, _) ← expectOk "bad login"
     (← client.login ⟨"alice", "wrong-pass"⟩)
@@ -98,15 +115,17 @@ private def runAuthAndMfaTests (client : VaultClient) (mfaStep : Nat)
   let mfaTok ← match mfaTok? with
     | some t => pure t
     | none => throw (IO.userError "FAIL: login did not mint mfaPending token")
+  expect "newly minted token carries active kid=k1" (mfaTok.kid == "k1")
   let tamperedTag := ByteArray.mk (mfaTok.tag.data.map (· ^^^ 0xff))
-  let tamperedTok : SealedToken := { mfaTok with tag := tamperedTag }
+  let tamperedTok : KeyedToken := { mfaTok with tag := tamperedTag }
   let tamperedRes ← client.listEntries tamperedTok "alice"
-  expect "tampered HMAC token -> AuthError.badToken"
+  expect "tampered KeyedToken -> AuthError.badToken"
     (match tamperedRes with | .error (.auth (.badToken _)) => true | _ => false)
-  let mfaVaultRaw ← expectOk "vault in mfaPending"
-    (← client.sendRaw ⟨.get, ["vault", "entries"], [],
-      [("authorization", "Bearer " ++ mfaTok.toText)], .empty, none⟩)
-  expect "GET /vault/entries in mfaPending -> 403" (mfaVaultRaw.status.toCode == 403)
+  let mfaVaultTyped ← client.listEntries mfaTok "alice"
+  expect "GET /vault/entries in mfaPending -> AuthError.badRequest .forbidden (403)"
+    (match mfaVaultTyped with
+     | .error (.auth (.badRequest .forbidden)) => true
+     | _ => false)
   let badCode := pickBadMfaCode aliceMfaSecret mfaStep
   let (badMfa, mfaTok2?) ← expectOk "bad mfa"
     (← client.verifyMfa mfaTok "alice" ⟨badCode⟩)
@@ -149,18 +168,16 @@ private def runAuthAndMfaTests (client : VaultClient) (mfaStep : Nat)
     cTok ← match nextTok? with
       | some t => pure t
       | none => throw (IO.userError "FAIL: missing rotated token during lockout loop")
-  let afterLockout ← expectOk "charlie after MFA exhaustion"
-    (← client.sendRaw ⟨.post, ["auth", "mfa"], [],
-      [("authorization", "Bearer " ++ cTok.toText)],
-      .json (PolyFunServer.Schema.HasSchema.encodeJson (MfaReq.mk
-        (deriveMfaCode charlieMfaSecret mfaStep))), none⟩)
-  expect "exhausting MFA attempts closes session (403)"
-    (afterLockout.status.toCode == 403)
+  let afterLockout ← client.verifyMfa cTok "charlie" ⟨deriveMfaCode charlieMfaSecret mfaStep⟩
+  expect "exhausting MFA attempts closes session (403 forbidden)"
+    (match afterLockout with
+     | .error (.auth (.badRequest .forbidden)) => true
+     | _ => false)
   pure aliceTok
 
 /-- Exercise CRUD, IDOR isolation, concurrency, lock/unlock, step-up export, and logout. -/
-private def runVaultLifecycleTests (client : VaultClient) (aliceTok : SealedToken)
-    (mfaStep : Nat) (bobMfaSecret : String) : IO (SealedToken × SealedToken × Nat) := do
+private def runVaultLifecycleTests (client : VaultClient) (aliceTok : KeyedToken)
+    (mfaStep : Nat) (bobMfaSecret : String) : IO (KeyedToken × KeyedToken × Nat) := do
   -- 4. Full vault CRUD + Int64 overflow boundary + optimistic concurrency
   let createdRes ← expectOk "create entry 1"
     (← client.createEntry aliceTok "alice" ⟨"github", "alice@gh", "enc:secret-1"⟩)
@@ -246,11 +263,11 @@ private def runVaultLifecycleTests (client : VaultClient) (aliceTok : SealedToke
   let replayOldActive ← client.lock aliceTok "alice"
   expect "replaying pre-lock active token -> AuthError.replayed"
     (match replayOldActive with | .error (.auth .replayed) => true | _ => false)
-  let listWhileLockedResp ← expectOk "list while locked"
-    (← client.sendRaw ⟨.get, ["vault", "entries"], [],
-      [("authorization", "Bearer " ++ lockedTok.toText)], .empty, none⟩)
-  expect "GET /vault/entries while locked -> 403"
-    (listWhileLockedResp.status.toCode == 403)
+  let listWhileLocked ← client.listEntries lockedTok "alice"
+  expect "GET /vault/entries while locked -> AuthError.badRequest .forbidden (403)"
+    (match listWhileLocked with
+     | .error (.auth (.badRequest .forbidden)) => true
+     | _ => false)
   let (unlockRes, aliceTok2?) ← expectOk "unlock alice"
     (← client.unlock lockedTok "alice" ⟨"alice-pass!"⟩)
   expect "unlock succeeds" (unlockRes == .ok ())
@@ -258,11 +275,11 @@ private def runVaultLifecycleTests (client : VaultClient) (aliceTok : SealedToke
     | some t => pure t
     | none => throw (IO.userError "FAIL: unlock did not return active token")
   -- 7. Step-up export + single-use replay rejection
-  let exportWithoutStepUp ← expectOk "export without step-up"
-    (← client.sendRaw ⟨.post, ["vault", "export"], [],
-      [("authorization", "Bearer " ++ aliceTok2.toText)], .empty, none⟩)
-  expect "POST /vault/export in active -> 403"
-    (exportWithoutStepUp.status.toCode == 403)
+  let exportWithoutStepUp ← client.exportVault aliceTok2 "alice"
+  expect "POST /vault/export in active -> AuthError.badRequest .forbidden (403)"
+    (match exportWithoutStepUp with
+     | .error (.auth (.badRequest .forbidden)) => true
+     | _ => false)
   let (stepUpRes, stepUpTok?) ← expectOk "step-up"
     (← client.stepUp aliceTok2 "alice" ⟨"alice-pass!"⟩)
   expect "step-up succeeds" (stepUpRes == .ok ())
@@ -287,18 +304,63 @@ private def runVaultLifecycleTests (client : VaultClient) (aliceTok : SealedToke
     | some t => pure t
     | none => throw (IO.userError "FAIL: logout did not return closed token")
   let bobReplay ← client.logout bobTok "bob"
-  let bobAfterClose ← expectOk "bob after logout"
-    (← client.sendRaw ⟨.get, ["vault", "entries"], [],
-      [("authorization", "Bearer " ++ bobClosedTok.toText)], .empty, none⟩)
-  expect "logout rejects replay (409) and closed token (403)"
+  let bobAfterClose ← client.listEntries bobClosedTok "bob"
+  expect "logout rejects replay (409) and closed token (403 forbidden)"
     ((match bobReplay with | .error (.auth .replayed) => true | _ => false) &&
-     bobAfterClose.status.toCode == 403)
+     (match bobAfterClose with | .error (.auth (.badRequest .forbidden)) => true | _ => false))
   pure (aliceTok3, stepUpTok, entry1.id)
+
+/-- Run a `SessionHandle` call whose outer monad and endpoint error type are both
+`VaultClientError`, unwrapping both layers. -/
+private def expectHandleOk {α : Type} (label : String)
+    (act : ExceptT VaultClientError IO (Except VaultClientError α)) : IO α := do
+  expectOk label (← expectOk label (← ExceptT.run act))
+
+/-- Exercise compile-time state-tracked `SessionHandle` client over a pooled keep-alive
+connection (including `204 No Content` endpoints `delete`, `lock`, and `logout`). -/
+private def runSessionHandlePooledTest (client : VaultClient) (mfaStep : Nat) : IO Unit := do
+  let daveMfaSecret := "dave-mfa-secret"
+  let _ ← expectOk "register dave" (← client.register ⟨"dave", "dave-pass!", daveMfaSecret⟩)
+  let hc := client.handleClient
+  let h0 : SessionHandle KeyedToken SessionState.unauth :=
+    SessionHandle.init KeyedToken SessionState.unauth
+  let loginPair ← expectHandleOk "handle login"
+    (hc.auth.login h0 ⟨"dave", "dave-pass!"⟩ (c := PUnit.unit) (hc := rfl))
+  let loginRes : (r : LoginResp) ×
+      SessionHandle KeyedToken (SessionState.mfaPending r.userId maxMfaAttempts) ←
+    match loginPair with
+    | ⟨.ok r, h⟩ => pure ⟨r, h⟩
+    | ⟨.error e, _⟩ => throw (IO.userError s!"FAIL handle login: {reprStr e}")
+  let daveCode := deriveMfaCode daveMfaSecret mfaStep
+  let mfaPair ← expectHandleOk "handle mfa"
+    (hc.auth.mfa loginRes.2 ⟨daveCode⟩ (c := (loginRes.1.userId, maxMfaAttempts)) (hc := rfl))
+  let hActive : SessionHandle KeyedToken (SessionState.active loginRes.1.userId) ←
+    match mfaPair with
+    | ⟨.ok _, h⟩ => pure h
+    | ⟨.error e, _⟩ => throw (IO.userError s!"FAIL handle mfa: {reprStr e}")
+  let ⟨created, hActive⟩ ← expectHandleOk "handle create"
+    (hc.entries.create hActive ⟨"pooled", "dave", "enc:p"⟩ (c := loginRes.1.userId) (hc := rfl))
+  let entry ← match created with
+    | .ok ⟨e, _⟩ => pure e
+    | .error err => throw (IO.userError s!"FAIL handle create vault err: {reprStr err}")
+  let ⟨delRes, hActive⟩ ← expectHandleOk "handle delete (204 over HttpPool)"
+    (hc.entries.delete hActive entry.id (c := loginRes.1.userId) (hc := rfl))
+  expect "SessionHandle delete succeeded over HttpPool"
+    (match delRes with | .ok () => true | .error _ => false)
+  let ⟨(), hLocked⟩ ← expectHandleOk "handle lock (204 over HttpPool)"
+    (hc.lifecycle.lock hActive () (c := loginRes.1.userId) (hc := rfl))
+  let ⟨(), _hClosed⟩ ← expectHandleOk "handle logout (204 over HttpPool)"
+    (hc.auth.logout hLocked () (c := loginRes.1.userId) (hc := rfl))
+  IO.println "  ok: SessionHandle full flow over HttpPool (including 204 endpoints)"
 
 /-- Run the complete live TCP + SQLite test suite. -/
 def main : IO UInt32 := do
   let dbPath ← makeTempDbPath
-  let signingSecret := "test-vault-signing-secret-32bytes!".toUTF8
+  let secret1 := "test-vault-signing-secret-v1-32b!".toUTF8
+  let secret2 := "test-vault-signing-secret-v2-32b!".toUTF8
+  let kr1 := KeyRing.single "k1" secret1
+  let kr2 := kr1.rotate "k2" secret2
+  let kr2Only := KeyRing.single "k2" secret2
   let fixedTimeSec : Nat := 1_700_000_000
   let mfaStep : Nat := fixedTimeSec / 30
   let aliceMfaSecret := "alice-mfa-secret"
@@ -307,7 +369,7 @@ def main : IO UInt32 := do
   let baseCfg : VaultServerConfig := {
     http := ServerConfig.loopbackEphemeral
     dbPath := dbPath
-    signingSecret := signingSecret
+    keyRing := kr1
     tokenTtlSeconds := 3600
     rateLimitPerWindow := 500
     rateLimitWindowMs := 60_000
@@ -317,46 +379,74 @@ def main : IO UInt32 := do
     IO.println "Running PasswordManager live TCP + SQLite integration tests..."
     let (savedAliceActiveTok, savedConsumedStepUpTok, savedEntryId) ←
       withVaultServer baseCfg fun srv ↦ do
-        let client := VaultClient.loopback (← getServerPort srv)
-        let aliceTok ← runAuthAndMfaTests client mfaStep aliceMfaSecret charlieMfaSecret
-        runVaultLifecycleTests client aliceTok mfaStep bobMfaSecret
-    -- 9. FULL SERVER RESTART against the same SQLite database file!
-    IO.println "Restarting vault server against the same SQLite DB..."
-    withVaultServer baseCfg fun srv2 ↦ do
-      let client2 := VaultClient.loopback (← getServerPort srv2)
-      let gotAfterRestart ← expectOk "get entry after restart"
-        (← client2.getEntry savedAliceActiveTok "alice" savedEntryId)
-      expect "vault entry & active HMAC token survive full server restart"
-        (match gotAfterRestart with
-         | .ok ⟨e, _⟩ => e.version == 2 && e.ciphertext == "enc:secret-2"
-         | _ => false)
-      let replayAfterRestart ← client2.exportVault savedConsumedStepUpTok "alice"
-      expect "spent nullifier survives full server restart (409 Conflict)"
-        (match replayAfterRestart with | .error (.auth .replayed) => true | _ => false)
-    -- 10. Token expiration & startup nullifier pruning
+        VaultClient.withPooledLoopback (← getServerPort srv) fun client ↦ do
+          let aliceTok ← runAuthAndMfaTests client mfaStep aliceMfaSecret charlieMfaSecret
+          let res ← runVaultLifecycleTests client aliceTok mfaStep bobMfaSecret
+          runSessionHandlePooledTest client mfaStep
+          pure res
+    -- 9. FULL SERVER RESTART with rotated KeyRing (k2 active, k1 retired)!
+    IO.println "Restarting vault server with rotated KeyRing (k2 active, k1 retired)..."
+    let rotatedCfg : VaultServerConfig := { baseCfg with keyRing := kr2 }
+    let aliceK2Tok ← withVaultServer rotatedCfg fun srv2 ↦ do
+      VaultClient.withPooledLoopback (← getServerPort srv2) fun client2 ↦ do
+        let gotAfterRestart ← expectOk "get entry after restart with k1 token"
+          (← client2.getEntry savedAliceActiveTok "alice" savedEntryId)
+        expect "vault entry & k1 token survive restart + key rotation"
+          (match gotAfterRestart with
+           | .ok ⟨e, _⟩ => e.version == 2 && e.ciphertext == "enc:secret-2"
+           | _ => false)
+        let replayAfterRestart ← client2.exportVault savedConsumedStepUpTok "alice"
+        expect "spent nullifier survives restart + key rotation (409)"
+          (match replayAfterRestart with | .error (.auth .replayed) => true | _ => false)
+        -- Consuming k1 token during rotation mints a k2 token.
+        let lockedK2? ← expectOk "lock rotates k1 -> k2"
+          (← client2.lock savedAliceActiveTok "alice")
+        let lockedK2 ← match lockedK2? with
+          | some t => pure t
+          | none => throw (IO.userError "FAIL: lock under k2 did not mint token")
+        expect "rotated transition minted token with kid=k2" (lockedK2.kid == "k2")
+        let (unlockOk, activeK2?) ← expectOk "unlock under k2"
+          (← client2.unlock lockedK2 "alice" ⟨"alice-pass!"⟩)
+        expect "unlock under k2 succeeded" (unlockOk == .ok ())
+        match activeK2? with
+        | some t => pure t
+        | none => throw (IO.userError "FAIL: unlock under k2 did not mint token")
+    -- 10. Pruning k1 rejects old k1 tokens while keeping newly minted k2 tokens valid.
+    IO.println "Restarting vault server with k1 pruned (k2 only)..."
+    let prunedCfg : VaultServerConfig := { baseCfg with keyRing := kr2Only }
+    withVaultServer prunedCfg fun srvPruned ↦ do
+      let clientPruned := VaultClient.loopback (← getServerPort srvPruned)
+      let k2Res ← expectOk "k2 token accepted after pruning k1"
+        (← clientPruned.getEntry aliceK2Tok "alice" savedEntryId)
+      expect "k2 token still reads entry after pruning k1"
+        (match k2Res with | .ok ⟨e, _⟩ => e.version == 2 | _ => false)
+      let k1Rejected ← clientPruned.getEntry savedAliceActiveTok "alice" savedEntryId
+      expect "pruned k1 token rejected with AuthError.badToken"
+        (match k1Rejected with | .error (.auth (.badToken _)) => true | _ => false)
+    -- 11. Token expiration & startup nullifier pruning
     IO.println "Testing token expiration & expired nullifier pruning..."
     let futureCfg : VaultServerConfig := {
-      baseCfg with
+      prunedCfg with
       wallClockSec := pure (fixedTimeSec + 10_000)
     }
     withVaultServer futureCfg fun srvExp ↦ do
       let clientExp := VaultClient.loopback (← getServerPort srvExp)
-      let expRes ← clientExp.getEntry savedAliceActiveTok "alice" savedEntryId
+      let expRes ← clientExp.getEntry aliceK2Tok "alice" savedEntryId
       expect "expired active token -> AuthError.expired (401)"
         (match expRes with | .error (.auth .expired) => true | _ => false)
-    -- 11. Live TCP weighted rate limiting (429 + RFC 9110 Retry-After) with /health bypass
+    -- 12. Live TCP weighted rate limiting (429 + RFC 9110 Retry-After) with /health bypass
     IO.println "Testing live TCP rate limiting..."
     let tightCfg : VaultServerConfig := {
-      baseCfg with
+      prunedCfg with
       rateLimitPerWindow := 2
       authRequestCost := 2
       rateLimitWindowMs := 30_000
     }
     withVaultServer tightCfg fun srv3 ↦ do
       let client3 := VaultClient.loopback (← getServerPort srv3)
-      let _ ← expectOk "rl req 1" (← client3.listEntries savedAliceActiveTok "alice")
-      let _ ← expectOk "rl req 2" (← client3.listEntries savedAliceActiveTok "alice")
-      let rl3 ← client3.listEntries savedAliceActiveTok "alice"
+      let _ ← expectOk "rl req 1" (← client3.listEntries aliceK2Tok "alice")
+      let _ ← expectOk "rl req 2" (← client3.listEntries aliceK2Tok "alice")
+      let rl3 ← client3.listEntries aliceK2Tok "alice"
       expect "3rd request returns 429 with numeric Retry-After"
         (match rl3 with
          | .error (.rateLimited (some sec)) => sec.toNat?.isSome

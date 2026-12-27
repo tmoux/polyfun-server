@@ -8,13 +8,13 @@ public import PasswordManager.Model
 # Password hashing, MFA codes, and session token sealing
 
 Reuses `PolyFunServer.Seal.hmacSha256`, `PolyFunServer.Seal.hmacBlockKey`,
-`PolyFunServer.Seal.constantTimeEq`, `PolyFunServer.Seal.Sealer.hmac`, and
+`PolyFunServer.Seal.constantTimeEq`, `PolyFunServer.Seal.Sealer.hmacKeyRing`, and
 `PolyFunServer.Schema.base64UrlEncode` to implement:
 * Constant-time string comparison (`constantTimeStrEq`).
 * Salted iterated HMAC-SHA256 password hashing (`derivePasswordHash`, `verifyPasswordHash`).
 * Deterministic HMAC-SHA256 6-digit MFA code derivation (`deriveMfaCode`, `verifyMfaCodeStep`,
   `verifyMfaCode`).
-* Tamper-evident `Sealer` for `TokenClaims SessionState Nat Nat` (`vaultSealer`).
+* Tamper-evident key-rotating `Sealer` for `TokenClaims SessionState Nat Nat` (`vaultSealer`).
 -/
 
 @[expose] public section
@@ -94,10 +94,10 @@ and `timeStep - 1` for minor clock skew) in constant time. -/
 def verifyMfaCode (mfaSecret code : String) (timeStep : Nat) : Bool :=
   (verifyMfaCodeStep mfaSecret code timeStep).isSome
 
-/-- HMAC-SHA256 sealer for password-manager session token claims (uses constant-time tag
-verification via `PolyFunServer.Seal.Sealer.hmac`). -/
-def vaultSealer (signingSecret : ByteArray) :
-    Sealer (TokenClaims SessionState Nat Nat) SealedToken Unit (SealError DecodeError) :=
-  Sealer.hmac signingSecret (ByteCodec.json (TokenClaims SessionState Nat Nat))
+/-- Key-rotating HMAC-SHA256 sealer for password-manager session token claims (uses
+`PolyFunServer.Seal.Sealer.hmacKeyRing` and kernel-verified `ByteCodec.binary`). -/
+def vaultSealer (keyRing : KeyRing) :
+    Sealer (TokenClaims SessionState Nat Nat) KeyedToken Unit (SealError DecodeError) :=
+  Sealer.hmacKeyRing keyRing (ByteCodec.binary (TokenClaims SessionState Nat Nat))
 
 end PasswordManager

@@ -44,6 +44,22 @@ for pkg in \
   )
 done
 
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsodium libcrypto; then
+  echo "==> Building, testing, and linting polyfun-server-biscuit"
+  (
+    cd "$REPO_ROOT/packages/polyfun-server-biscuit"
+    lake build
+    lake test
+    lake lint
+  )
+elif command -v nix >/dev/null 2>&1; then
+  echo "==> Building, testing, and linting polyfun-server-biscuit (via nix develop)"
+  nix develop "$REPO_ROOT" --command bash -c \
+    'cd "$1/packages/polyfun-server-biscuit" && lake build && lake test && lake lint' _ "$REPO_ROOT"
+else
+  echo "WARNING: skipping polyfun-server-biscuit (neither libsodium/libcrypto nor nix found)." >&2
+fi
+
 if ! command -v cc >/dev/null 2>&1; then
   echo "WARNING: 'cc' not found on PATH; native SQLite build in examples/ may fail." >&2
 fi

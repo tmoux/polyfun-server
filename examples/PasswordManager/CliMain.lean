@@ -46,7 +46,7 @@ private def parseFlags : List String → CliConfig → Except String (CliConfig 
   | "--token-file" :: v :: rest, cfg => parseFlags rest { cfg with tokenFile := v }
   | rest, cfg => .ok (cfg, rest)
 
-private def saveSession (path : System.FilePath) (uid : String) (tok? : Option SealedToken) :
+private def saveSession (path : System.FilePath) (uid : String) (tok? : Option KeyedToken) :
     IO (Except String Unit) := do
   match tok? with
   | none => pure (.ok ())
@@ -60,21 +60,21 @@ private def saveSession (path : System.FilePath) (uid : String) (tok? : Option S
     catch err =>
       pure (.error s!"failed to save session file {path}: {err}")
 
-private def loadSession (path : System.FilePath) : IO (Except String (String × SealedToken)) := do
+private def loadSession (path : System.FilePath) : IO (Except String (String × KeyedToken)) := do
   if !(← path.pathExists) then
     return .error s!"no session file found at {path}; run `login` first"
   try
     let contents ← IO.FS.readFile path
     match contents.splitOn "\n" with
     | uid :: tokText :: _ =>
-      match SealedToken.ofText tokText.trimAscii.toString with
+      match KeyedToken.ofText tokText.trimAscii.toString with
       | .ok tok => pure (.ok (uid.trimAscii.toString, tok))
       | .error e => pure (.error s!"corrupted token in {path}: {reprStr e}")
     | _ => pure (.error s!"invalid session file format at {path}")
   catch err =>
     pure (.error s!"failed to read session file {path}: {err}")
 
-private def saveOrWarn (path : System.FilePath) (uid : String) (tok? : Option SealedToken) :
+private def saveOrWarn (path : System.FilePath) (uid : String) (tok? : Option KeyedToken) :
     IO Bool := do
   match ← saveSession path uid tok? with
   | .ok () => pure true

@@ -6,15 +6,16 @@ public import PasswordManager.Model
 /-!
 # Typed HTTP API specifications for the password manager
 
-Defines composable, modular `ApiSpec` definitions:
-* `publicApi : ApiSpec`: stateless public endpoints (`GET /health`, `POST /register`).
-* `authApi : ApiSpec SessionState`: login, MFA verification, and logout under `/auth`.
-* `entriesApi : ApiSpec SessionState`: vault CRUD endpoints scoped to `.active uid` under
-  `/vault/entries`, returning ownership-refined `OwnedEntry` / `OwnedEntries` responses.
-* `vaultLifecycleApi : ApiSpec SessionState`: session lock/unlock and single-use step-up export
-  under `/vault`.
-* `vaultApi : ApiSpec SessionState`: top-level composition `authApi :<|> entriesApi :<|>
-  vaultLifecycleApi`.
+Defines composable, named `ApiGroup` route records and their compiled `ApiSpec` values:
+* `PublicRoutes` / `publicApi : ApiSpec`: stateless public endpoints (`GET /health`,
+  `POST /register`).
+* `AuthRoutes`: login, MFA verification, and logout under `/auth`.
+* `EntriesRoutes`: vault CRUD endpoints scoped to `.active uid` under `/vault/entries`, returning
+  ownership-refined `OwnedEntry` / `OwnedEntries` responses.
+* `VaultLifecycleRoutes`: session lock/unlock and single-use step-up export under `/vault`.
+* `VaultRoutes` / `vaultApi : ApiSpec SessionState`: top-level named route group combining
+  `AuthRoutes`, `EntriesRoutes`, and `VaultLifecycleRoutes` with flat field projections on both
+  server handlers and derived clients.
 -/
 
 @[expose] public section
@@ -41,9 +42,20 @@ abbrev healthEp : Endpoint :=
 abbrev registerEp : Endpoint :=
   "register" :> ReqBody RegisterReq :> PostCreated (Except VaultError RegisterResp)
 
-/-- Combined public stateless API. -/
+/-- Named public stateless route group. -/
+structure PublicRoutes where
+  /-- `GET /health` liveness check. -/
+  health : Endpoint := healthEp
+  /-- `POST /register` account creation. -/
+  register : Endpoint := registerEp
+  deriving ApiGroup
+
+/-- Default public route-group instance. -/
+def publicRoutes : PublicRoutes := {}
+
+/-- Combined public stateless `ApiSpec`. -/
 abbrev publicApi : ApiSpec :=
-  healthEp :<|> registerEp
+  HasApiSpec.toApiSpec publicRoutes
 
 /-! ## Authentication sub-API (`/auth/*`) -/
 
@@ -69,9 +81,15 @@ abbrev logoutEp : Endpoint SessionState :=
   "logout" :> PostNoContent Unit authedGuard
     |>.consume fun _ _ ↦ .closed
 
-/-- Authentication and session-termination sub-API mounted under `/auth`. -/
-abbrev authApi : ApiSpec SessionState :=
-  "auth" :> (loginEp :<|> mfaEp :<|> logoutEp)
+/-- Named authentication and session-termination route group. -/
+structure AuthRoutes where
+  /-- `POST /auth/login`. -/
+  login : Endpoint SessionState := loginEp
+  /-- `POST /auth/mfa`. -/
+  mfa : Endpoint SessionState := mfaEp
+  /-- `POST /auth/logout`. -/
+  logout : Endpoint SessionState := logoutEp
+  deriving ApiGroup
 
 /-! ## Vault entries CRUD sub-API (`/vault/entries/*`) -/
 
@@ -102,11 +120,19 @@ abbrev updateEntryEp : Endpoint String :=
 abbrev deleteEntryEp : Endpoint String :=
   Capture "id" Nat :> DeleteNoContent (Except VaultError Unit) (StateGuard.id String)
 
-/-- Vault entries CRUD sub-API scoped to `.active uid` and mounted under `/vault/entries`. -/
-abbrev entriesApi : ApiSpec SessionState :=
-  "vault" :> "entries" :>
-    ApiSpec.guardBorrow SessionState.activeGuard
-      (listEntriesEp :<|> createEntryEp :<|> getEntryEp :<|> updateEntryEp :<|> deleteEntryEp)
+/-- Named vault-entry CRUD route group written directly over the authenticated `userId`. -/
+structure EntriesRoutes where
+  /-- `GET /vault/entries`. -/
+  list : Endpoint String := listEntriesEp
+  /-- `POST /vault/entries`. -/
+  create : Endpoint String := createEntryEp
+  /-- `GET /vault/entries/:id`. -/
+  get : Endpoint String := getEntryEp
+  /-- `PUT /vault/entries/:id`. -/
+  update : Endpoint String := updateEntryEp
+  /-- `DELETE /vault/entries/:id`. -/
+  delete : Endpoint String := deleteEntryEp
+  deriving ApiGroup
 
 /-! ## Vault lifecycle sub-API (`/vault/{lock,unlock,step-up,export}`) -/
 
@@ -134,14 +160,36 @@ abbrev exportVaultEp : Endpoint SessionState :=
   "export" :> PostDep SessionState.stepUpGuard OwnedExport
     |>.consume fun uid _ ↦ .active uid
 
-/-- Session lock/unlock and step-up export sub-API mounted under `/vault`. -/
-abbrev vaultLifecycleApi : ApiSpec SessionState :=
-  "vault" :> (lockEp :<|> unlockEp :<|> stepUpEp :<|> exportVaultEp)
+/-- Named session lock/unlock and step-up export route group. -/
+structure VaultLifecycleRoutes where
+  /-- `POST /vault/lock`. -/
+  lock : Endpoint SessionState := lockEp
+  /-- `POST /vault/unlock`. -/
+  unlock : Endpoint SessionState := unlockEp
+  /-- `POST /vault/step-up`. -/
+  stepUp : Endpoint SessionState := stepUpEp
+  /-- `POST /vault/export`. -/
+  exportVault : Endpoint SessionState := exportVaultEp
+  deriving ApiGroup
 
 /-! ## Complete stateful vault API -/
 
+/-- Complete named password-manager session route group. -/
+structure VaultRoutes where
+  /-- Authentication endpoints mounted under `/auth`. -/
+  auth : PrefixedPath AuthRoutes := ⟨["auth"], {}⟩
+  /-- Vault CRUD endpoints scoped to `.active uid` and mounted under `/vault/entries`. -/
+  entries : PrefixedPath (Focused String String SessionState SessionState EntriesRoutes) :=
+    ⟨["vault", "entries"], Focused.guardBorrow SessionState.activeGuard {}⟩
+  /-- Session lock/unlock and step-up export endpoints mounted under `/vault`. -/
+  lifecycle : PrefixedPath VaultLifecycleRoutes := ⟨["vault"], {}⟩
+  deriving ApiGroup
+
+/-- Default stateful vault route-group instance. -/
+def vaultRoutes : VaultRoutes := {}
+
 /-- Complete stateful password-manager session `ApiSpec`. -/
 abbrev vaultApi : ApiSpec SessionState :=
-  authApi :<|> entriesApi :<|> vaultLifecycleApi
+  HasApiSpec.toApiSpec vaultRoutes
 
 end PasswordManager

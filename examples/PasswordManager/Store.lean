@@ -96,15 +96,19 @@ def schemaSql : String :=
    );
    INSERT OR IGNORE INTO token_counter (id, next_id) VALUES (1, 0);"
 
-/-- Open (or create) the SQLite database at `path`, restrict file permissions to owner-only
-(`0600`) for on-disk files, and initialize its schema. -/
+/-- Open (or create) the SQLite database at `path`, restrict database and WAL sidecar file
+permissions to owner-only (`0600`) for on-disk files, and initialize its schema. -/
 def openDb (path : System.FilePath) : IO VaultStore := do
+  let restrictOwnerOnly (p : System.FilePath) : IO Unit := do
+    if (← p.pathExists) then
+      IO.setAccessRights p { user := { read := true, write := true } }
   let db ← SQLite.open path (busyTimeoutMs := 5000)
   if path.toString != ":memory:" then
-    try
-      IO.setAccessRights path { user := { read := true, write := true } }
-    catch _ => pure ()
+    restrictOwnerOnly path
   db.exec schemaSql
+  if path.toString != ":memory:" then
+    restrictOwnerOnly (path.toString ++ "-wal")
+    restrictOwnerOnly (path.toString ++ "-shm")
   let dbMutex ← Std.Mutex.new db
   pure ⟨dbMutex⟩
 
@@ -371,13 +375,13 @@ def nullifierHandler (store : VaultStore) : Handler IO (NullifierE Nat Nat) wher
       stmt.exec
       pure ((← db.changes) > 0)
 
-/-- Persistent SQLite `IssueE SessionState Nat SealedToken` handler: atomically reserves a
+/-- Persistent SQLite `IssueE SessionState Nat KeyedToken` handler: atomically reserves a
 monotonic token ID from `token_counter` via a single `UPDATE ... RETURNING` statement, releases
 the database lock, and seals the claims with `sealer`. -/
 @[simps]
 def issueHandler (store : VaultStore)
-    (sealer : Sealer (TokenClaims SessionState Nat Nat) SealedToken Unit (SealError DecodeError)) :
-    Handler IO (IssueE SessionState Nat SealedToken) where
+    (sealer : Sealer (TokenClaims SessionState Nat Nat) KeyedToken Unit (SealError DecodeError)) :
+    Handler IO (IssueE SessionState Nat KeyedToken) where
   toFun q := do
     let (state, exp?) := q
     let tokId ← store.withDb fun db ↦ do
