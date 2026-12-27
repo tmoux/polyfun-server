@@ -52,13 +52,13 @@ open Lean Elab Meta Command Term Lean.Parser.Term
 /-- Elaborate a list of commands and attach docstrings to newly created declarations without
 overwriting existing documentation. -/
 private def elabCmdsWithDocs (isPriv : Bool)
-    (cmds : Array (Command × Option (Name × String))) : CommandElabM Unit := do
-  for (cmd, docInfo?) in cmds do
+    (cmds : Array (Command × Array (Name × String))) : CommandElabM Unit := do
+  for (cmd, docs) in cmds do
     let envBefore ← getEnv
     elabCommand cmd
-    if let some (targetName, doc) := docInfo? then
+    let env ← getEnv
+    for (targetName, doc) in docs do
       let declBefore := if isPriv then mkPrivateName envBefore targetName else targetName
-      let env ← getEnv
       let declName := if isPriv then mkPrivateName env targetName else targetName
       if !envBefore.contains declBefore && env.contains declName then
         addDocStringCore declName doc
@@ -181,7 +181,7 @@ def elabPrismGuard : TermElab := fun stx expectedType? => do
 /-- Generate `<Type>.<ctor>Guard` abbreviations (with docstrings) and a `StateGuards` marker
 instance for `indVal`. -/
 private def mkStateGuardsCmds (indVal : InductiveVal) :
-    TermElabM (Array (Command × Option (Name × String))) := do
+    TermElabM (Array (Command × Array (Name × String))) := do
   forallTelescopeReducing indVal.type fun params _ => do
     let paramFVars := params.extract 0 indVal.numParams
     let mut lctx ← getLCtx
@@ -222,7 +222,7 @@ private def mkStateGuardsCmds (indVal : InductiveVal) :
         else `(@$indIdent $argTerms*)
       let isPriv := isPrivateName indVal.name
       let userIndName := if isPriv then privateToUserName indVal.name else indVal.name
-      let mut cmds : Array (Command × Option (Name × String)) := #[]
+      let mut cmds : Array (Command × Array (Name × String)) := #[]
       let needCatchAll := indVal.ctors.length > 1
       let sId := mkIdent (← mkFreshUserName `s)
       for cIdx in [:indVal.ctors.length] do
@@ -304,7 +304,7 @@ private def mkStateGuardsCmds (indVal : InductiveVal) :
         let userCtorName :=
           (if isPrivateName ctorName then privateToUserName ctorName else ctorName).eraseMacroScopes
         let doc := s!"State guard matching `{userCtorName}` (derived by `StateGuards`)."
-        cmds := cmds.push (cmd, some (guardName, doc))
+        cmds := cmds.push (cmd, #[(guardName, doc)])
       let instCmd ←
         if isPriv then
           `(private instance $paramBinders:bracketedBinder* :
@@ -312,7 +312,7 @@ private def mkStateGuardsCmds (indVal : InductiveVal) :
         else
           `(instance $paramBinders:bracketedBinder* :
               PolyFunServer.Api.StateGuards $targetTy := ⟨⟩)
-      cmds := cmds.push (instCmd, none)
+      cmds := cmds.push (instCmd, #[])
       return cmds
 
 /-- Deriving handler for `PolyFunServer.Api.StateGuards`. -/
@@ -341,7 +341,7 @@ initialize
 for a non-indexed, non-parameterized structure whose fields are `Endpoint S_in S_out` or nested
 `ApiGroup` values. -/
 private def mkApiGroupCmds (indVal : InductiveVal) :
-    TermElabM (Array (Command × Option (Name × String))) := do
+    TermElabM (Array (Command × Array (Name × String))) := do
   let env ← getEnv
   if !isStructure env indVal.name then
     throwError "deriving ApiGroup: '{indVal.name}' is not a structure"
@@ -511,13 +511,17 @@ private def mkApiGroupCmds (indVal : InductiveVal) :
         ofAlt := fun {$gId $fId} $xId ↦ $ofAltBody
         toAlt_ofAlt := $toAltOfAltBody
         ofAlt_toAlt := $ofAltToAltBody)
-  let mut cmds : Array (Command × Option (Name × String)) := #[]
+  let mut recDocs : Array (Name × String) :=
+    #[(recordName, s!"Named record view for `{userStructName}` (derived by `ApiGroup`).")]
+  for fn in fieldNames do
+    let fdoc := s!"Projected entry for route `{fn}` in `{userStructName}` (derived by `ApiGroup`)."
+    recDocs := recDocs.push (recordName ++ fn, fdoc)
+  let mut cmds : Array (Command × Array (Name × String)) := #[]
   cmds := cmds.push (toApiSpecCmd,
-    some (toApiSpecName, s!"Compiled `ApiSpec` for `{userStructName}` (derived by `ApiGroup`)."))
-  cmds := cmds.push (hasApiSpecCmd, none)
-  cmds := cmds.push (recordCmd,
-    some (recordName, s!"Named record view for `{userStructName}` (derived by `ApiGroup`)."))
-  cmds := cmds.push (instCmd, none)
+    #[(toApiSpecName, s!"Compiled `ApiSpec` for `{userStructName}` (derived by `ApiGroup`).")])
+  cmds := cmds.push (hasApiSpecCmd, #[])
+  cmds := cmds.push (recordCmd, recDocs)
+  cmds := cmds.push (instCmd, #[])
   return cmds
 
 /-- Deriving handler for `PolyFunServer.Api.ApiGroup`. -/
