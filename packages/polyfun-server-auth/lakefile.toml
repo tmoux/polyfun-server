@@ -22,6 +22,10 @@ path = "../polyfun-server-core"
 name = "polyfun-server-seal"
 path = "../polyfun-server-seal"
 
+[[require]]
+name = "polyfun-server-api"
+path = "../polyfun-server-api"
+
 [[lean_lib]]
 name = "PolyFunServer.Auth"
 roots = ["PolyFunServer.Auth"]

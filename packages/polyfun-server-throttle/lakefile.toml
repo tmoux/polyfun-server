@@ -18,6 +18,10 @@ weak.linter.style.longFile = 1500
 name = "polyfun-server-core"
 path = "../polyfun-server-core"
 
+[[require]]
+name = "polyfun-server-api"
+path = "../polyfun-server-api"
+
 [[lean_lib]]
 name = "PolyFunServer.Throttle"
 roots = ["PolyFunServer.Throttle"]
