@@ -63,6 +63,238 @@ private def pickBadMfaCode (mfaSecret : String) (step : Nat) : String :=
   else if c0 != "111111" && c1 != "111111" then "111111"
   else "222222"
 
+/-- Exercise registration, login, MFA anti-replay & lockout, returning Alice's active token. -/
+private def runAuthAndMfaTests (client : VaultClient) (mfaStep : Nat)
+    (aliceMfaSecret charlieMfaSecret : String) : IO SealedToken := do
+  -- 1. Health + Register + input validation + duplicate username 409
+  let healthTxt ← expectOk "health" (← client.health)
+  expect "GET /health returns ok" (healthTxt.text == "ok")
+  let regBadNul ← expectOk "register nul username"
+    (← client.register ⟨"ali\x00ce", "pass!", "mfa"⟩)
+  let regBadNl ← expectOk "register newline username"
+    (← client.register ⟨"ali\nce", "pass!", "mfa"⟩)
+  expect "invalid usernames rejected with VaultError.invalidInput"
+    ((match regBadNul with | .error (.invalidInput _) => true | _ => false) &&
+     (match regBadNl with | .error (.invalidInput _) => true | _ => false))
+  let reg1 ← expectOk "register alice"
+    (← client.register ⟨"alice", "alice-pass!", aliceMfaSecret⟩)
+  expect "register alice returns ok" (reg1 == .ok ⟨"alice"⟩)
+  let regDup ← expectOk "register duplicate alice"
+    (← client.register ⟨"alice", "other", "other"⟩)
+  expect "duplicate register returns VaultError.userExists" (regDup == .error .userExists)
+  -- 2. Unauthenticated access (401 + WWW-Authenticate) & tampered HMAC token
+  let unauthRaw ← expectOk "unauth raw"
+    (← client.sendRaw ⟨.get, ["vault", "entries"], [], [], .empty, none⟩)
+  expect "unauthenticated /vault/entries -> 401 + WWW-Authenticate"
+    (unauthRaw.status.toCode == 401 &&
+     lookupHeader unauthRaw.headers "www-authenticate" == some "Bearer")
+  -- 3. Login + MFA retry + consumed replay + valid MFA + same-window MFA anti-replay
+  let (badLogin, _) ← expectOk "bad login"
+    (← client.login ⟨"alice", "wrong-pass"⟩)
+  expect "bad password returns invalidCredentials" (badLogin == .error .invalidCredentials)
+  let (okLogin, mfaTok?) ← expectOk "good login"
+    (← client.login ⟨"alice", "alice-pass!"⟩)
+  expect "good login returns mfaRequired=true" (okLogin == .ok ⟨"alice", true⟩)
+  let mfaTok ← match mfaTok? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: login did not mint mfaPending token")
+  let tamperedTag := ByteArray.mk (mfaTok.tag.data.map (· ^^^ 0xff))
+  let tamperedTok : SealedToken := { mfaTok with tag := tamperedTag }
+  let tamperedRes ← client.listEntries tamperedTok "alice"
+  expect "tampered HMAC token -> AuthError.badToken"
+    (match tamperedRes with | .error (.auth (.badToken _)) => true | _ => false)
+  let mfaVaultRaw ← expectOk "vault in mfaPending"
+    (← client.sendRaw ⟨.get, ["vault", "entries"], [],
+      [("authorization", "Bearer " ++ mfaTok.toText)], .empty, none⟩)
+  expect "GET /vault/entries in mfaPending -> 403" (mfaVaultRaw.status.toCode == 403)
+  let badCode := pickBadMfaCode aliceMfaSecret mfaStep
+  let (badMfa, mfaTok2?) ← expectOk "bad mfa"
+    (← client.verifyMfa mfaTok "alice" ⟨badCode⟩)
+  expect "bad MFA returns invalidMfa" (badMfa == .error .invalidMfa)
+  let mfaTok2 ← match mfaTok2? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: bad MFA did not rotate mfaPending token")
+  let aliceCode := deriveMfaCode aliceMfaSecret mfaStep
+  let mfaReplay ← client.verifyMfa mfaTok "alice" ⟨aliceCode⟩
+  expect "replaying consumed mfaPending token -> AuthError.replayed"
+    (match mfaReplay with | .error (.auth .replayed) => true | _ => false)
+  let (okMfa, aliceTok?) ← expectOk "valid mfa"
+    (← client.verifyMfa mfaTok2 "alice" ⟨aliceCode⟩)
+  expect "valid MFA returns active alice" (okMfa == .ok ⟨"alice"⟩)
+  let aliceTok ← match aliceTok? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: MFA did not mint active token")
+  let (_, mfaTokReplay?) ← expectOk "second login for mfa replay check"
+    (← client.login ⟨"alice", "alice-pass!"⟩)
+  let mfaTokReplay ← match mfaTokReplay? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: second login")
+  let (sameCodeRes, _) ← expectOk "reuse same MFA code"
+    (← client.verifyMfa mfaTokReplay "alice" ⟨aliceCode⟩)
+  expect "reusing same 30s MFA code on second login -> invalidMfa"
+    (sameCodeRes == .error .invalidMfa)
+  let _ ← expectOk "register charlie"
+    (← client.register ⟨"charlie", "charlie-pass!", charlieMfaSecret⟩)
+  let (_, cTok0?) ← expectOk "login charlie"
+    (← client.login ⟨"charlie", "charlie-pass!"⟩)
+  let mut cTok ← match cTok0? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: charlie login")
+  let cBad := pickBadMfaCode charlieMfaSecret mfaStep
+  for _ in [:maxMfaAttempts] do
+    let (res, nextTok?) ← expectOk "charlie bad mfa"
+      (← client.verifyMfa cTok "charlie" ⟨cBad⟩)
+    if res != .error .invalidMfa then
+      throw (IO.userError "FAIL: expected invalidMfa during lockout loop")
+    cTok ← match nextTok? with
+      | some t => pure t
+      | none => throw (IO.userError "FAIL: missing rotated token during lockout loop")
+  let afterLockout ← expectOk "charlie after MFA exhaustion"
+    (← client.sendRaw ⟨.post, ["auth", "mfa"], [],
+      [("authorization", "Bearer " ++ cTok.toText)],
+      .json (PolyFunServer.Schema.HasSchema.encodeJson (MfaReq.mk
+        (deriveMfaCode charlieMfaSecret mfaStep))), none⟩)
+  expect "exhausting MFA attempts closes session (403)"
+    (afterLockout.status.toCode == 403)
+  pure aliceTok
+
+/-- Exercise CRUD, IDOR isolation, concurrency, lock/unlock, step-up export, and logout. -/
+private def runVaultLifecycleTests (client : VaultClient) (aliceTok : SealedToken)
+    (mfaStep : Nat) (bobMfaSecret : String) : IO (SealedToken × SealedToken × Nat) := do
+  -- 4. Full vault CRUD + Int64 overflow boundary + optimistic concurrency
+  let createdRes ← expectOk "create entry 1"
+    (← client.createEntry aliceTok "alice" ⟨"github", "alice@gh", "enc:secret-1"⟩)
+  let entry1 ← match createdRes with
+    | .ok ⟨e, _⟩ => pure e
+    | .error err => throw (IO.userError s!"FAIL create entry 1: {reprStr err}")
+  expect "created entry has owner=alice, version=1"
+    (entry1.owner == "alice" && entry1.version == 1 && entry1.title == "github")
+  let overflowId : Nat := (1 <<< 64) + entry1.id
+  let overflowGet ← expectOk "overflow ID get"
+    (← client.getEntry aliceTok "alice" overflowId)
+  expect "Int64 overflow entry ID returns notFound (no wraparound)"
+    (overflowGet == .error .notFound)
+  let createdRes2 ← expectOk "create entry 2"
+    (← client.createEntry aliceTok "alice" ⟨"temp-note", "alice", "enc:temp"⟩)
+  let entry2 ← match createdRes2 with
+    | .ok ⟨e, _⟩ => pure e
+    | .error err => throw (IO.userError s!"FAIL create entry 2: {reprStr err}")
+  let ⟨entries, _⟩ ← expectOk "list entries" (← client.listEntries aliceTok "alice")
+  expect "listEntries returns 2 entries" (entries.length == 2)
+  let gotRes ← expectOk "get entry 1" (← client.getEntry aliceTok "alice" entry1.id)
+  expect "getEntry returns matching entry"
+    (match gotRes with | .ok ⟨e, _⟩ => e == entry1 | _ => false)
+  let updOk ← expectOk "update entry 1"
+    (← client.updateEntry aliceTok "alice" entry1.id
+      ⟨"github", "alice@gh", "enc:secret-2", 1⟩)
+  expect "updateEntry bumps version to 2"
+    (match updOk with
+     | .ok ⟨e, _⟩ => e.version == 2 && e.ciphertext == "enc:secret-2"
+     | _ => false)
+  let updStale ← expectOk "stale update"
+    (← client.updateEntry aliceTok "alice" entry1.id
+      ⟨"github", "alice@gh", "enc:stale", 1⟩)
+  expect "stale expectedVersion returns VaultError.versionConflict"
+    (updStale == .error .versionConflict)
+  let delOk ← expectOk "delete entry 2" (← client.deleteEntry aliceTok "alice" entry2.id)
+  expect "deleteEntry removes entry 2" (delOk == .ok ())
+  -- 5. Cross-user IDOR prevention + concurrent multi-task CRUD fan-out
+  let _ ← expectOk "register bob"
+    (← client.register ⟨"bob", "bob-pass!", bobMfaSecret⟩)
+  let (_, bobMfaTok?) ← expectOk "login bob"
+    (← client.login ⟨"bob", "bob-pass!"⟩)
+  let bobMfaTok ← match bobMfaTok? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: bob login")
+  let (_, bobTok?) ← expectOk "mfa bob"
+    (← client.verifyMfa bobMfaTok "bob" ⟨deriveMfaCode bobMfaSecret mfaStep⟩)
+  let bobTok ← match bobTok? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: bob mfa")
+  let bobGetAlice ← expectOk "bob get alice entry"
+    (← client.getEntry bobTok "bob" entry1.id)
+  let bobUpdAlice ← expectOk "bob update alice entry"
+    (← client.updateEntry bobTok "bob" entry1.id ⟨"pwn", "bob", "enc:x", 2⟩)
+  let bobDelAlice ← expectOk "bob delete alice entry"
+    (← client.deleteEntry bobTok "bob" entry1.id)
+  let ⟨bobEntries, _⟩ ← expectOk "bob list entries" (← client.listEntries bobTok "bob")
+  expect "IDOR prevented across GET/PUT/DELETE/LIST"
+    (bobGetAlice == .error .notFound &&
+     bobUpdAlice == .error .notFound &&
+     bobDelAlice == .error .notFound &&
+     bobEntries.isEmpty)
+  let mut tasks : Array (Task (Except IO.Error Bool)) := #[]
+  for i in [:6] do
+    let t ← IO.asTask do
+      let res ← client.createEntry bobTok "bob"
+        ⟨s!"concurrent-{i}", "bob", s!"enc:c-{i}"⟩
+      pure (match res with | .ok (.ok _) => true | _ => false)
+    tasks := tasks.push t
+  let mut allConcOk := true
+  for t in tasks do
+    let ok ← IO.ofExcept t.get
+    allConcOk := allConcOk && ok
+  let ⟨bobConcEntries, _⟩ ← expectOk "bob list after concurrent creates"
+    (← client.listEntries bobTok "bob")
+  expect "6 concurrent TCP creates persist cleanly under SQLite Mutex"
+    (allConcOk && bobConcEntries.length == 6)
+  -- 6. Lock / unlock lifecycle + replay rejection
+  let lockedTok? ← expectOk "lock alice" (← client.lock aliceTok "alice")
+  let lockedTok ← match lockedTok? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: lock did not return token")
+  let replayOldActive ← client.lock aliceTok "alice"
+  expect "replaying pre-lock active token -> AuthError.replayed"
+    (match replayOldActive with | .error (.auth .replayed) => true | _ => false)
+  let listWhileLockedResp ← expectOk "list while locked"
+    (← client.sendRaw ⟨.get, ["vault", "entries"], [],
+      [("authorization", "Bearer " ++ lockedTok.toText)], .empty, none⟩)
+  expect "GET /vault/entries while locked -> 403"
+    (listWhileLockedResp.status.toCode == 403)
+  let (unlockRes, aliceTok2?) ← expectOk "unlock alice"
+    (← client.unlock lockedTok "alice" ⟨"alice-pass!"⟩)
+  expect "unlock succeeds" (unlockRes == .ok ())
+  let aliceTok2 ← match aliceTok2? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: unlock did not return active token")
+  -- 7. Step-up export + single-use replay rejection
+  let exportWithoutStepUp ← expectOk "export without step-up"
+    (← client.sendRaw ⟨.post, ["vault", "export"], [],
+      [("authorization", "Bearer " ++ aliceTok2.toText)], .empty, none⟩)
+  expect "POST /vault/export in active -> 403"
+    (exportWithoutStepUp.status.toCode == 403)
+  let (stepUpRes, stepUpTok?) ← expectOk "step-up"
+    (← client.stepUp aliceTok2 "alice" ⟨"alice-pass!"⟩)
+  expect "step-up succeeds" (stepUpRes == .ok ())
+  let stepUpTok ← match stepUpTok? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: step-up did not return token")
+  let (⟨exported, _⟩, aliceTok3?) ← expectOk "export vault"
+    (← client.exportVault stepUpTok "alice")
+  expect "export returns alice's 1 remaining entry (v2)"
+    (exported.owner == "alice" &&
+     exported.entries.length == 1 &&
+     exported.entries.head?.map (·.ciphertext) == some "enc:secret-2")
+  let aliceTok3 ← match aliceTok3? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: export did not step down to active token")
+  let replayStepUp ← client.exportVault stepUpTok "alice"
+  expect "replaying single-use stepUp token -> AuthError.replayed"
+    (match replayStepUp with | .error (.auth .replayed) => true | _ => false)
+  -- 8. Logout on Bob's session (closed state blocks further access + rejects replay)
+  let bobClosedTok? ← expectOk "logout bob" (← client.logout bobTok "bob")
+  let bobClosedTok ← match bobClosedTok? with
+    | some t => pure t
+    | none => throw (IO.userError "FAIL: logout did not return closed token")
+  let bobReplay ← client.logout bobTok "bob"
+  let bobAfterClose ← expectOk "bob after logout"
+    (← client.sendRaw ⟨.get, ["vault", "entries"], [],
+      [("authorization", "Bearer " ++ bobClosedTok.toText)], .empty, none⟩)
+  expect "logout rejects replay (409) and closed token (403)"
+    ((match bobReplay with | .error (.auth .replayed) => true | _ => false) &&
+     bobAfterClose.status.toCode == 403)
+  pure (aliceTok3, stepUpTok, entry1.id)
+
 /-- Run the complete live TCP + SQLite test suite. -/
 def main : IO UInt32 := do
   let dbPath ← makeTempDbPath
@@ -86,236 +318,8 @@ def main : IO UInt32 := do
     let (savedAliceActiveTok, savedConsumedStepUpTok, savedEntryId) ←
       withVaultServer baseCfg fun srv ↦ do
         let client := VaultClient.loopback (← getServerPort srv)
-        -- 1. Health + Register + input validation + duplicate username 409
-        let healthTxt ← expectOk "health" (← client.health)
-        expect "GET /health returns ok" (healthTxt.text == "ok")
-        let regBadNul ← expectOk "register nul username"
-          (← client.register ⟨"ali\x00ce", "pass!", "mfa"⟩)
-        let regBadNl ← expectOk "register newline username"
-          (← client.register ⟨"ali\nce", "pass!", "mfa"⟩)
-        expect "invalid usernames rejected with VaultError.invalidInput"
-          ((match regBadNul with | .error (.invalidInput _) => true | _ => false) &&
-           (match regBadNl with | .error (.invalidInput _) => true | _ => false))
-        let reg1 ← expectOk "register alice"
-          (← client.register ⟨"alice", "alice-pass!", aliceMfaSecret⟩)
-        expect "register alice returns ok" (reg1 == .ok ⟨"alice"⟩)
-        let regDup ← expectOk "register duplicate alice"
-          (← client.register ⟨"alice", "other", "other"⟩)
-        expect "duplicate register returns VaultError.userExists" (regDup == .error .userExists)
-        -- 2. Unauthenticated access (401 + WWW-Authenticate) & tampered HMAC token
-        let unauthRaw ← expectOk "unauth raw"
-          (← client.sendRaw ⟨.get, ["vault", "entries"], [], [], .empty, none⟩)
-        expect "unauthenticated /vault/entries -> 401 + WWW-Authenticate"
-          (unauthRaw.status.toCode == 401 &&
-           lookupHeader unauthRaw.headers "www-authenticate" == some "Bearer")
-        -- 3. Login + MFA retry + consumed replay + valid MFA + same-window MFA anti-replay
-        let (badLogin, _) ← expectOk "bad login"
-          (← client.login ⟨"alice", "wrong-pass"⟩)
-        expect "bad password returns invalidCredentials" (badLogin == .error .invalidCredentials)
-        let (okLogin, mfaTok?) ← expectOk "good login"
-          (← client.login ⟨"alice", "alice-pass!"⟩)
-        expect "good login returns mfaRequired=true" (okLogin == .ok ⟨"alice", true⟩)
-        let mfaTok ← match mfaTok? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: login did not mint mfaPending token")
-        -- Tampering with a single byte of the HMAC tag is rejected with 401 badToken
-        let tamperedTag := ByteArray.mk (mfaTok.tag.data.map (· ^^^ 0xff))
-        let tamperedTok : SealedToken := { mfaTok with tag := tamperedTag }
-        let tamperedRes ← client.listEntries tamperedTok "alice"
-        expect "tampered HMAC token -> AuthError.badToken"
-          (match tamperedRes with | .error (.auth (.badToken _)) => true | _ => false)
-        -- In mfaPending, vault read is blocked with 403 Forbidden
-        let mfaVaultRaw ← expectOk "vault in mfaPending"
-          (← client.sendRaw ⟨.get, ["vault", "entries"], [],
-            [("authorization", "Bearer " ++ mfaTok.toText)], .empty, none⟩)
-        expect "GET /vault/entries in mfaPending -> 403" (mfaVaultRaw.status.toCode == 403)
-        -- Wrong MFA rotates a decremented mfaPending token; valid MFA advances to active
-        let badCode := pickBadMfaCode aliceMfaSecret mfaStep
-        let (badMfa, mfaTok2?) ← expectOk "bad mfa"
-          (← client.verifyMfa mfaTok "alice" ⟨badCode⟩)
-        expect "bad MFA returns invalidMfa" (badMfa == .error .invalidMfa)
-        let mfaTok2 ← match mfaTok2? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: bad MFA did not rotate mfaPending token")
-        let aliceCode := deriveMfaCode aliceMfaSecret mfaStep
-        let mfaReplay ← client.verifyMfa mfaTok "alice" ⟨aliceCode⟩
-        expect "replaying consumed mfaPending token -> AuthError.replayed"
-          (match mfaReplay with | .error (.auth .replayed) => true | _ => false)
-        let (okMfa, aliceTok?) ← expectOk "valid mfa"
-          (← client.verifyMfa mfaTok2 "alice" ⟨aliceCode⟩)
-        expect "valid MFA returns active alice" (okMfa == .ok ⟨"alice"⟩)
-        let aliceTok ← match aliceTok? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: MFA did not mint active token")
-        -- Same-window MFA code replay on a second login is rejected via `last_mfa_step`!
-        let (_, mfaTokReplay?) ← expectOk "second login for mfa replay check"
-          (← client.login ⟨"alice", "alice-pass!"⟩)
-        let mfaTokReplay ← match mfaTokReplay? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: second login")
-        let (sameCodeRes, _) ← expectOk "reuse same MFA code"
-          (← client.verifyMfa mfaTokReplay "alice" ⟨aliceCode⟩)
-        expect "reusing same 30s MFA code on second login -> invalidMfa"
-          (sameCodeRes == .error .invalidMfa)
-        -- Exhausting `maxMfaAttempts` transitions the session to `.closed` (403 on next attempt)
-        let _ ← expectOk "register charlie"
-          (← client.register ⟨"charlie", "charlie-pass!", charlieMfaSecret⟩)
-        let (_, cTok0?) ← expectOk "login charlie"
-          (← client.login ⟨"charlie", "charlie-pass!"⟩)
-        let mut cTok ← match cTok0? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: charlie login")
-        let cBad := pickBadMfaCode charlieMfaSecret mfaStep
-        for _ in [:maxMfaAttempts] do
-          let (res, nextTok?) ← expectOk "charlie bad mfa"
-            (← client.verifyMfa cTok "charlie" ⟨cBad⟩)
-          if res != .error .invalidMfa then
-            throw (IO.userError "FAIL: expected invalidMfa during lockout loop")
-          cTok ← match nextTok? with
-            | some t => pure t
-            | none => throw (IO.userError "FAIL: missing rotated token during lockout loop")
-        let afterLockout ← expectOk "charlie after MFA exhaustion"
-          (← client.sendRaw ⟨.post, ["auth", "mfa"], [],
-            [("authorization", "Bearer " ++ cTok.toText)],
-            .json (PolyFunServer.Schema.HasSchema.encodeJson (MfaReq.mk
-              (deriveMfaCode charlieMfaSecret mfaStep))), none⟩)
-        expect "exhausting MFA attempts closes session (403)"
-          (afterLockout.status.toCode == 403)
-        -- 4. Full vault CRUD + Int64 overflow boundary + optimistic concurrency
-        let createdRes ← expectOk "create entry 1"
-          (← client.createEntry aliceTok "alice" ⟨"github", "alice@gh", "enc:secret-1"⟩)
-        let entry1 ← match createdRes with
-          | .ok ⟨e, _⟩ => pure e
-          | .error err => throw (IO.userError s!"FAIL create entry 1: {reprStr err}")
-        expect "created entry has owner=alice, version=1"
-          (entry1.owner == "alice" && entry1.version == 1 && entry1.title == "github")
-        -- `2^64 + entry1.id` must NOT wrap to `entry1.id` in SQLite!
-        let overflowId : Nat := (1 <<< 64) + entry1.id
-        let overflowGet ← expectOk "overflow ID get"
-          (← client.getEntry aliceTok "alice" overflowId)
-        expect "Int64 overflow entry ID returns notFound (no wraparound)"
-          (overflowGet == .error .notFound)
-        let createdRes2 ← expectOk "create entry 2"
-          (← client.createEntry aliceTok "alice" ⟨"temp-note", "alice", "enc:temp"⟩)
-        let entry2 ← match createdRes2 with
-          | .ok ⟨e, _⟩ => pure e
-          | .error err => throw (IO.userError s!"FAIL create entry 2: {reprStr err}")
-        let ⟨entries, _⟩ ← expectOk "list entries" (← client.listEntries aliceTok "alice")
-        expect "listEntries returns 2 entries" (entries.length == 2)
-        let gotRes ← expectOk "get entry 1" (← client.getEntry aliceTok "alice" entry1.id)
-        expect "getEntry returns matching entry"
-          (match gotRes with | .ok ⟨e, _⟩ => e == entry1 | _ => false)
-        let updOk ← expectOk "update entry 1"
-          (← client.updateEntry aliceTok "alice" entry1.id
-            ⟨"github", "alice@gh", "enc:secret-2", 1⟩)
-        expect "updateEntry bumps version to 2"
-          (match updOk with
-           | .ok ⟨e, _⟩ => e.version == 2 && e.ciphertext == "enc:secret-2"
-           | _ => false)
-        let updStale ← expectOk "stale update"
-          (← client.updateEntry aliceTok "alice" entry1.id
-            ⟨"github", "alice@gh", "enc:stale", 1⟩)
-        expect "stale expectedVersion returns VaultError.versionConflict"
-          (updStale == .error .versionConflict)
-        let delOk ← expectOk "delete entry 2" (← client.deleteEntry aliceTok "alice" entry2.id)
-        expect "deleteEntry removes entry 2" (delOk == .ok ())
-        -- 5. Cross-user IDOR prevention + concurrent multi-task CRUD fan-out
-        let _ ← expectOk "register bob"
-          (← client.register ⟨"bob", "bob-pass!", bobMfaSecret⟩)
-        let (_, bobMfaTok?) ← expectOk "login bob"
-          (← client.login ⟨"bob", "bob-pass!"⟩)
-        let bobMfaTok ← match bobMfaTok? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: bob login")
-        let (_, bobTok?) ← expectOk "mfa bob"
-          (← client.verifyMfa bobMfaTok "bob" ⟨deriveMfaCode bobMfaSecret mfaStep⟩)
-        let bobTok ← match bobTok? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: bob mfa")
-        let bobGetAlice ← expectOk "bob get alice entry"
-          (← client.getEntry bobTok "bob" entry1.id)
-        let bobUpdAlice ← expectOk "bob update alice entry"
-          (← client.updateEntry bobTok "bob" entry1.id ⟨"pwn", "bob", "enc:x", 2⟩)
-        let bobDelAlice ← expectOk "bob delete alice entry"
-          (← client.deleteEntry bobTok "bob" entry1.id)
-        let ⟨bobEntries, _⟩ ← expectOk "bob list entries" (← client.listEntries bobTok "bob")
-        expect "IDOR prevented across GET/PUT/DELETE/LIST"
-          (bobGetAlice == .error .notFound &&
-           bobUpdAlice == .error .notFound &&
-           bobDelAlice == .error .notFound &&
-           bobEntries.isEmpty)
-        -- Spawn 6 concurrent tasks writing Bob's entries simultaneously over live TCP
-        let mut tasks : Array (Task (Except IO.Error Bool)) := #[]
-        for i in [:6] do
-          let t ← IO.asTask do
-            let res ← client.createEntry bobTok "bob"
-              ⟨s!"concurrent-{i}", "bob", s!"enc:c-{i}"⟩
-            pure (match res with | .ok (.ok _) => true | _ => false)
-          tasks := tasks.push t
-        let mut allConcOk := true
-        for t in tasks do
-          let ok ← IO.ofExcept t.get
-          allConcOk := allConcOk && ok
-        let ⟨bobConcEntries, _⟩ ← expectOk "bob list after concurrent creates"
-          (← client.listEntries bobTok "bob")
-        expect "6 concurrent TCP creates persist cleanly under SQLite Mutex"
-          (allConcOk && bobConcEntries.length == 6)
-        -- 6. Lock / unlock lifecycle + replay rejection
-        let lockedTok? ← expectOk "lock alice" (← client.lock aliceTok "alice")
-        let lockedTok ← match lockedTok? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: lock did not return token")
-        let replayOldActive ← client.lock aliceTok "alice"
-        expect "replaying pre-lock active token -> AuthError.replayed"
-          (match replayOldActive with | .error (.auth .replayed) => true | _ => false)
-        let listWhileLockedResp ← expectOk "list while locked"
-          (← client.sendRaw ⟨.get, ["vault", "entries"], [],
-            [("authorization", "Bearer " ++ lockedTok.toText)], .empty, none⟩)
-        expect "GET /vault/entries while locked -> 403"
-          (listWhileLockedResp.status.toCode == 403)
-        let (unlockRes, aliceTok2?) ← expectOk "unlock alice"
-          (← client.unlock lockedTok "alice" ⟨"alice-pass!"⟩)
-        expect "unlock succeeds" (unlockRes == .ok ())
-        let aliceTok2 ← match aliceTok2? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: unlock did not return active token")
-        -- 7. Step-up export + single-use replay rejection
-        let exportWithoutStepUp ← expectOk "export without step-up"
-          (← client.sendRaw ⟨.post, ["vault", "export"], [],
-            [("authorization", "Bearer " ++ aliceTok2.toText)], .empty, none⟩)
-        expect "POST /vault/export in active -> 403"
-          (exportWithoutStepUp.status.toCode == 403)
-        let (stepUpRes, stepUpTok?) ← expectOk "step-up"
-          (← client.stepUp aliceTok2 "alice" ⟨"alice-pass!"⟩)
-        expect "step-up succeeds" (stepUpRes == .ok ())
-        let stepUpTok ← match stepUpTok? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: step-up did not return token")
-        let (⟨exported, _⟩, aliceTok3?) ← expectOk "export vault"
-          (← client.exportVault stepUpTok "alice")
-        expect "export returns alice's 1 remaining entry (v2)"
-          (exported.owner == "alice" &&
-           exported.entries.length == 1 &&
-           exported.entries.head?.map (·.ciphertext) == some "enc:secret-2")
-        let aliceTok3 ← match aliceTok3? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: export did not step down to active token")
-        let replayStepUp ← client.exportVault stepUpTok "alice"
-        expect "replaying single-use stepUp token -> AuthError.replayed"
-          (match replayStepUp with | .error (.auth .replayed) => true | _ => false)
-        -- 8. Logout on Bob's session (closed state blocks further access + rejects replay)
-        let bobClosedTok? ← expectOk "logout bob" (← client.logout bobTok "bob")
-        let bobClosedTok ← match bobClosedTok? with
-          | some t => pure t
-          | none => throw (IO.userError "FAIL: logout did not return closed token")
-        let bobReplay ← client.logout bobTok "bob"
-        let bobAfterClose ← expectOk "bob after logout"
-          (← client.sendRaw ⟨.get, ["vault", "entries"], [],
-            [("authorization", "Bearer " ++ bobClosedTok.toText)], .empty, none⟩)
-        expect "logout rejects replay (409) and closed token (403)"
-          ((match bobReplay with | .error (.auth .replayed) => true | _ => false) &&
-           bobAfterClose.status.toCode == 403)
-        pure (aliceTok3, stepUpTok, entry1.id)
+        let aliceTok ← runAuthAndMfaTests client mfaStep aliceMfaSecret charlieMfaSecret
+        runVaultLifecycleTests client aliceTok mfaStep bobMfaSecret
     -- 9. FULL SERVER RESTART against the same SQLite database file!
     IO.println "Restarting vault server against the same SQLite DB..."
     withVaultServer baseCfg fun srv2 ↦ do

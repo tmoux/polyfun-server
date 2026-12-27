@@ -19,7 +19,7 @@ Proves kernel-verified routing, codec, charge-bound, and state-focus theorems:
   under `WellFormedAt api s = true` recovers the exact typed request.
 * `ApiSpec.decodeResponseAt_encodeResponseAt`: decoding an encoded response always
   recovers the exact typed (possibly refined) response.
-* `httpClient_apply_httpServer`, `httpClient_apply_httpServerExcept`: end-to-end
+* `httpClient_apply_httpServer`, `httpClient_apply_httpServerExcept_ok`: end-to-end
   stateless HTTP adapter round-trip theorems.
 * `httpServer_withinCharge`, `httpServerExcept_withinCharge`, `httpClient_withinCharge`:
   charge bounds proving at most one underlying handler invocation per call.

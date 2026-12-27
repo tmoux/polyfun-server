@@ -7,3 +7,7 @@ build/
 result
 result-*
 .direnv/
+*.db
+*.db-wal
+*.db-shm
+.vault-session
