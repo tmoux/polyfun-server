@@ -6,6 +6,7 @@ public import PolyFunServer.Http.Codec
 public import PolyFunServer.Http.Middleware
 public import PolyFunServer.Http.Observability
 public import PolyFunServer.Http.Server
+public import PolyFunServer.Http.Stream
 public import PolyFunServer.Http.Client
 public import PolyFunServer.Http.Pool
 
