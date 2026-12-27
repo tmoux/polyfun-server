@@ -1,0 +1,127 @@
+module
+
+public import PolyFunServer.Api.Wire
+public import PolyFunServer.Schema
+
+/-!
+# HTTP error types and codecs
+
+Supports both error handling styles:
+
+* **Typed fallible endpoints (`Except E α`)**: `HttpErrorCodec E` maps domain errors
+  to non-success HTTP status codes plus canonical JSON payloads (`LawfulHttpErrorCodec`).
+* **Ad-hoc handler errors (`ExceptT HttpError m`)**: `HttpError` carries status,
+  machine-readable code, message, and optional extra headers.
+* **Routing and client errors**: `RouteError` (404 / 405 + `Allow` / 400) and
+  `ClientError`.
+-/
+
+@[expose] public section
+
+namespace PolyFunServer.Api
+
+open PolyFunServer.Schema
+
+/-- Structured HTTP error value for ad-hoc short-circuiting via `ExceptT HttpError m`. -/
+structure HttpError where
+  /-- HTTP status code (typically 4xx or 5xx). -/
+  status : Std.Http.Status
+  /-- Short machine-readable error code (e.g. `"not_found"`, `"unauthorized"`). -/
+  code : String
+  /-- Human-readable error description. -/
+  message : String
+  /-- Optional extra response headers (e.g. `Retry-After`, `Allow`). -/
+  headers : List (String × String) := []
+  deriving Repr
+
+namespace HttpError
+
+/-- Construct a `400 Bad Request` error. -/
+def badRequest (message : String) (code : String := "bad_request") : HttpError :=
+  ⟨.badRequest, code, message, []⟩
+
+/-- Construct a `401 Unauthorized` error. -/
+def unauthorized (message : String) (code : String := "unauthorized") : HttpError :=
+  ⟨.unauthorized, code, message, []⟩
+
+/-- Construct a `403 Forbidden` error. -/
+def forbidden (message : String) (code : String := "forbidden") : HttpError :=
+  ⟨.forbidden, code, message, []⟩
+
+/-- Construct a `404 Not Found` error. -/
+def notFound (message : String) (code : String := "not_found") : HttpError :=
+  ⟨.notFound, code, message, []⟩
+
+/-- Construct a `405 Method Not Allowed` error with a deduplicated `allow` header. -/
+def methodNotAllowed (allowed : List Std.Http.Method) : HttpError :=
+  let allowVal := String.intercalate ", " (allowed.eraseDups.map toString)
+  ⟨.methodNotAllowed, "method_not_allowed", "Method not allowed", [("allow", allowVal)]⟩
+
+/-- Construct a `409 Conflict` error. -/
+def conflict (message : String) (code : String := "conflict") : HttpError :=
+  ⟨.conflict, code, message, []⟩
+
+/-- Construct a `413 Payload Too Large` error. -/
+def payloadTooLarge (message : String := "Payload too large") : HttpError :=
+  ⟨.payloadTooLarge, "payload_too_large", message, []⟩
+
+/-- Construct a `429 Too Many Requests` error with a `retry-after` header. -/
+def tooManyRequests (retryAfter : String) (message : String := "Too many requests") : HttpError :=
+  ⟨.tooManyRequests, "too_many_requests", message, [("retry-after", retryAfter)]⟩
+
+/-- Construct a `500 Internal Server Error`. -/
+def internalServerError (message : String := "Internal server error") : HttpError :=
+  ⟨.internalServerError, "internal_server_error", message, []⟩
+
+/-- Render an `HttpError` as a JSON `HttpResponse`. -/
+def toHttpResponse (e : HttpError) : HttpResponse HttpBody where
+  status := e.status
+  headers := e.headers
+  body := .json (Lean.Json.mkObj [("code", Lean.Json.str e.code),
+    ("message", Lean.Json.str e.message)])
+
+end HttpError
+
+/-- Typeclass mapping a typed domain error `E` to an HTTP status and JSON schema. -/
+class HttpErrorCodec (E : Type) extends HasSchema E where
+  /-- HTTP status code emitted when this error is returned. -/
+  toStatus : E → Std.Http.Status
+
+/-- Lawfulness witness ensuring a typed domain error codec is lossless and never collides
+with 2xx success statuses. -/
+class LawfulHttpErrorCodec (E : Type) [inst : HttpErrorCodec E] : Prop
+    extends LawfulHasSchema E where
+  /-- Every error value maps to a non-2xx HTTP status. -/
+  status_nonSuccess : ∀ e : E, isSuccessStatus (inst.toStatus e) = false
+
+/-- Outcome of routing a request that did not match an active endpoint. -/
+inductive RouteError : Type where
+  /-- No route matched the request path. -/
+  | notFound
+  /-- Path matched at least one route, but not with the request's HTTP method. -/
+  | methodNotAllowed (allowed : List Std.Http.Method)
+  /-- Path and method matched, but a capture, query, header, or body failed to decode. -/
+  | badRequest (detail : String)
+  deriving DecidableEq, BEq, Repr
+
+namespace RouteError
+
+/-- Convert a `RouteError` into a standard `HttpError`. -/
+def toHttpError : RouteError → HttpError
+  | .notFound => HttpError.notFound "Route not found"
+  | .methodNotAllowed allowed => HttpError.methodNotAllowed allowed
+  | .badRequest detail => HttpError.badRequest detail
+
+/-- Render a `RouteError` directly to an `HttpResponse`. -/
+def toHttpResponse (e : RouteError) : HttpResponse HttpBody :=
+  e.toHttpError.toHttpResponse
+
+end RouteError
+
+/-- Errors surfaced by a typed HTTP client when decoding a server response. -/
+inductive ClientError : Type where
+  /-- Response status, headers, or body failed to decode. -/
+  | decodeError (detail : String)
+  deriving DecidableEq, BEq, Repr
+
+end PolyFunServer.Api

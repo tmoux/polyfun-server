@@ -1,0 +1,165 @@
+module
+
+public import Lean.Data.Json
+public import Std.Http.Data.Method
+public import Std.Http.Data.Status
+public import PolyFunServer.Core
+
+/-!
+# Pure HTTP wire model
+
+This module defines the transport-independent HTTP request/response types and the
+polynomial functor `HttpWire` on which routing, error handling, authentication, and
+rate-limiting middleware operate.
+
+Using structured `HttpBody` (rather than raw JSON text) keeps all codec and routing
+round-trip theorems verified purely in the Lean kernel without assuming unproved
+axioms about JSON text parsing.
+
+## Main definitions
+
+* `HttpBody`: empty, JSON, or raw typed bytes.
+* `HttpRequest`, `HttpResponse`: pure HTTP messages reusing `Std.Http.Method` and
+  `Std.Http.Status`.
+* `HttpWire`: the polynomial functor `HttpRequest Body → HttpResponse Body`.
+* `normalizeHeaderName`, `lookupHeader`, `extractHeader`, `lookupQuery`,
+  `hasQueryFlag`: header and query lookup helpers.
+-/
+
+@[expose] public section
+
+namespace PolyFunServer.Api
+
+open PFunctor
+
+/-- Structured HTTP message body representation. -/
+inductive HttpBody : Type where
+  /-- No body payload (e.g. `GET`, `DELETE`, `204 No Content`). -/
+  | empty
+  /-- Parsed JSON payload (`application/json`). -/
+  | json (value : Lean.Json)
+  /-- Raw opaque bytes with an explicit `Content-Type`. -/
+  | raw (contentType : String) (bytes : ByteArray)
+  deriving BEq
+
+instance : Repr HttpBody where
+  reprPrec
+    | .empty, _ => "HttpBody.empty"
+    | .json value, p => Repr.addAppParen ("HttpBody.json " ++ repr value.compress) p
+    | .raw ct bytes, p =>
+      Repr.addAppParen ("HttpBody.raw " ++ repr ct ++ " " ++ repr bytes.data) p
+
+/-- Pure HTTP request message parameterized by its body representation. -/
+structure HttpRequest (Body : Type := HttpBody) where
+  /-- HTTP verb. -/
+  method : Std.Http.Method
+  /-- Decoded path segments (`/` is `[]`, `/a/b` is `["a", "b"]`). -/
+  path : List String := []
+  /-- Decoded query parameters (`?flag` is `("flag", none)`, `?k=v` is `("k", some "v")`). -/
+  query : List (String × Option String) := []
+  /-- Request headers; names are compared ASCII case-insensitively. -/
+  headers : List (String × String) := []
+  /-- Request body payload. -/
+  body : Body
+  /-- Optional peer address populated by the transport layer. -/
+  remoteAddr : Option String := none
+  deriving Repr
+
+/-- Pure HTTP response message parameterized by its body representation. -/
+structure HttpResponse (Body : Type := HttpBody) where
+  /-- HTTP status code. -/
+  status : Std.Http.Status
+  /-- Response headers; names are compared ASCII case-insensitively. -/
+  headers : List (String × String) := []
+  /-- Response body payload. -/
+  body : Body
+  deriving Repr
+
+/-- Polynomial functor of stateless HTTP request/response exchanges. -/
+abbrev HttpWire (Body : Type := HttpBody) : PFunctor.{0, 0} where
+  A := HttpRequest Body
+  B _ := HttpResponse Body
+
+/-- Exposed 2xx success predicate on `Std.Http.Status` (kernel-reducible, matching
+`Std.Http.Status.isSuccess`). -/
+def isSuccessStatus : Std.Http.Status → Bool
+  | .ok | .created | .accepted | .nonAuthoritativeInformation | .noContent
+  | .resetContent | .partialContent | .multiStatus | .alreadyReported | .imUsed => true
+  | .other c => decide (200 ≤ c.code ∧ c.code < 300)
+  | _ => false
+
+/-- Compare two `Std.Http.Status` values by their RFC 9110 numeric status code. -/
+def statusCodeEq (a b : Std.Http.Status) : Bool :=
+  a.toCode == b.toCode
+
+@[simp] theorem statusCodeEq_self (s : Std.Http.Status) : statusCodeEq s s = true := by
+  simp [statusCodeEq]
+
+/-- ASCII lowercase folding for strings (used for case-insensitive header names,
+media types, and boolean query flag values). Uses `List.map Char.toLower` so it
+reduces in the kernel for `decide` proofs. -/
+def asciiToLower (s : String) : String :=
+  String.ofList (s.toList.map Char.toLower)
+
+/-- Normalize an HTTP header name to ASCII lowercase. -/
+abbrev normalizeHeaderName (name : String) : String :=
+  asciiToLower name
+
+@[simp] theorem asciiToLower_idem (s : String) :
+    asciiToLower (asciiToLower s) = asciiToLower s := by
+  simp [asciiToLower, List.map_map, Function.comp_def]
+
+/-- Look up the first header whose normalized name matches `normalizeHeaderName name`. -/
+def lookupHeader (headers : List (String × String)) (name : String) : Option String :=
+  let target := normalizeHeaderName name
+  (headers.find? fun h ↦ normalizeHeaderName h.1 == target).map Prod.snd
+
+/-- Extract and remove the first header matching `normalizeHeaderName name`. -/
+def extractHeader (headers : List (String × String)) (name : String) :
+    Option (String × List (String × String)) :=
+  go (normalizeHeaderName name) headers
+where
+  /-- Walk `headers` once comparing against the already-normalized `target`. -/
+  go (target : String) : List (String × String) → Option (String × List (String × String))
+    | [] => none
+    | (k, v) :: rest =>
+      if normalizeHeaderName k == target then some (v, rest)
+      else (go target rest).map fun (found, tail) ↦ (found, (k, v) :: tail)
+
+@[simp] theorem lookupHeader_cons_self (name v : String) (rest : List (String × String)) :
+    lookupHeader ((normalizeHeaderName name, v) :: rest) name = some v := by
+  simp [lookupHeader]
+
+theorem lookupHeader_cons_of_ne {k name : String} (v : String) (rest : List (String × String))
+    (hne : normalizeHeaderName k ≠ normalizeHeaderName name) :
+    lookupHeader ((k, v) :: rest) name = lookupHeader rest name := by
+  simp [lookupHeader, beq_eq_false_iff_ne.mpr hne]
+
+@[simp] theorem extractHeader_cons_self (name v : String) (rest : List (String × String)) :
+    extractHeader ((normalizeHeaderName name, v) :: rest) name = some (v, rest) := by
+  simp [extractHeader, extractHeader.go]
+
+/-- Look up the first query parameter with exact name `name`. -/
+def lookupQuery (query : List (String × Option String)) (name : String) :
+    Option (Option String) :=
+  (query.find? fun q ↦ q.1 == name).map Prod.snd
+
+@[simp] theorem lookupQuery_cons_self (name : String) (v : Option String)
+    (rest : List (String × Option String)) :
+    lookupQuery ((name, v) :: rest) name = some v := by
+  simp [lookupQuery]
+
+theorem lookupQuery_cons_of_ne {k name : String} (v : Option String)
+    (rest : List (String × Option String)) (hne : k ≠ name) :
+    lookupQuery ((k, v) :: rest) name = lookupQuery rest name := by
+  simp [lookupQuery, beq_eq_false_iff_ne.mpr hne]
+
+/-- Return `true` iff a query flag named `name` is present (`?flag`, `?flag=`,
+`?flag=true` case-insensitively, or `?flag=1`). -/
+def hasQueryFlag (query : List (String × Option String)) (name : String) : Bool :=
+  match lookupQuery query name with
+  | none => false
+  | some none => true
+  | some (some v) => v == "" || asciiToLower v == "true" || v == "1"
+
+end PolyFunServer.Api

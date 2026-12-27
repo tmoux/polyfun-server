@@ -1,0 +1,18 @@
+module
+
+public import PolyFunServer.Api.Wire
+public import PolyFunServer.Api.Error
+public import PolyFunServer.Api.Response
+public import PolyFunServer.Api.Spec
+public import PolyFunServer.Api.Compile
+public import PolyFunServer.Api.Route
+public import PolyFunServer.Api.Middleware
+public import PolyFunServer.Api.Soundness
+
+/-!
+# `polyfun-server-api`
+
+Pure, transport-independent typed HTTP API specification DSL, two-phase router,
+polynomial-functor middleware, static introspection, and kernel-verified routing
+and response codec soundness theorems.
+-/

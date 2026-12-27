@@ -1,0 +1,28 @@
+name = "polyfun-server-api"
+defaultTargets = ["PolyFunServer.Api"]
+packagesDir = "../../.lake/packages"
+buildDir = "../../.lake/build"
+testDriver = "PolyFunServer.ApiTest"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["PolyFunServer.Api"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "polyfun-server-core"
+path = "../polyfun-server-core"
+
+[[lean_lib]]
+name = "PolyFunServer.Api"
+roots = ["PolyFunServer.Api"]
+globs = ["PolyFunServer.Api", "PolyFunServer.Api.+"]
+
+[[lean_lib]]
+name = "PolyFunServer.ApiTest"
+globs = ["PolyFunServer.ApiTest.+"]
