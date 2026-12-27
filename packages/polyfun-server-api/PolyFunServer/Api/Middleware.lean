@@ -1,6 +1,7 @@
 module
 
 public import PolyFunServer.Api.Route
+public import PolyFunServer.Api.Group
 
 /-!
 # Stateless HTTP router and client middleware
@@ -14,11 +15,15 @@ stateless `ApiSpec PUnit PUnit`:
   ad-hoc `ExceptT HttpError m` handlers.
 * `httpClient`: `Middleware (api.toPFunctor.withExcept ClientError) (HttpWire HttpBody)`.
 * `httpAdapter`: `Adapter` pairing `httpServer` and `httpClient`.
+* `ApiGroup.toHttpServer`, `ApiGroup.ServerExcept`, `ApiGroup.toHttpServerExcept`: direct
+  record-backed stateless server compilation (including `ExceptT HttpError m` short-circuiting).
 -/
 
 @[expose] public section
 
 namespace PolyFunServer.Api
+
+universe v
 
 open PFunctor PolyFunServer.Core
 
@@ -64,5 +69,25 @@ def httpAdapter (api : ApiSpec PUnit PUnit) :
     Adapter (api.toPFunctor.withExcept ClientError) (HttpWire HttpBody) api.toPFunctor PUnit where
   server := httpServer api
   client := Handler.Stateful.lift (httpClient api)
+
+/-- Compile a stateless `ApiGroup.Server` into a full HTTP wire handler via `httpServer`. -/
+def ApiGroup.toHttpServer {G : Type 1} [ApiGroup.{v} G PUnit PUnit]
+    {m : Type → Type v} [Monad m] {g : G} (srv : ApiGroup.Server m g) :
+    Handler m (HttpWire HttpBody) :=
+  (httpServer (HasApiSpec.toApiSpec g)).apply (ApiGroup.toPFunctorHandler srv)
+
+/-- Named stateless handler record whose endpoints run in `ExceptT HttpError m`. -/
+abbrev ApiGroup.ServerExcept {G : Type 1} [ApiGroup.{v} G PUnit PUnit]
+    (m : Type → Type v) (g : G) : Type v :=
+  ApiGroup.Server (ExceptT HttpError m) g
+
+/-- Compile a stateless `ApiGroup.ServerExcept` into a full HTTP wire handler via
+`httpServerExcept` and `Handler.exceptAnswers`, allowing any endpoint to short-circuit with an
+`HttpError`. -/
+def ApiGroup.toHttpServerExcept {G : Type 1} [ApiGroup.{v} G PUnit PUnit]
+    {m : Type → Type v} [Monad m] {g : G} (srv : ApiGroup.ServerExcept m g) :
+    Handler m (HttpWire HttpBody) :=
+  (httpServerExcept (HasApiSpec.toApiSpec g)).apply
+    (Handler.exceptAnswers (ApiGroup.toPFunctorHandler srv))
 
 end PolyFunServer.Api

@@ -716,9 +716,80 @@ def outerSrv : ApiGroup.Server Id outerRoutes :=
                read := fun _ _ ↦ none } }
 
 example : (HasApiSpec.toApiSpec outerRoutes).BorrowStays := by
-  dsimp only [HasApiSpec.toApiSpec, OuterStatefulGroup.toApiSpec, Focused.guardBorrow,
-    ActiveItemGroup.toApiSpec, outerRoutes]
+  dsimp only [outerRoutes]
   api_borrow_stays
+
+example : (HasApiSpec.toApiSpec outerRoutes).Lawful := by
+  dsimp only [outerRoutes]
+  api_lawful
+
+/-! ## Parameterized `deriving ApiGroup`, `toHttpServerExcept`, and `ignoringCtx` -/
+
+/-- Generic CRUD route group parameterized by item type and schema instances. -/
+structure CrudRoutes (Entity : Type) [HasSchema Entity] [LawfulHasSchema Entity] where
+  /-- List all entities. -/
+  list : Endpoint := "all" :> Get (List Entity)
+  /-- Fetch one entity by numeric id. -/
+  get : Endpoint := Capture "id" Nat :> Get (Option Entity)
+  deriving ApiGroup
+
+abbrev itemCrudRoutes : CrudRoutes Item := {}
+
+example : (HasApiSpec.toApiSpec itemCrudRoutes).Lawful := by
+  dsimp only [itemCrudRoutes]
+  api_lawful
+
+def itemCrudExceptSrv : ApiGroup.ServerExcept Id itemCrudRoutes :=
+  { list := pure [⟨1, "one"⟩]
+    get := fun id ↦
+      if id == 1 then pure (some ⟨1, "one"⟩)
+      else throw (HttpError.forbidden "denied") }
+
+def itemCrudHttp : Handler Id (HttpWire HttpBody) :=
+  ApiGroup.toHttpServerExcept itemCrudExceptSrv
+
+example : (itemCrudHttp ⟨.get, ["all"], [], [], .empty, none⟩).status = .ok := rfl
+example : (itemCrudHttp ⟨.get, ["1"], [], [], .empty, none⟩).status = .ok := rfl
+example : (itemCrudHttp ⟨.get, ["2"], [], [], .empty, none⟩).status = .forbidden := rfl
+
+-- Mixed `ServerWithCtx`: read ambient context on `health` and ignore it on `list`.
+def mixedCtxSrv : ApiGroup.ServerWithCtx String Id ({} : HealthGroup) :=
+  { health := fun tag ↦ (⟨tag⟩ : PlainText)
+    list := Endpoint.HandlerT.ignoringCtx (Ctx := String) (m := Id)
+      (ep := listItemsEp) (fun _ _ ↦ []) }
+
+example : (ApiGroup.toHandlerWithCtx mixedCtxSrv)
+    ⟨"hdr", ⟨PUnit.unit, .inl ⟨⟨PUnit.unit, rfl⟩, ()⟩⟩⟩ = (⟨"hdr"⟩ : PlainText) := rfl
+example : (ApiGroup.toHandlerWithCtx mixedCtxSrv)
+    ⟨"hdr", ⟨PUnit.unit, .inr ⟨⟨PUnit.unit, rfl⟩, (none, false)⟩⟩⟩ = ([] : List Item) := rfl
+
+-- Regression test: multi-field `ApiGroup` with fields named `g`, `F`, and nested group.
+/-- Route group whose field names intentionally collide with generated binder names. -/
+structure ShadowFieldGroup where
+  /-- Field named `g`. -/
+  g : Endpoint := healthEp
+  /-- Field named `F`. -/
+  F : Endpoint := deleteItemEp
+  /-- Nested group following colliding names. -/
+  sub : HealthGroup := {}
+  deriving ApiGroup
+
+example : (HasApiSpec.toApiSpec ({} : ShadowFieldGroup)).Lawful := by
+  api_lawful
+
+-- Regression test: `ApiGroup.toHttpServer` works for `Type → Type 1` monads.
+private abbrev M1 (α : Type) : Type 1 := ULift.{1} α
+
+private instance : Monad M1 where
+  pure a := ⟨a⟩
+  bind x f := f x.down
+
+private def itemCrudSrv1 : ApiGroup.Server M1 itemCrudRoutes :=
+  { list := ⟨[]⟩
+    get := fun _ ↦ ⟨none⟩ }
+
+example : ((ApiGroup.toHttpServer itemCrudSrv1)
+    ⟨.get, ["all"], [], [], .empty, none⟩).down.status = .ok := rfl
 
 -- Regression tests from M4 adversarial review:
 -- 1. Empty `Type 1` and 1-field `deriving ApiGroup` (both `Endpoint` and wrapped nested group).

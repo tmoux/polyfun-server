@@ -45,7 +45,7 @@ instance vaultSealer_lawful (keyRing : KeyRing) : (vaultSealer keyRing).Lawful :
 
 /-- Lawfulness of `publicApi` request/response codecs. -/
 theorem publicApi_lawful : publicApi.Lawful := by
-  dsimp only [publicApi, HasApiSpec.toApiSpec, PublicRoutes.toApiSpec, publicRoutes]
+  dsimp only [publicApi, publicRoutes]
   api_lawful
 
 /-- `publicApi` has pairwise disjoint routes with valid parameter and header names. -/
@@ -60,14 +60,12 @@ theorem publicApi_vaultApi_disjoint : publicApi.DisjointWith vaultApi = true := 
 
 /-- Every `.borrow` endpoint in `vaultApi` preserves the session state. -/
 theorem vaultApi_borrowStays : vaultApi.BorrowStays := by
-  dsimp only [vaultApi, HasApiSpec.toApiSpec, VaultRoutes.toApiSpec, AuthRoutes.toApiSpec,
-    EntriesRoutes.toApiSpec, VaultLifecycleRoutes.toApiSpec, Focused.guardBorrow, vaultRoutes]
+  dsimp only [vaultApi, vaultRoutes]
   api_borrow_stays
 
 /-- Lawfulness of all request, response, and ownership-refined codecs in `vaultApi`. -/
 theorem vaultApi_lawful : vaultApi.Lawful := by
-  dsimp only [vaultApi, HasApiSpec.toApiSpec, VaultRoutes.toApiSpec, AuthRoutes.toApiSpec,
-    EntriesRoutes.toApiSpec, VaultLifecycleRoutes.toApiSpec, Focused.guardBorrow, vaultRoutes]
+  dsimp only [vaultApi, vaultRoutes]
   api_lawful
 
 /-- `vaultApi` is well-formed in every `SessionState`. -/

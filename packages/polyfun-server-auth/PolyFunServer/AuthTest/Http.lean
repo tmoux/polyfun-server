@@ -474,4 +474,61 @@ def authTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
        | .error _ => false)
   | .error _ => false
 
+-- 18. `ApiGroup.toHandleClientFlat` eliminates double `Except` wrapping (happy path, outer
+--     `ExceptT` error, and inner auth error), `callBorrowHandle` works on `.borrow`, and
+--     `Endpoint.callHandleRecover` preserves rotated tokens on decode failure.
+#guard
+  let wireExcept : Handler (ExceptT SessionClientError (StateT RefStore Id)) (HttpWire HttpBody) :=
+    ⟨fun req ↦ ExceptT.mk (pure <$> authTestServer req)⟩
+  let hFlat := ApiGroup.toHandleClientFlat authTestRoutes bearerCfg TokenTextCodec.keyedToken
+    SessionClientError.auth SessionClientError.decode wireExcept
+  let h0 := SessionHandle.init KeyedToken SessionState.anon
+  let (resOk, _) := (ExceptT.run (do
+    let ⟨msg, hActive⟩ ← hFlat.login h0 "alice"
+    let ⟨(), hAnon⟩ ← hFlat.logout hActive ()
+    pure (msg, hAnon.token.isSome))).run {}
+  let outerFailWire : Handler (ExceptT String Id) (HttpWire HttpBody) :=
+    ⟨fun _ ↦ throw "transport-down"⟩
+  let hFlatOuter := ApiGroup.toHandleClientFlat authTestRoutes bearerCfg TokenTextCodec.keyedToken
+    (fun _ ↦ "auth") (fun _ _ ↦ "decode") outerFailWire
+  let outerErr := ExceptT.run (hFlatOuter.login h0 "alice")
+  let innerFailWire : Handler (ExceptT SessionClientError Id) (HttpWire HttpBody) :=
+    ⟨fun _ ↦ pure ⟨.forbidden, [(bearerCfg.authErrorHeader, "forbidden")], .empty⟩⟩
+  let hFlatInner := ApiGroup.toHandleClientFlat authTestRoutes bearerCfg TokenTextCodec.keyedToken
+    SessionClientError.auth SessionClientError.decode innerFailWire
+  let innerErr := ExceptT.run (hFlatInner.login h0 "alice")
+  (match resOk with | .ok ("welcome:alice", true) => true | _ => false) &&
+  (match outerErr with | .error "transport-down" => true | _ => false) &&
+  (match innerErr with | .error (.auth (.badRequest .forbidden)) => true | _ => false)
+
+#guard
+  let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.keyedToken).apply authTestServer
+  let h0 := SessionHandle.init KeyedToken SessionState.anon
+  let (resLogin, st1) :=
+    (loginEp.callHandle SessionClientError.auth SessionClientError.decode
+      sessCli h0 "alice").run {}
+  match resLogin with
+  | .ok ⟨_, hActive⟩ =>
+    let hAlice : SessionHandle KeyedToken "alice" := ⟨hActive.token⟩
+    let (resGet, _) :=
+      (getItemEp.callBorrowHandle SessionClientError.auth SessionClientError.decode
+        sessCli hAlice 1).run st1
+    match resGet with
+    | .ok (.ok "alice:item1") => true
+    | _ => false
+  | .error _ => false
+
+#guard
+  let fakeTok : SealedToken := testSealer.mint ⟨.anon, 99, none⟩ ()
+  let badWire : Handler Id (HttpWire HttpBody) :=
+    ⟨fun _ ↦ ⟨.ok, [(bearerCfg.newTokenHeader, TokenTextCodec.sealedToken.toText fakeTok)],
+      .json (.num 123)⟩⟩
+  let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).apply badWire
+  let h0 : SessionHandle SealedToken SessionState.anon :=
+    SessionHandle.init SealedToken SessionState.anon
+  match loginEp.callHandleRecover SessionClientError.auth SessionClientError.decode
+      sessCli h0 "alice" with
+  | .error (.decode _ _, some tok) => tok == fakeTok
+  | _ => false
+
 end PolyFunServer.AuthTest.Http

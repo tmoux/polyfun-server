@@ -315,14 +315,14 @@ private def runVaultLifecycleTests (client : VaultClient) (aliceTok : KeyedToken
      (match bobAfterClose with | .error (.auth (.badRequest .forbidden)) => true | _ => false))
   pure (aliceTok3, stepUpTok, entry1.id)
 
-/-- Run a `SessionHandle` call whose outer monad and endpoint error type are both
-`VaultClientError`, unwrapping both layers. -/
+/-- Run a flattened `SessionHandle` call (`ExceptT VaultClientError IO α`) into `IO α`. -/
 private def expectHandleOk {α : Type} (label : String)
-    (act : ExceptT VaultClientError IO (Except VaultClientError α)) : IO α := do
-  expectOk label (← expectOk label (← ExceptT.run act))
+    (act : ExceptT VaultClientError IO α) : IO α := do
+  expectOk label (← ExceptT.run act)
 
 /-- Exercise compile-time state-tracked `SessionHandle` client over a pooled keep-alive
-connection (including `204 No Content` endpoints `delete`, `lock`, and `logout`). -/
+connection (including `204 No Content` endpoints `delete`, `lock`, and `logout`) with zero
+call-site guard annotations. -/
 private def runSessionHandlePooledTest (client : VaultClient) (mfaStep : Nat) : IO Unit := do
   let daveMfaSecret := "dave-mfa-secret"
   let _ ← expectOk "register dave" (← client.register ⟨"dave", "dave-pass!", daveMfaSecret⟩)
@@ -330,7 +330,7 @@ private def runSessionHandlePooledTest (client : VaultClient) (mfaStep : Nat) : 
   let h0 : SessionHandle KeyedToken SessionState.unauth :=
     SessionHandle.init KeyedToken SessionState.unauth
   let loginPair ← expectHandleOk "handle login"
-    (hc.auth.login h0 ⟨"dave", "dave-pass!"⟩ (c := PUnit.unit) (hc := rfl))
+    (hc.auth.login h0 ⟨"dave", "dave-pass!"⟩)
   let loginRes : (r : LoginResp) ×
       SessionHandle KeyedToken (SessionState.mfaPending r.userId maxMfaAttempts) ←
     match loginPair with
@@ -338,24 +338,24 @@ private def runSessionHandlePooledTest (client : VaultClient) (mfaStep : Nat) : 
     | ⟨.error e, _⟩ => throw (IO.userError s!"FAIL handle login: {reprStr e}")
   let daveCode := deriveMfaCode daveMfaSecret mfaStep
   let mfaPair ← expectHandleOk "handle mfa"
-    (hc.auth.mfa loginRes.2 ⟨daveCode⟩ (c := (loginRes.1.userId, maxMfaAttempts)) (hc := rfl))
+    (hc.auth.mfa loginRes.2 ⟨daveCode⟩)
   let hActive : SessionHandle KeyedToken (SessionState.active loginRes.1.userId) ←
     match mfaPair with
     | ⟨.ok _, h⟩ => pure h
     | ⟨.error e, _⟩ => throw (IO.userError s!"FAIL handle mfa: {reprStr e}")
   let ⟨created, hActive⟩ ← expectHandleOk "handle create"
-    (hc.entries.create hActive ⟨"pooled", "dave", "enc:p"⟩ (c := loginRes.1.userId) (hc := rfl))
+    (hc.entries.create hActive ⟨"pooled", "dave", "enc:p"⟩)
   let entry ← match created with
     | .ok ⟨e, _⟩ => pure e
     | .error err => throw (IO.userError s!"FAIL handle create vault err: {reprStr err}")
   let ⟨delRes, hActive⟩ ← expectHandleOk "handle delete (204 over HttpPool)"
-    (hc.entries.delete hActive entry.id (c := loginRes.1.userId) (hc := rfl))
+    (hc.entries.delete hActive entry.id)
   expect "SessionHandle delete succeeded over HttpPool"
     (match delRes with | .ok () => true | .error _ => false)
   let ⟨(), hLocked⟩ ← expectHandleOk "handle lock (204 over HttpPool)"
-    (hc.lifecycle.lock hActive () (c := loginRes.1.userId) (hc := rfl))
+    (hc.lifecycle.lock hActive ())
   let ⟨(), _hClosed⟩ ← expectHandleOk "handle logout (204 over HttpPool)"
-    (hc.auth.logout hLocked () (c := loginRes.1.userId) (hc := rfl))
+    (hc.auth.logout hLocked ())
   IO.println "  ok: SessionHandle full flow over HttpPool (including 204 endpoints)"
 
 /-- Run the complete live TCP + SQLite test suite. -/

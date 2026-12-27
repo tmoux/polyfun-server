@@ -13,9 +13,10 @@ public import PolyFunServer.Api.Group
   * 1 explicit `Type 0` field → `StateGuard.ofPrism` extracting that field directly.
   * Multiple non-dependent explicit `Type 0` fields → `StateGuard.ofPrism` with right-nested `×`.
   * Multiple dependent explicit `Type 0` fields → `StateGuard.ofPrism` with right-nested `Sigma`.
-* `deriving ApiGroup`: generates `<Struct>.toApiSpec`, `<Struct>.Record.{v}`, and
-  `instance : ApiGroup.{v} <Struct> S_in S_out` for any non-indexed structure whose fields are
-  `Endpoint S_in S_out` or nested `ApiGroup` values.
+* `deriving ApiGroup`: generates `@[api_spec_simp]`-tagged `<Struct>.toApiSpec`,
+  `<Struct>.Record.{v}`, and `instance : ApiGroup.{v} <Struct> S_in S_out` for any non-indexed,
+  monomorphic structure (optionally parameterized) whose fields are `Endpoint S_in S_out` or
+  nested `ApiGroup` values.
 * `when%` / `prism%`: inline multi-constructor state guard macros.
 -/
 
@@ -337,60 +338,39 @@ initialize
 
 /-! ## `deriving ApiGroup` -/
 
-/-- Generate `<G>.toApiSpec`, `<G>.Record.{v}`, and `instance : ApiGroup.{v} <G> S_in S_out`
-for a non-indexed, non-parameterized structure whose fields are `Endpoint S_in S_out` or nested
-`ApiGroup` values. -/
-private def mkApiGroupCmds (indVal : InductiveVal) :
+/-- Collected parameter metadata and collision-free local identifiers for `deriving ApiGroup`. -/
+private structure ApiGroupCtx where
+  paramBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)
+  argTerms : Array Term
+  fieldNames : Array Name
+  sInTerm : Term
+  sOutTerm : Term
+  isPriv : Bool
+  userStructName : Name
+  targetTy : Term
+  gId : Ident
+  fId : Ident
+  rId : Ident
+  xId : Ident
+  vId : Ident
+
+/-- Build the `ApiSpec`, `Record`, and `toAlt`/`ofAlt` term bodies for `mkApiGroupCmds`. -/
+private def buildApiGroupCommands (ctx : ApiGroupCtx) :
     TermElabM (Array (Command × Array (Name × String))) := do
-  let env ← getEnv
-  if !isStructure env indVal.name then
-    throwError "deriving ApiGroup: '{indVal.name}' is not a structure"
-  if indVal.numParams != 0 || indVal.numIndices != 0 || !indVal.levelParams.isEmpty then
-    throwError "deriving ApiGroup: '{indVal.name}' must be a non-parameterized, non-indexed \
-      structure"
-  let isType1 ← isDefEq indVal.type (mkSort (Level.succ Level.one))
-  if !isType1 then
-    throwError "deriving ApiGroup: '{indVal.name}' must live in `Type 1` \
-      (e.g. `structure Foo : Type 1 where` for empty route groups)"
-  let fieldNames := getStructureFields env indVal.name
-  let ctorInfo ← getConstInfoCtor indVal.ctors[0]!
-  let (sInExpr, sOutExpr) ← forallTelescopeReducing ctorInfo.type fun fields _ => do
-    if fields.isEmpty then
-      return (Lean.mkConst ``PUnit [Level.one], Lean.mkConst ``PUnit [Level.one])
-    let sIn ← mkFreshExprMVar (mkSort Level.one)
-    let sOut ← mkFreshExprMVar (mkSort Level.one)
-    for i in [:fields.size] do
-      let fType ← inferType fields[i]!
-      let cls := mkApp3 (Lean.mkConst ``PolyFunServer.Api.ApiGroup [Level.zero]) fType sIn sOut
-      try
-        let _ ← synthInstance cls
-      catch _ =>
-        throwError "deriving ApiGroup: field '{fieldNames[i]!}' of type '{fType}' is not a \
-          compatible `ApiGroup`"
-    let sIn ← instantiateMVars sIn
-    let sOut ← instantiateMVars sOut
-    if sIn.hasMVar || sOut.hasMVar then
-      throwError "deriving ApiGroup: could not infer state types for '{indVal.name}'"
-    return (sIn, sOut)
-  let sInTerm ← exprToTerm sInExpr
-  let sOutTerm ← exprToTerm sOutExpr
-  let isPriv := isPrivateName indVal.name
-  let userStructName := if isPriv then privateToUserName indVal.name else indVal.name
-  let structIdent := mkCIdent indVal.name
-  let toApiSpecName := userStructName ++ `toApiSpec
-  let recordName := userStructName ++ `Record
+  let toApiSpecName := ctx.userStructName ++ `toApiSpec
+  let recordName := ctx.userStructName ++ `Record
   let rootToApiSpec := mkIdent (`_root_ ++ toApiSpecName)
   let rootRecord := mkIdent (`_root_ ++ recordName)
   let rootRecordMk := mkIdent (`_root_ ++ recordName ++ `mk)
-  let gId := mkIdent (← mkFreshUserName `g)
-  let fId := mkIdent (← mkFreshUserName `F)
-  let rId := mkIdent (← mkFreshUserName `r)
-  let xId := mkIdent (← mkFreshUserName `x)
-  let vId := mkIdent `v
+  let gId := ctx.gId
+  let fId := ctx.fId
+  let rId := ctx.rId
+  let xId := ctx.xId
+  let vId := ctx.vId
+  let fieldNames := ctx.fieldNames
   let projField (base : Ident) (fn : Name) : TermElabM Term := do
     let fIdent := mkIdent fn
     `($base.$fIdent)
-  -- Helper: project `x.right...right.left` (or `.right` for last field)
   let altProj (i : Nat) : TermElabM Term := do
     let mut cur : Term := xId
     if fieldNames.size > 1 then
@@ -399,7 +379,6 @@ private def mkApiGroupCmds (indVal : InductiveVal) :
       if i + 1 < fieldNames.size then
         cur ← `(PolyFunServer.Api.HandlerAlt.left $cur)
     return cur
-  -- Build right-nested ApiSpec expression (universe-free via `HasApiSpec`)
   let toApiSpecBody ←
     if fieldNames.isEmpty then
       `(PolyFunServer.Api.ApiSpec.empty)
@@ -411,7 +390,6 @@ private def mkApiGroupCmds (indVal : InductiveVal) :
         let lhs ← `(PolyFunServer.Api.HasApiSpec.toApiSpec $(← projField gId fn))
         acc ← `(PolyFunServer.Api.ApiSpec.alt $lhs $acc)
       pure acc
-  -- Build Record structure fields
   let mut recFields : Array (TSyntax ``Lean.Parser.Command.structSimpleBinder) := #[]
   for fn in fieldNames do
     let fnIdent := mkIdent fn
@@ -419,7 +397,6 @@ private def mkApiGroupCmds (indVal : InductiveVal) :
     let fld ← `(Lean.Parser.Command.structSimpleBinder|
       $fnIdent:ident : PolyFunServer.Api.ApiGroup.Record.{$vId} $gProj $fId)
     recFields := recFields.push fld
-  -- Build toAlt body
   let toAltBody ←
     if fieldNames.isEmpty then
       `(PUnit.unit)
@@ -431,16 +408,12 @@ private def mkApiGroupCmds (indVal : InductiveVal) :
         let lhs ← `(PolyFunServer.Api.ApiGroup.toAlt $(← projField rId fn))
         acc ← `(PolyFunServer.Api.HandlerAlt.mk $lhs $acc)
       pure acc
-  -- Build ofAlt body
   let mut ofAltArgs : Array Term := #[]
   for i in [:fieldNames.size] do
     ofAltArgs := ofAltArgs.push (← `(PolyFunServer.Api.ApiGroup.ofAlt $(← altProj i)))
   let ofAltBody ←
-    if fieldNames.isEmpty then
-      `({})
-    else
-      `($rootRecordMk $ofAltArgs*)
-  -- Build toAlt_ofAlt proof term using eta on `HandlerAlt`
+    if fieldNames.isEmpty then `({})
+    else `($rootRecordMk $ofAltArgs*)
   let toAltOfAltBody ←
     if fieldNames.isEmpty then
       `(fun x ↦ by cases x; rfl)
@@ -457,7 +430,6 @@ private def mkApiGroupCmds (indVal : InductiveVal) :
         let lhs ← `(PolyFunServer.Api.ApiGroup.toAlt_ofAlt $(← altProj idx))
         acc ← `(congrArg₂ PolyFunServer.Api.HandlerAlt.mk $lhs $acc)
       `(fun $xId ↦ $acc)
-  -- Build ofAlt_toAlt proof
   let ofAltToAltBody ←
     if fieldNames.isEmpty then
       `(fun r ↦ by cases r; rfl)
@@ -465,64 +437,166 @@ private def mkApiGroupCmds (indVal : InductiveVal) :
       `(fun r ↦ by
         cases r
         simp only [PolyFunServer.Api.ApiGroup.ofAlt_toAlt])
+  let recordApplied ←
+    if ctx.argTerms.isEmpty then `($rootRecord.{$vId})
+    else `(@$rootRecord.{$vId} $(ctx.argTerms)*)
+  let toApiSpecApplied ←
+    if ctx.argTerms.isEmpty then `($rootToApiSpec)
+    else `(@$rootToApiSpec $(ctx.argTerms)*)
+  let pb := ctx.paramBinders
+  let targetTy := ctx.targetTy
+  let sInTerm := ctx.sInTerm
+  let sOutTerm := ctx.sOutTerm
   let toApiSpecCmd ←
-    if isPriv then
-      `(private def $rootToApiSpec ($gId : $structIdent) :
+    if ctx.isPriv then
+      `(@[api_spec_simp]
+        private def $rootToApiSpec $pb:bracketedBinder* ($gId : $targetTy) :
           PolyFunServer.Api.ApiSpec $sInTerm $sOutTerm :=
         $toApiSpecBody)
     else
-      `(def $rootToApiSpec ($gId : $structIdent) :
+      `(@[api_spec_simp]
+        def $rootToApiSpec $pb:bracketedBinder* ($gId : $targetTy) :
           PolyFunServer.Api.ApiSpec $sInTerm $sOutTerm :=
         $toApiSpecBody)
   let hasApiSpecCmd ←
-    if isPriv then
-      `(private instance : PolyFunServer.Api.HasApiSpec $structIdent $sInTerm $sOutTerm where
-        toApiSpec := $rootToApiSpec)
+    if ctx.isPriv then
+      `(private instance $pb:bracketedBinder* :
+          PolyFunServer.Api.HasApiSpec $targetTy $sInTerm $sOutTerm where
+        toApiSpec := $toApiSpecApplied)
     else
-      `(instance : PolyFunServer.Api.HasApiSpec $structIdent $sInTerm $sOutTerm where
-        toApiSpec := $rootToApiSpec)
+      `(instance $pb:bracketedBinder* :
+          PolyFunServer.Api.HasApiSpec $targetTy $sInTerm $sOutTerm where
+        toApiSpec := $toApiSpecApplied)
   let recordCmd ←
-    if isPriv then
+    if ctx.isPriv then
       `(universe $vId in
-        private structure $rootRecord ($gId : $structIdent)
+        private structure $rootRecord $pb:bracketedBinder* ($gId : $targetTy)
           ($fId : PolyFunServer.Api.Endpoint $sInTerm $sOutTerm → Type $vId) : Type $vId where
         $[$recFields]*)
     else
       `(universe $vId in
-        structure $rootRecord ($gId : $structIdent)
+        structure $rootRecord $pb:bracketedBinder* ($gId : $targetTy)
           ($fId : PolyFunServer.Api.Endpoint $sInTerm $sOutTerm → Type $vId) : Type $vId where
         $[$recFields]*)
   let instCmd ←
-    if isPriv then
+    if ctx.isPriv then
       `(universe $vId in
-        private instance :
-          PolyFunServer.Api.ApiGroup.{$vId} $structIdent $sInTerm $sOutTerm where
-        Record := $rootRecord.{$vId}
+        private instance $pb:bracketedBinder* :
+          PolyFunServer.Api.ApiGroup.{$vId} $targetTy $sInTerm $sOutTerm where
+        Record := $recordApplied
         toAlt := fun {$gId $fId} $rId ↦ $toAltBody
         ofAlt := fun {$gId $fId} $xId ↦ $ofAltBody
         toAlt_ofAlt := $toAltOfAltBody
         ofAlt_toAlt := $ofAltToAltBody)
     else
       `(universe $vId in
-        instance :
-          PolyFunServer.Api.ApiGroup.{$vId} $structIdent $sInTerm $sOutTerm where
-        Record := $rootRecord.{$vId}
+        instance $pb:bracketedBinder* :
+          PolyFunServer.Api.ApiGroup.{$vId} $targetTy $sInTerm $sOutTerm where
+        Record := $recordApplied
         toAlt := fun {$gId $fId} $rId ↦ $toAltBody
         ofAlt := fun {$gId $fId} $xId ↦ $ofAltBody
         toAlt_ofAlt := $toAltOfAltBody
         ofAlt_toAlt := $ofAltToAltBody)
   let mut recDocs : Array (Name × String) :=
-    #[(recordName, s!"Named record view for `{userStructName}` (derived by `ApiGroup`).")]
+    #[(recordName, s!"Named record view for `{ctx.userStructName}` (derived by `ApiGroup`).")]
   for fn in fieldNames do
-    let fdoc := s!"Projected entry for route `{fn}` in `{userStructName}` (derived by `ApiGroup`)."
+    let fdoc :=
+      s!"Projected entry for route `{fn}` in `{ctx.userStructName}` (derived by `ApiGroup`)."
     recDocs := recDocs.push (recordName ++ fn, fdoc)
-  let mut cmds : Array (Command × Array (Name × String)) := #[]
-  cmds := cmds.push (toApiSpecCmd,
-    #[(toApiSpecName, s!"Compiled `ApiSpec` for `{userStructName}` (derived by `ApiGroup`).")])
-  cmds := cmds.push (hasApiSpecCmd, #[])
-  cmds := cmds.push (recordCmd, recDocs)
-  cmds := cmds.push (instCmd, #[])
-  return cmds
+  let toApiSpecDoc :=
+    s!"Compiled `ApiSpec` for `{ctx.userStructName}` (derived by `ApiGroup`)."
+  return #[
+    (toApiSpecCmd, #[(toApiSpecName, toApiSpecDoc)]),
+    (hasApiSpecCmd, #[]),
+    (recordCmd, recDocs),
+    (instCmd, #[])
+  ]
+
+/-- Generate `<G>.toApiSpec` (tagged `@[api_spec_simp]`), `<G>.Record.{v}`, and
+`instance : ApiGroup.{v} <G> S_in S_out` for a non-indexed structure (optionally parameterized)
+whose fields are `Endpoint S_in S_out` or nested `ApiGroup` values. -/
+private def mkApiGroupCmds (indVal : InductiveVal) :
+    TermElabM (Array (Command × Array (Name × String))) := do
+  let env ← getEnv
+  if !isStructure env indVal.name then
+    throwError "deriving ApiGroup: '{indVal.name}' is not a structure"
+  if indVal.numIndices != 0 || !indVal.levelParams.isEmpty then
+    throwError "deriving ApiGroup: '{indVal.name}' must be a non-indexed, monomorphic structure"
+  forallTelescopeReducing indVal.type fun params resSort => do
+    let paramFVars := params.extract 0 indVal.numParams
+    let isType1 ← isDefEq resSort (mkSort (Level.succ Level.one))
+    if !isType1 then
+      throwError "deriving ApiGroup: '{indVal.name}' must live in `Type 1` \
+        (e.g. `structure Foo : Type 1 where` for empty route groups)"
+    let mut lctx ← getLCtx
+    let mut usedNames : Array String := #[]
+    let mut paramNames : Array Name := #[]
+    for i in [:paramFVars.size] do
+      let decl ← paramFVars[i]!.fvarId!.getDecl
+      let base := nameLeafStr decl.userName s!"p{i}"
+      let freshStr := freshName usedNames base
+      usedNames := usedNames.push freshStr
+      let freshNm := Name.mkSimple freshStr
+      paramNames := paramNames.push freshNm
+      lctx := lctx.setUserName paramFVars[i]!.fvarId! freshNm
+    withLCtx lctx (← getLocalInstances) do
+      let mut paramBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder) := #[]
+      let mut argTerms : Array Term := #[]
+      for i in [:paramFVars.size] do
+        let decl ← paramFVars[i]!.fvarId!.getDecl
+        let pIdent := mkIdent paramNames[i]!
+        let pType ← exprToTerm decl.type
+        let binder ←
+          if decl.binderInfo.isInstImplicit then `(bracketedBinder| [$pIdent : $pType])
+          else `(bracketedBinder| {$pIdent : $pType})
+        paramBinders := paramBinders.push binder
+        argTerms := argTerms.push pIdent
+      let fieldNames := getStructureFields env indVal.name
+      let ctorInfo ← getConstInfoCtor indVal.ctors[0]!
+      let ctorType ← instantiateForall ctorInfo.type paramFVars
+      let (sInExpr, sOutExpr) ← forallTelescopeReducing ctorType fun fields _ => do
+        if fields.isEmpty then
+          return (Lean.mkConst ``PUnit [Level.one], Lean.mkConst ``PUnit [Level.one])
+        let sIn ← mkFreshExprMVar (mkSort Level.one)
+        let sOut ← mkFreshExprMVar (mkSort Level.one)
+        for i in [:fields.size] do
+          let fType ← inferType fields[i]!
+          let cls := mkApp3 (Lean.mkConst ``PolyFunServer.Api.ApiGroup [Level.zero]) fType sIn sOut
+          try
+            let _ ← synthInstance cls
+          catch _ =>
+            throwError "deriving ApiGroup: field '{fieldNames[i]!}' of type '{fType}' is not a \
+              compatible `ApiGroup`"
+        let sIn ← instantiateMVars sIn
+        let sOut ← instantiateMVars sOut
+        if sIn.hasMVar || sOut.hasMVar then
+          throwError "deriving ApiGroup: could not infer state types for '{indVal.name}'"
+        return (sIn, sOut)
+      let isPriv := isPrivateName indVal.name
+      let structIdent := mkCIdent indVal.name
+      let targetTy ←
+        if argTerms.isEmpty then `($structIdent)
+        else `(@$structIdent $argTerms*)
+      let usedNames := fieldNames.foldl (fun acc fn ↦ acc.push (nameLeafStr fn "")) usedNames
+      let gId := mkIdent (Name.mkSimple (freshName usedNames "g"))
+      let usedNames := usedNames.push gId.getId.toString
+      let fId := mkIdent (Name.mkSimple (freshName usedNames "F"))
+      let usedNames := usedNames.push fId.getId.toString
+      let rId := mkIdent (Name.mkSimple (freshName usedNames "r"))
+      let usedNames := usedNames.push rId.getId.toString
+      let xId := mkIdent (Name.mkSimple (freshName usedNames "x"))
+      buildApiGroupCommands {
+        paramBinders
+        argTerms
+        fieldNames
+        sInTerm := ← exprToTerm sInExpr
+        sOutTerm := ← exprToTerm sOutExpr
+        isPriv
+        userStructName := if isPriv then privateToUserName indVal.name else indVal.name
+        targetTy
+        gId, fId, rId, xId
+        vId := mkIdent `v
+      }
 
 /-- Deriving handler for `PolyFunServer.Api.ApiGroup`. -/
 def mkApiGroupHandler (declNames : Array Name) : CommandElabM Bool := do

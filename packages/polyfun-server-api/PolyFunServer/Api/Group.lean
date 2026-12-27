@@ -34,6 +34,8 @@ class HasApiSpec (G : Type 1) (S_in : outParam Type) (S_out : outParam Type) whe
   /-- Compile the route group into an `ApiSpec`. -/
   toApiSpec : G → ApiSpec S_in S_out
 
+attribute [api_spec_simp] HasApiSpec.toApiSpec
+
 /-- A named route-group structure `G` compiling to `ApiSpec S_in S_out` with a field-named
 record view `Record g F` isomorphic to `(HasApiSpec.toApiSpec g).MapAlt F`. -/
 class ApiGroup.{v'} (G : Type 1) (S_in : outParam Type) (S_out : outParam Type)
@@ -54,7 +56,7 @@ class ApiGroup.{v'} (G : Type 1) (S_in : outParam Type) (S_out : outParam Type)
     (r : Record g F), ofAlt (toAlt r) = r
 
 /-- Every single `Endpoint S_in S_out` has a trivial `HasApiSpec`. -/
-instance instHasApiSpecEndpoint {S_in S_out : Type} :
+@[api_spec_simp] instance instHasApiSpecEndpoint {S_in S_out : Type} :
     HasApiSpec (Endpoint S_in S_out) S_in S_out where
   toApiSpec := ApiSpec.endpoint
 
@@ -195,7 +197,7 @@ structure PrefixedPath (G : Type 1) : Type 1 where
   /-- Inner route group. -/
   inner : G
 
-instance instHasApiSpecPrefixedPath {G : Type 1} {S_in S_out : Type}
+@[api_spec_simp] instance instHasApiSpecPrefixedPath {G : Type 1} {S_in S_out : Type}
     [inst : HasApiSpec G S_in S_out] :
     HasApiSpec (PrefixedPath G) S_in S_out where
   toApiSpec w := (inst.toApiSpec w.inner).prefixPath w.segs
@@ -223,13 +225,13 @@ structure Focused (S_in S_out P Q : Type) (G : Type 1) : Type 1 where
 
 /-- Convenience constructor scoping a read-only (`.borrow`) route group written over `g.Ctx`
 under guard `g`, leaving outer state `S` unchanged. -/
-def Focused.guardBorrow {S : Type} {G : Type 1} (g : StateGuard S) (inner : G) :
+@[api_spec_simp] def Focused.guardBorrow {S : Type} {G : Type 1} (g : StateGuard S) (inner : G) :
     Focused g.Ctx g.Ctx S S G where
   preview := g.check
   update s _ := s
   inner := inner
 
-instance instHasApiSpecFocused {S_in S_out P Q : Type} {G : Type 1}
+@[api_spec_simp] instance instHasApiSpecFocused {S_in S_out P Q : Type} {G : Type 1}
     [inst : HasApiSpec G S_in S_out] :
     HasApiSpec (Focused S_in S_out P Q G) P Q where
   toApiSpec w := (inst.toApiSpec w.inner).focus w.preview w.update

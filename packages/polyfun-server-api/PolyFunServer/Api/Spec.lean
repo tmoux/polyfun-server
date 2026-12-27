@@ -1,6 +1,7 @@
 module
 
 public import PolyFunServer.Api.Endpoint
+public meta import Lean.Meta.Tactic.Simp.Attr
 
 /-!
 # First-class HTTP API specifications (`ApiSpec`)
@@ -22,6 +23,12 @@ namespace PolyFunServer.Api
 universe u v w
 
 open PolyFunServer.Core
+
+/-- Simp extension collecting `ApiGroup` / `HasApiSpec` unfolding rules so `api_lawful` and
+`api_borrow_stays` decompose named route groups automatically. -/
+public meta initialize apiSpecSimpExt : Lean.Meta.SimpExtension ←
+  Lean.Meta.registerSimpAttr `api_spec_simp
+    "unfolding rules for ApiGroup and HasApiSpec definitions"
 
 /-- First-class inductive specification of an HTTP API transitioning from `S_in` to `S_out`.
 Defaults to stateless (`S_in := PUnit`, `S_out := S_in`). -/
@@ -249,6 +256,7 @@ end ApiSpec
 combinators so each leaf endpoint runs an independent typeclass search. -/
 macro (name := tacticApiBorrowStays) "api_borrow_stays" : tactic =>
   `(tactic| (
+    try dsimp only [api_spec_simp]
     repeat first
       | apply PolyFunServer.Api.ApiSpec.BorrowStays.instAlt
       | apply PolyFunServer.Api.ApiSpec.BorrowStays.instFocusConst

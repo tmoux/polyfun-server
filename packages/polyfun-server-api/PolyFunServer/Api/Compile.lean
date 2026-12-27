@@ -254,6 +254,12 @@ def HandlerWithCtxT.hoist {S_in S_out Ctx : Type} {m : Type → Type v} {n : Typ
     (h : ep.HandlerWithCtxT Ctx m) : ep.HandlerWithCtxT Ctx n :=
   fun ctx ↦ HandlerT.hoist @f (h ctx)
 
+/-- Lift a context-ignoring `Endpoint.HandlerT` into a single `Endpoint.HandlerWithCtxT` field,
+allowing individual routes inside `ServerWithCtx` to opt out of receiving `ctx`. -/
+@[reducible] def HandlerT.ignoringCtx {S_in S_out Ctx : Type} {m : Type → Type v}
+    {ep : Endpoint S_in S_out} (h : ep.HandlerT m) : ep.HandlerWithCtxT Ctx m :=
+  fun _ ↦ h
+
 /-- Curried client function type for a stateless endpoint (`Endpoint PUnit PUnit`). -/
 @[reducible] def ClientT (m : Type → Type v) (err : Type)
     (ep : Endpoint PUnit PUnit) : Type v :=

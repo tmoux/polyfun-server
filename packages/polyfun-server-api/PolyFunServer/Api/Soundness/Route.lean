@@ -249,6 +249,7 @@ end ApiSpec.Lawful
 combinators so each leaf endpoint runs an independent typeclass search. -/
 macro (name := tacticApiLawful) "api_lawful" : tactic =>
   `(tactic| (
+    try dsimp only [api_spec_simp]
     repeat first
       | apply PolyFunServer.Api.ApiSpec.Lawful.instAlt
       | apply PolyFunServer.Api.ApiSpec.Lawful.focus

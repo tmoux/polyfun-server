@@ -9,7 +9,7 @@ public import PasswordManager.Proofs
 
 Derives field-named typed clients directly from `publicRoutes` (`ApiGroup.toClient`) and
 `vaultRoutes` (`ApiGroup.toSessionClientWith` and compile-time state-tracked
-`ApiGroup.toHandleClientWith`), backed by either `PolyFunServer.Http.sendHttpRequest` or a
+`ApiGroup.toHandleClientFlat`), backed by either `PolyFunServer.Http.sendHttpRequest` or a
 pooled keep-alive `PolyFunServer.Http.HttpPool`. Automatically encodes requests, intercepts
 `429 Too Many Requests`, attaches `Authorization: Bearer <token>`, rotates successor
 `KeyedToken` values from `x-session-token`, and decodes typed `Except VaultError` and
@@ -98,11 +98,11 @@ def sessionClient (c : VaultClient) :
     c.wireHandler
 
 /-- Derived field-named compile-time state-tracked `SessionHandle` client record for
-`vaultRoutes`. -/
+`vaultRoutes`, returning `ExceptT VaultClientError IO` directly with zero call-site guard
+annotations. -/
 def handleClient (c : VaultClient) :
-    ApiGroup.HandleClient (ExceptT VaultClientError IO) KeyedToken VaultClientError
-      vaultRoutes :=
-  ApiGroup.toHandleClientWith vaultRoutes c.bearer TokenTextCodec.keyedToken
+    ApiGroup.HandleClientFlat IO KeyedToken VaultClientError vaultRoutes :=
+  ApiGroup.toHandleClientFlat vaultRoutes c.bearer TokenTextCodec.keyedToken
     VaultClientError.auth
     (fun st err ↦ VaultClientError.decode st.toCode (reprStr err))
     c.wireHandler
