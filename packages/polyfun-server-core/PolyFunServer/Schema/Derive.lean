@@ -193,19 +193,34 @@ private def withSchemaLocalInsts {α : Type} (typeParamFVars : Array Expr) (idx 
   else
     k
 
-/-- Check basic eligibility of an inductive type for `HasSchema` / `LawfulHasSchema` deriving. -/
-private def checkEligible (declNames : Array Name) : CommandElabM (Option InductiveVal) := do
+/-- Check basic eligibility of an inductive type for `HasSchema` / `LawfulHasSchema` deriving,
+reporting actionable diagnostics when unsupported shapes (recursive, indexed, universe-polymorphic,
+or higher-sort types) are requested. -/
+private def checkEligible (classLabel : String) (declNames : Array Name) :
+    CommandElabM (Option InductiveVal) := do
   if declNames.size != 1 then
     return none
   let declName := declNames[0]!
   let some (.inductInfo indVal) := (← getEnv).find? declName
     | return none
-  if indVal.isRec || indVal.isNested || indVal.numIndices != 0 || !indVal.levelParams.isEmpty then
-    return none
+  if indVal.isRec || indVal.isNested then
+    throwError
+      "cannot derive {classLabel} for recursive/nested inductive `{declName}`: \
+       `Schema` is a closed non-recursive universe; provide a manual `{classLabel}` instance \
+       instead"
+  if indVal.numIndices != 0 then
+    throwError
+      "cannot derive {classLabel} for indexed inductive `{declName}`: \
+       only non-indexed `Type 0` types are supported"
+  if !indVal.levelParams.isEmpty then
+    throwError
+      "cannot derive {classLabel} for universe-polymorphic type `{declName}`: \
+       `Schema` only models `Type 0` values"
   let isType0 ← liftTermElabM do
     forallTelescopeReducing indVal.type fun _ res => isDefEq res (mkSort Level.one)
   if !isType0 then
-    return none
+    throwError
+      "cannot derive {classLabel} for `{declName}`: expected a `Type 0` type"
   return some indVal
 
 /-- Derive `HasSchema` for a `structure` type as a named-field `Schema.record`. -/
@@ -390,7 +405,7 @@ private def mkLawfulHasSchema (indVal : InductiveVal) : TermElabM Command :=
 
 /-- Deriving handler for `PolyFunServer.Schema.HasSchema`. -/
 def mkHasSchemaHandler (declNames : Array Name) : CommandElabM Bool := do
-  let some indVal ← checkEligible declNames | return false
+  let some indVal ← checkEligible "HasSchema" declNames | return false
   let cmd ← liftTermElabM do
     if isStructure (← getEnv) indVal.name then
       mkStructHasSchema indVal
@@ -401,7 +416,7 @@ def mkHasSchemaHandler (declNames : Array Name) : CommandElabM Bool := do
 
 /-- Deriving handler for `PolyFunServer.Schema.LawfulHasSchema`. -/
 def mkLawfulHasSchemaHandler (declNames : Array Name) : CommandElabM Bool := do
-  let some indVal ← checkEligible declNames | return false
+  let some indVal ← checkEligible "LawfulHasSchema" declNames | return false
   let cmd ← liftTermElabM (mkLawfulHasSchema indVal)
   elabCommand cmd
   return true

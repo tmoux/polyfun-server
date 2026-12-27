@@ -83,4 +83,62 @@ example (key : ByteArray) (codec : ByteCodec (Nat × Nat) DecodeError)
       t.tag = hmacSha256 key t.payload ∧ codec.decode t.payload = .ok c :=
   Sealer.hmac_verify_eq_ok_iff
 
+/-! ## Verified binary codec and `KeyRing` rotation tests -/
+
+private def kr1 : KeyRing := KeyRing.single "k1" (utf8 "secret-key-one")
+private def kr2 : KeyRing := kr1.rotate "k2" (utf8 "secret-key-two")
+
+private def binSealer1 : Sealer (Nat × Nat) KeyedToken Unit (SealError DecodeError) :=
+  Sealer.hmacKeyRing kr1 (ByteCodec.binary (Nat × Nat))
+
+private def binSealer2 : Sealer (Nat × Nat) KeyedToken Unit (SealError DecodeError) :=
+  Sealer.hmacKeyRing kr2 (ByteCodec.binary (Nat × Nat))
+
+private def t1 : KeyedToken := binSealer1.mint (10, 20) ()
+private def t2 : KeyedToken := binSealer2.mint (30, 40) ()
+
+#guard binSealer1.verify t1 matches .ok (10, 20)
+#guard binSealer2.verify t1 matches .ok (10, 20)
+#guard binSealer2.verify t2 matches .ok (30, 40)
+#guard binSealer1.verify t2 matches .error .badTag
+-- Swapping kid across keys fails MAC check
+#guard binSealer2.verify { t1 with kid := "k2" } matches .error .badTag
+-- Unknown kid returns badTag
+#guard binSealer2.verify { t1 with kid := "unknown" } matches .error .badTag
+-- KeyedToken text round-trip, empty/Unicode kids, and malformed inputs
+#guard (KeyedToken.ofText t1.toText).toOption == some t1
+#guard
+  let tk : KeyedToken := { kid := "", payload := utf8 "p", tag := utf8 "t" }
+  (KeyedToken.ofText tk.toText).toOption == some tk
+#guard
+  let tk : KeyedToken := { kid := "key-🔑-2026", payload := utf8 "p", tag := utf8 "t" }
+  (KeyedToken.ofText tk.toText).toOption == some tk
+#guard (KeyedToken.ofText "a.b").toOption.isNone
+#guard (KeyedToken.ofText "a.b.c.d").toOption.isNone
+#guard (KeyedToken.ofText "..").toOption.isNone
+#guard (KeyedToken.ofText "AA==.AA==.AA==").toOption.isNone
+-- Duplicate kid rotation rejected by `rotate?`, allowed prune removes retired key
+#guard (kr1.rotate? "k1" (utf8 "dup")).isNone
+#guard (kr2.rotate? "k1" (utf8 "dup")).isNone
+#guard (kr2.rotate? "k3" (utf8 "secret-key-three")).isSome
+#guard ((kr2.prune "k1").lookup "k1").isNone
+-- End-to-end kernel-verified completeness & injectivity with `ByteCodec.binary`
+example (kr : KeyRing) (c : Nat × Nat) :
+    (Sealer.hmacKeyRing kr (ByteCodec.binary (Nat × Nat))).verify
+      ((Sealer.hmacKeyRing kr (ByteCodec.binary (Nat × Nat))).mint c ()) = .ok c :=
+  Sealer.Lawful.verify_mint c ()
+
+example {k1 k2 : String} {p1 p2 : ByteArray}
+    (h : KeyedToken.macInput k1 p1 = KeyedToken.macInput k2 p2) : k1 = k2 ∧ p1 = p2 :=
+  KeyedToken.macInput_injective h
+
+example (t : KeyedToken) : KeyedToken.ofText t.toText = .ok t :=
+  KeyedToken.ofText_toText t
+
+example (c : Nat × Nat) :
+    (Sealer.hmacKeyRing (kr1.rotate "k2" (utf8 "secret-key-two"))
+      (ByteCodec.binary (Nat × Nat))).verify (binSealer1.mint c ()) = .ok c :=
+  Sealer.hmacKeyRing_rotate_verifies_old kr1 (utf8 "secret-key-two")
+    (ByteCodec.binary (Nat × Nat)) (by decide) c
+
 end PolyFunServer.SealTest.Vectors

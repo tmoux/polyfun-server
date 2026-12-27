@@ -81,6 +81,16 @@ def ByteCodec.json (C : Type) [HasSchema C] : ByteCodec C DecodeError where
       | .error msg => throw (.parseError "JSON" msg)
     HasSchema.decodeJson json
 
+/-- Canonical binary codec through `HasSchema`. Unlike `ByteCodec.json`, this codec is
+**100% kernel-verified** (`LawfulHasSchema C` yields `(ByteCodec.binary C).Lawful` with no
+unproved parser axioms). -/
+def ByteCodec.binary (C : Type) [HasSchema C] : ByteCodec C DecodeError where
+  encode := HasSchema.encodeBinary
+  decode := HasSchema.decodeBinary
+
+instance (C : Type) [HasSchema C] [LawfulHasSchema C] : (ByteCodec.binary C).Lawful where
+  decode_encode := LawfulHasSchema.decodeBinary_encodeBinary
+
 /-- A sealed token: the encoded payload and its authentication tag. -/
 structure SealedToken where
   /-- The encoded value. -/
@@ -104,7 +114,8 @@ def ofText (s : String) : Except DecodeError SealedToken :=
       pure ⟨payload, tag⟩
   | _ => throw (.parseError "sealed token" s)
 
-private theorem b64UrlChar_ne_dot (n : Nat) : b64UrlChar n ≠ '.' := by
+/-- No character emitted by `b64UrlChar` is `'.'`. -/
+theorem b64UrlChar_ne_dot (n : Nat) : b64UrlChar n ≠ '.' := by
   by_cases h : n < 64
   · have : ∀ k : Fin 64, b64UrlChar k.val ≠ '.' := by decide
     exact this ⟨n, h⟩
@@ -113,7 +124,8 @@ private theorem b64UrlChar_ne_dot (n : Nat) : b64UrlChar n ≠ '.' := by
       show ¬ n = 62 by omega, show ¬ n = 63 by omega, beq_iff_eq, ↓reduceIte]
     decide
 
-private theorem dot_not_mem_base64UrlEncodeBytes :
+/-- Base64url-encoded byte streams never contain `'.'`. -/
+theorem dot_not_mem_base64UrlEncodeBytes :
     ∀ bs : List UInt8, '.' ∉ base64UrlEncodeBytes bs
   | [] => by simp [base64UrlEncodeBytes]
   | [_] => by
@@ -124,7 +136,8 @@ private theorem dot_not_mem_base64UrlEncodeBytes :
       simp [base64UrlEncodeBytes, Ne.symm (b64UrlChar_ne_dot _),
         dot_not_mem_base64UrlEncodeBytes rest]
 
-private theorem span_ne_dot {xs ys : List Char} (h : '.' ∉ xs) :
+/-- Splitting a list on the first `'.'` recovers a dot-free prefix cleanly. -/
+theorem span_ne_dot {xs ys : List Char} (h : '.' ∉ xs) :
     (xs ++ '.' :: ys).span (fun x ↦ !decide (x = '.')) = (xs, '.' :: ys) := by
   have hloop : ∀ (zs acc : List Char), '.' ∉ zs →
       List.span.loop (fun x ↦ !decide (x = '.')) (zs ++ '.' :: ys) acc =
