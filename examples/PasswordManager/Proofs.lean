@@ -32,12 +32,7 @@ open PolyFunServer.Api PolyFunServer.Auth PolyFunServer.Throttle
 /-! ## Public API proofs -/
 
 theorem publicApi_lawful : publicApi.Lawful := by
-  refine ⟨?_, ?_⟩
-  · exact Endpoint.Lawful.prependLit "health"
-      (Endpoint.Lawful.ofVerb .get .ok PlainText)
-  · exact Endpoint.Lawful.prependLit "register"
-      (Endpoint.Lawful.prependPart (inferInstance : RoutePart.Lawful (ReqBody RegisterReq))
-        (Endpoint.Lawful.ofVerb .post .created (Except VaultError RegisterResp)))
+  api_lawful
 
 theorem publicApi_wf : publicApi.WellFormedAt PUnit.unit = true := by
   decide
@@ -45,44 +40,25 @@ theorem publicApi_wf : publicApi.WellFormedAt PUnit.unit = true := by
 /-! ## Stateful vault API proofs -/
 
 theorem vaultApi_borrowStays : vaultApi.BorrowStays := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
-    intro _ _ _ _ _ hu <;> first | rfl | cases hu
+  api_borrow_stays
 
 theorem vaultApi_lawful : vaultApi.Lawful := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · exact Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, ⟨trivial, ⟨inferInstance, trivial⟩⟩⟩
-  · exact Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, ⟨trivial, ⟨inferInstance, trivial⟩⟩⟩
-  · exact ⟨⟨trivial, ⟨trivial, trivial⟩⟩, inferInstance, fun c _ r ↦ decodeOwnedEntries_val c r⟩
-  · exact ⟨⟨trivial, ⟨trivial, ⟨inferInstance, trivial⟩⟩⟩, inferInstance,
-      fun c _ r ↦ decodeExceptOwnedEntry_encode c r⟩
-  · exact ⟨⟨trivial, ⟨trivial, ⟨inferInstance, trivial⟩⟩⟩, inferInstance,
-      fun c _ r ↦ decodeExceptOwnedEntry_encode c r⟩
-  · exact ⟨⟨trivial, ⟨trivial, ⟨inferInstance, ⟨inferInstance, trivial⟩⟩⟩⟩, inferInstance,
-      fun c _ r ↦ decodeExceptOwnedEntry_encode c r⟩
-  · exact Endpoint.Lawful.prependLit _
-      (Endpoint.Lawful.prependLit _
-        (Endpoint.Lawful.prependPart (inferInstance : RoutePart.Lawful (Capture "id" Nat))
-          (Endpoint.Lawful.ofVerb _ _ _ (guard := guardActive))))
-  · exact Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, ⟨trivial, trivial⟩⟩
-  · exact Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, ⟨trivial, ⟨inferInstance, trivial⟩⟩⟩
-  · exact Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, ⟨trivial, ⟨inferInstance, trivial⟩⟩⟩
-  · exact ⟨⟨trivial, ⟨trivial, trivial⟩⟩, inferInstance, fun c _ r ↦ decodeOwnedExport_val c r⟩
-  · exact Endpoint.Lawful.ofTransition _ _ _ _ _ _ _ ⟨trivial, ⟨trivial, trivial⟩⟩
+  api_lawful
 
-theorem vaultApi_wf : ∀ s : SessionState, vaultApi.WellFormedAt s = true
-  | .unauth | .mfaPending _ _ | .active _ | .locked _ | .stepUp _ | .closed => by rfl
+theorem vaultApi_wf (s : SessionState) : vaultApi.WellFormedAt s = true :=
+  ApiSpec.wellFormedAt_of_globallyWellFormed vaultApi (by decide) s
 
 /-- Compiled `Protocol SessionState` for the password manager. -/
 abbrev vaultProto : Protocol SessionState :=
-  vaultApi.toProtocol .unauth vaultApi_borrowStays
+  vaultApi.toProtocol .unauth
 
 /-- Lawful HTTP `ProtocolCodec` for `vaultProto`. -/
 abbrev vaultCodec :
     ProtocolCodec vaultProto (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
-  vaultApi.toProtocolCodec .unauth vaultApi_borrowStays
+  vaultApi.toProtocolCodec .unauth
 
 instance : vaultCodec.Lawful :=
-  vaultApi.toProtocolCodec_lawful .unauth vaultApi_borrowStays vaultApi_lawful vaultApi_wf
+  vaultApi.toProtocolCodec_lawful .unauth
 
 /-! ## Security and resource-bound instantiations -/
 

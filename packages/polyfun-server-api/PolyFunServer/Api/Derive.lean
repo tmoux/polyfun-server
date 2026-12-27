@@ -150,8 +150,10 @@ private def mkRightTuple (items : Array Term) : TermElabM Term := do
     acc ← `(($item, $acc))
   return acc
 
-/-- Generate `<Type>.<ctor>Guard` abbreviations and a `StateGuards` marker instance for `indVal`. -/
-private def mkStateGuardsCmds (indVal : InductiveVal) : TermElabM (Array Command) := do
+/-- Generate `<Type>.<ctor>Guard` abbreviations (with docstrings) and a `StateGuards` marker
+instance for `indVal`. -/
+private def mkStateGuardsCmds (indVal : InductiveVal) :
+    TermElabM (Array (Command × Option (Name × String))) := do
   forallTelescopeReducing indVal.type fun params _ => do
     let paramFVars := params.extract 0 indVal.numParams
     let mut lctx ← getLCtx
@@ -194,15 +196,15 @@ private def mkStateGuardsCmds (indVal : InductiveVal) : TermElabM (Array Command
         else `(@$indIdent $argTerms*)
       let isPriv := isPrivateName indVal.name
       let userIndName := if isPriv then privateToUserName indVal.name else indVal.name
-      let mut cmds : Array Command := #[]
+      let mut cmds : Array (Command × Option (Name × String)) := #[]
       let needCatchAll := indVal.ctors.length > 1
       let sId := mkIdent (← mkFreshUserName `s)
       for cIdx in [:indVal.ctors.length] do
         let ctorName := indVal.ctors[cIdx]!
         let ctorInfo ← getConstInfoCtor ctorName
         let ctorLeaf := nameLeafStr ctorName.eraseMacroScopes s!"ctor{cIdx}"
-        let rootGuardIdent :=
-          mkIdent (`_root_ ++ userIndName ++ Name.mkSimple (ctorLeaf ++ "Guard"))
+        let guardName := userIndName ++ Name.mkSimple (ctorLeaf ++ "Guard")
+        let rootGuardIdent := mkIdent (`_root_ ++ guardName)
         let ctorType ← instantiateForall ctorInfo.type paramFVars
         let guardBody ← forallTelescopeReducing ctorType fun fields _ => do
           let mut patVars : Array Ident := #[]
@@ -252,7 +254,10 @@ private def mkStateGuardsCmds (indVal : InductiveVal) : TermElabM (Array Command
             `(abbrev $rootGuardIdent $paramBinders:bracketedBinder* :
                 PolyFunServer.Api.StateGuard $targetTy :=
               $guardBody)
-        cmds := cmds.push cmd
+        let userCtorName :=
+          (if isPrivateName ctorName then privateToUserName ctorName else ctorName).eraseMacroScopes
+        let doc := s!"State guard matching `{userCtorName}` (derived by `StateGuards`)."
+        cmds := cmds.push (cmd, some (guardName, doc))
       let instCmd ←
         if isPriv then
           `(private instance $paramBinders:bracketedBinder* :
@@ -260,7 +265,7 @@ private def mkStateGuardsCmds (indVal : InductiveVal) : TermElabM (Array Command
         else
           `(instance $paramBinders:bracketedBinder* :
               PolyFunServer.Api.StateGuards $targetTy := ⟨⟩)
-      cmds := cmds.push instCmd
+      cmds := cmds.push (instCmd, none)
       return cmds
 
 /-- Deriving handler for `PolyFunServer.Api.StateGuards`. -/
@@ -277,8 +282,16 @@ def mkStateGuardsHandler (declNames : Array Name) : CommandElabM Bool := do
   if !isType0 then
     return false
   let cmds ← liftTermElabM (mkStateGuardsCmds indVal)
-  for cmd in cmds do
+  let isPriv := isPrivateName indVal.name
+  for (cmd, docInfo?) in cmds do
+    let envBefore ← getEnv
     elabCommand cmd
+    if let some (guardName, doc) := docInfo? then
+      let declBefore := if isPriv then mkPrivateName envBefore guardName else guardName
+      let env ← getEnv
+      let declName := if isPriv then mkPrivateName env guardName else guardName
+      if !envBefore.contains declBefore && env.contains declName then
+        addDocStringCore declName doc
   return true
 
 initialize

@@ -13,8 +13,9 @@ Composes all layers of `polyfun-server` into a runnable concurrent HTTP/1.1 serv
 1. Persistent SQLite `VaultStore` (`users`, `vault_entries`, `spent_nullifiers`, `token_counter`),
    pruning expired nullifiers on startup.
 2. Stateless `publicApi` (`GET /health`, `POST /register`) via `httpServer`.
-3. Stateful `vaultApi` compiled with `compile` + `bearerServerMiddleware` + `mkServerBackend`
-   (HMAC-SHA256 `vaultSealer`, SQLite `nullifierHandler` & `issueHandler`, wall-clock seconds).
+3. Stateful `vaultApi` (`authApi :<|> entriesApi :<|> vaultLifecycleApi`) compiled with `compile` +
+   `bearerServerMiddleware` + `mkServerBackend` (HMAC-SHA256 `vaultSealer`, SQLite
+   `nullifierHandler` & `issueHandler`, wall-clock seconds).
 4. Mounted together via `mountPublicAndSession`.
 5. Wrapped in outer `httpThrottle` backed by `mkConcurrentFixedWindow` (exempting `/health`,
    charging higher weight on auth endpoints, extracting client IPs via `extractClientIp`, and
@@ -28,6 +29,7 @@ namespace PasswordManager
 
 open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal
 open PolyFunServer.Api PolyFunServer.Auth PolyFunServer.Throttle PolyFunServer.Http
+open scoped PolyFunServer.Api.Notation
 
 /-- Runtime configuration for the password manager HTTP server. -/
 structure VaultServerConfig where
@@ -53,54 +55,59 @@ structure VaultServerConfig where
   /-- Bearer header transport configuration. -/
   bearer : BearerConfig := {}
 
-/-- Public API handler backed by `VaultStore`. -/
-def publicHandlers (store : VaultStore) : publicApi.ServerT IO :=
-  ⟨(pure (PlainText.mk "ok") : IO PlainText),
-   fun req ↦ store.registerUser req⟩
+/-- Verify `req.masterPassword` for `uid`, returning `.error .invalidCredentials` on mismatch. -/
+def verifyUnlock (store : VaultStore) (uid : String) (req : UnlockReq) :
+    IO (Except VaultError Unit) := do
+  if (← store.verifyUserPassword uid req.masterPassword) then
+    pure (.ok ())
+  else
+    pure (.error .invalidCredentials)
 
-/-- Stateful vault session handlers backed by `VaultStore` and `wallClockSec`. -/
+/-- Public API handlers backed by `VaultStore`. -/
+def publicHandlers (store : VaultStore) : publicApi.ServerT IO :=
+  (pure (PlainText.mk "ok") : IO PlainText)
+    :<|> store.registerUser
+
+/-- Authentication sub-API handlers (`login`, `mfa`, `logout`). -/
+def authHandlers (store : VaultStore) (wallClockSec : IO Nat) : authApi.ServerT IO :=
+  -- POST /auth/login
+  (fun req ↦ do
+    if (← store.verifyUserPassword req.username req.masterPassword) then
+      pure (.ok ⟨req.username, true⟩)
+    else
+      pure (.error .invalidCredentials))
+  :<|>
+  -- POST /auth/mfa
+  (fun (uid, _attemptsLeft) req ↦ do
+    let now ← wallClockSec
+    if (← store.verifyUserMfa uid req.code (now / 30)) then
+      pure (.ok ⟨uid⟩)
+    else
+      pure (.error .invalidMfa))
+  :<|>
+  -- POST /auth/logout
+  (fun _uid ↦ (pure () : IO Unit))
+
+/-- Vault entries CRUD sub-API handlers (`list`, `create`, `get`, `update`, `delete`). -/
+def entriesHandlers (store : VaultStore) : entriesApi.ServerT IO :=
+  store.listEntries
+    :<|> store.createEntry
+    :<|> store.getEntry
+    :<|> store.updateEntry
+    :<|> store.deleteEntry
+
+/-- Vault lifecycle sub-API handlers (`lock`, `unlock`, `step-up`, `export`). -/
+def vaultLifecycleHandlers (store : VaultStore) : vaultLifecycleApi.ServerT IO :=
+  (fun _uid ↦ (pure () : IO Unit))
+    :<|> verifyUnlock store
+    :<|> verifyUnlock store
+    :<|> store.exportVault
+
+/-- Stateful vault session handlers composed from the three sub-API handler groups. -/
 def vaultHandlers (store : VaultStore) (wallClockSec : IO Nat) : vaultApi.ServerT IO :=
-  ⟨-- POST /auth/login
-   fun req ↦ do
-     if (← store.verifyUserPassword req.username req.masterPassword) then
-       pure (.ok ⟨req.username, true⟩)
-     else
-       pure (.error .invalidCredentials),
-   ⟨-- POST /auth/mfa
-    fun (uid, _attemptsLeft) req ↦ do
-      let now ← wallClockSec
-      if (← store.verifyUserMfa uid req.code (now / 30)) then
-        pure (.ok ⟨uid⟩)
-      else
-        pure (.error .invalidMfa),
-    ⟨-- GET /vault/entries
-     fun uid ↦ store.listEntries uid,
-     ⟨-- POST /vault/entries
-      fun uid req ↦ store.createEntry uid req,
-      ⟨-- GET /vault/entries/:id
-       fun uid entryId ↦ store.getEntry uid entryId,
-       ⟨-- PUT /vault/entries/:id
-        fun uid entryId req ↦ store.updateEntry uid entryId req,
-        ⟨-- DELETE /vault/entries/:id
-         fun uid entryId ↦ store.deleteEntry uid entryId,
-         ⟨-- POST /vault/lock
-          fun _uid ↦ (pure () : IO Unit),
-          ⟨-- POST /vault/unlock
-           fun uid req ↦ do
-             if (← store.verifyUserPassword uid req.masterPassword) then
-               pure (.ok ())
-             else
-               pure (.error .invalidCredentials),
-           ⟨-- POST /vault/step-up
-            fun uid req ↦ do
-              if (← store.verifyUserPassword uid req.masterPassword) then
-                pure (.ok ())
-              else
-                pure (.error .invalidCredentials),
-            ⟨-- POST /vault/export
-             fun uid ↦ store.exportVault uid,
-             -- POST /auth/logout
-             fun _uid ↦ (pure () : IO Unit)⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩
+  authHandlers store wallClockSec
+    :<|> entriesHandlers store
+    :<|> vaultLifecycleHandlers store
 
 /-- Classify per-request rate-limit cost: authentication/KDF endpoints cost `authCost`, all other
 keyed endpoints cost `1`. -/

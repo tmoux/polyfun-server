@@ -7,11 +7,11 @@ public import PasswordManager.Proofs
 /-!
 # Typed HTTP client for the password manager
 
-Composes `PolyFunServer.Http.sendHttpRequest` with `PolyFunServer.Api.httpClient` (for `publicApi`)
-and `PolyFunServer.Auth.bearerClientMiddleware` (for `vaultApi`), automatically encoding requests,
-intercepting `429 Too Many Requests`, attaching `Authorization: Bearer <token>`, rotating successor
-tokens from `x-session-token`, and decoding typed `Except VaultError` and ownership-refined
-responses.
+Derives curried typed clients directly from `publicApi` (`ApiSpec.toClient`) and `vaultApi`
+(`ApiSpec.toSessionClientWith`), backed by `PolyFunServer.Http.sendHttpRequest`. Automatically
+encodes requests, intercepts `429 Too Many Requests`, attaches `Authorization: Bearer <token>`,
+rotates successor tokens from `x-session-token`, and decodes typed `Except VaultError` and
+ownership-refined responses.
 -/
 
 @[expose] public section
@@ -64,118 +64,141 @@ def wireHandler (c : VaultClient) : Handler (ExceptT VaultClientError IO) (HttpW
     else
       pure resp
 
-/-- Call `GET /health` via `PolyFunServer.Api.httpClient publicApi`. -/
-def health (c : VaultClient) : IO (Except VaultClientError PlainText) :=
-  ExceptT.run do
-    let pubClient := (httpClient publicApi).apply c.wireHandler
-    match ← pubClient (.inl (⟨PUnit.unit, rfl⟩, PUnit.unit)) with
-    | .ok txt => pure txt
-    | .error err => throw (.decode 0 (reprStr err))
+/-- Derived curried client bundle for `publicApi` (`health`, `register`). -/
+def publicClient (c : VaultClient) :
+    publicApi.ClientT (ExceptT VaultClientError IO) ClientError :=
+  publicApi.toClient ((httpClient publicApi).apply c.wireHandler)
 
-/-- Call `POST /register` via `PolyFunServer.Api.httpClient publicApi`. -/
+/-- Derived curried session client bundle for `vaultApi` (`authApi`, `entriesApi`,
+`vaultLifecycleApi`), preserving rotated tokens even if response decoding fails. -/
+def sessionClient (c : VaultClient) :
+    vaultApi.SessionClientT (ExceptT VaultClientError IO) SealedToken VaultClientError :=
+  vaultApi.toSessionClientWith c.bearer TokenTextCodec.sealedToken
+    VaultClientError.auth
+    (fun st err ↦ VaultClientError.decode st.toCode (reprStr err))
+    c.wireHandler
+
+/-- Unpack a derived public-API call into `IO (Except VaultClientError α)`. -/
+def runPublic {α : Type}
+    (act : ExceptT VaultClientError IO (Except ClientError α)) :
+    IO (Except VaultClientError α) := do
+  match ← ExceptT.run act with
+  | .error e => pure (.error e)
+  | .ok (.error err) => pure (.error (.decode 0 (reprStr err)))
+  | .ok (.ok a) => pure (.ok a)
+
+/-- Unpack a derived session-API transition call into
+`IO (Except VaultClientError (α × Option SealedToken))`. Note: this convenience wrapper drops any
+rotated token if response decoding fails; callers that must retain the rotated token across decode
+errors should invoke `c.sessionClient` directly. -/
+def runSessionPair {α : Type}
+    (act : ExceptT VaultClientError IO (Except VaultClientError α × Option SealedToken)) :
+    IO (Except VaultClientError (α × Option SealedToken)) := do
+  match ← ExceptT.run act with
+  | .error e => pure (.error e)
+  | .ok (.error e, _) => pure (.error e)
+  | .ok (.ok a, tok?) => pure (.ok (a, tok?))
+
+/-- Unpack a derived read-only (`.borrow`) session-API call, discarding the unchanged token. -/
+def runSessionVal {α : Type}
+    (act : ExceptT VaultClientError IO (Except VaultClientError α × Option SealedToken)) :
+    IO (Except VaultClientError α) :=
+  (·.map Prod.fst) <$> runSessionPair act
+
+/-- Unpack a derived `Unit`-returning session transition call, returning only the rotated token. -/
+def runSessionTok
+    (act : ExceptT VaultClientError IO (Except VaultClientError Unit × Option SealedToken)) :
+    IO (Except VaultClientError (Option SealedToken)) :=
+  (·.map Prod.snd) <$> runSessionPair act
+
+/-- Call `GET /health` via `publicApi.toClient`. -/
+def health (c : VaultClient) : IO (Except VaultClientError PlainText) :=
+  let ⟨healthCall, _⟩ := c.publicClient
+  runPublic healthCall
+
+/-- Call `POST /register` via `publicApi.toClient`. -/
 def register (c : VaultClient) (reqBody : RegisterReq) :
     IO (Except VaultClientError (Except VaultError RegisterResp)) :=
-  ExceptT.run do
-    let pubClient := (httpClient publicApi).apply c.wireHandler
-    match ← pubClient (.inr (⟨PUnit.unit, rfl⟩, reqBody)) with
-    | .ok res => pure res
-    | .error err => throw (.decode 0 (reprStr err))
-
-/-- Send one authenticated `Endpoint` call through `PolyFunServer.Auth.bearerClientMiddleware`,
-returning the decoded typed response and updated session token (preserving `tok?` on `.borrow`
-endpoints when `newToken = none`). -/
-def callSessionEndpoint (c : VaultClient) (ep : Endpoint SessionState SessionState)
-    (tok? : Option SealedToken) (ctx : ep.guard.Ctx) (params : RequestSpec.Params ep.parts) :
-    IO (Except VaultClientError (ep.Resp ctx params × Option SealedToken)) :=
-  ExceptT.run do
-    let sessClient :=
-      (bearerClientMiddleware c.bearer TokenTextCodec.sealedToken).apply c.wireHandler
-    match ← sessClient ⟨tok?, ep.encodeRequest params⟩ with
-    | .error authErr => throw (.auth authErr)
-    | .ok ⟨bodyResp, newTok?⟩ =>
-      match ep.decodeResponse ctx params bodyResp with
-      | .ok typedResp => pure (typedResp, newTok?.or tok?)
-      | .error e => throw (.decode bodyResp.status.toCode (reprStr e))
+  let ⟨_, registerCall⟩ := c.publicClient
+  runPublic (registerCall reqBody)
 
 /-- `POST /auth/login` (in `.unauth`): returns `Except VaultError LoginResp` and the minted
 `mfaPending` (or `unauth`) token. -/
 def login (c : VaultClient) (req : LoginReq) :
     IO (Except VaultClientError (Except VaultError LoginResp × Option SealedToken)) :=
-  c.callSessionEndpoint loginEp none PUnit.unit req
+  let ⟨loginCall, _⟩ := c.sessionClient.left
+  runSessionPair (loginCall none req)
 
 /-- `POST /auth/mfa` (in `.mfaPending uid _`): returns `Except VaultError MfaResp` and the
 rotated `active` (or decremented `mfaPending` / `closed`) token. -/
 def verifyMfa (c : VaultClient) (tok : SealedToken) (uid : String) (req : MfaReq) :
     IO (Except VaultClientError (Except VaultError MfaResp × Option SealedToken)) :=
-  c.callSessionEndpoint mfaEp (some tok) (uid, maxMfaAttempts) req
+  let ⟨_, mfaCall, _⟩ := c.sessionClient.left
+  runSessionPair (mfaCall (some tok) (uid, maxMfaAttempts) req)
+
+/-- `POST /auth/logout` (in any authenticated state, `.consume`): returns the `.closed` token. -/
+def logout (c : VaultClient) (tok : SealedToken) (uid : String) :
+    IO (Except VaultClientError (Option SealedToken)) :=
+  let ⟨_, _, logoutCall⟩ := c.sessionClient.left
+  runSessionTok (logoutCall (some tok) uid)
 
 /-- `GET /vault/entries` (in `.active uid`, `.borrow`). -/
 def listEntries (c : VaultClient) (tok : SealedToken) (uid : String) :
-    IO (Except VaultClientError (OwnedEntries uid)) := do
-  match ← c.callSessionEndpoint listEntriesEp (some tok) uid PUnit.unit with
-  | .error e => pure (.error e)
-  | .ok (es, _) => pure (.ok es)
+    IO (Except VaultClientError (OwnedEntries uid)) :=
+  let ⟨listCall, _⟩ := c.sessionClient.right.left
+  runSessionVal (listCall (some tok) uid)
 
 /-- `POST /vault/entries` (in `.active uid`, `.borrow`). -/
 def createEntry (c : VaultClient) (tok : SealedToken) (uid : String) (req : CreateEntryReq) :
-    IO (Except VaultClientError (Except VaultError (OwnedEntry uid))) := do
-  match ← c.callSessionEndpoint createEntryEp (some tok) uid req with
-  | .error e => pure (.error e)
-  | .ok (res, _) => pure (.ok res)
+    IO (Except VaultClientError (Except VaultError (OwnedEntry uid))) :=
+  let ⟨_, createCall, _⟩ := c.sessionClient.right.left
+  runSessionVal (createCall (some tok) uid req)
 
 /-- `GET /vault/entries/:id` (in `.active uid`, `.borrow`). -/
 def getEntry (c : VaultClient) (tok : SealedToken) (uid : String) (entryId : Nat) :
-    IO (Except VaultClientError (Except VaultError (OwnedEntry uid))) := do
-  match ← c.callSessionEndpoint getEntryEp (some tok) uid entryId with
-  | .error e => pure (.error e)
-  | .ok (res, _) => pure (.ok res)
+    IO (Except VaultClientError (Except VaultError (OwnedEntry uid))) :=
+  let ⟨_, _, getCall, _⟩ := c.sessionClient.right.left
+  runSessionVal (getCall (some tok) uid entryId)
 
 /-- `PUT /vault/entries/:id` (in `.active uid`, `.borrow`). -/
 def updateEntry (c : VaultClient) (tok : SealedToken) (uid : String)
     (entryId : Nat) (req : UpdateEntryReq) :
-    IO (Except VaultClientError (Except VaultError (OwnedEntry uid))) := do
-  match ← c.callSessionEndpoint updateEntryEp (some tok) uid (entryId, req) with
-  | .error e => pure (.error e)
-  | .ok (res, _) => pure (.ok res)
+    IO (Except VaultClientError (Except VaultError (OwnedEntry uid))) :=
+  let ⟨_, _, _, updateCall, _⟩ := c.sessionClient.right.left
+  runSessionVal (updateCall (some tok) uid entryId req)
 
 /-- `DELETE /vault/entries/:id` (in `.active uid`, `.borrow`). -/
 def deleteEntry (c : VaultClient) (tok : SealedToken) (uid : String) (entryId : Nat) :
-    IO (Except VaultClientError (Except VaultError Unit)) := do
-  match ← c.callSessionEndpoint deleteEntryEp (some tok) uid entryId with
-  | .error e => pure (.error e)
-  | .ok (res, _) => pure (.ok res)
+    IO (Except VaultClientError (Except VaultError Unit)) :=
+  let ⟨_, _, _, _, deleteCall⟩ := c.sessionClient.right.left
+  runSessionVal (deleteCall (some tok) uid entryId)
 
 /-- `POST /vault/lock` (in `.active uid`, `.consume`): returns the new `.locked uid` token. -/
 def lock (c : VaultClient) (tok : SealedToken) (uid : String) :
-    IO (Except VaultClientError (Option SealedToken)) := do
-  match ← c.callSessionEndpoint lockEp (some tok) uid PUnit.unit with
-  | .error e => pure (.error e)
-  | .ok ((), newTok?) => pure (.ok newTok?)
+    IO (Except VaultClientError (Option SealedToken)) :=
+  let ⟨lockCall, _⟩ := c.sessionClient.right.right
+  runSessionTok (lockCall (some tok) uid)
 
 /-- `POST /vault/unlock` (in `.locked uid`, `.consume`): returns `Except VaultError Unit` and
 the rotated `.active uid` (or `.locked uid`) token. -/
 def unlock (c : VaultClient) (tok : SealedToken) (uid : String) (req : UnlockReq) :
     IO (Except VaultClientError (Except VaultError Unit × Option SealedToken)) :=
-  c.callSessionEndpoint unlockEp (some tok) uid req
+  let ⟨_, unlockCall, _⟩ := c.sessionClient.right.right
+  runSessionPair (unlockCall (some tok) uid req)
 
 /-- `POST /vault/step-up` (in `.active uid`, `.consume`): returns `Except VaultError Unit` and
 the single-use `.stepUp uid` (or `.active uid`) token. -/
 def stepUp (c : VaultClient) (tok : SealedToken) (uid : String) (req : UnlockReq) :
     IO (Except VaultClientError (Except VaultError Unit × Option SealedToken)) :=
-  c.callSessionEndpoint stepUpEp (some tok) uid req
+  let ⟨_, _, stepUpCall, _⟩ := c.sessionClient.right.right
+  runSessionPair (stepUpCall (some tok) uid req)
 
 /-- `POST /vault/export` (in `.stepUp uid`, `.consume`): returns the ownership-proven export
 and the stepped-down `.active uid` token. -/
 def exportVault (c : VaultClient) (tok : SealedToken) (uid : String) :
     IO (Except VaultClientError (OwnedExport uid × Option SealedToken)) :=
-  c.callSessionEndpoint exportVaultEp (some tok) uid PUnit.unit
-
-/-- `POST /auth/logout` (in any authenticated state, `.consume`): returns the `.closed` token. -/
-def logout (c : VaultClient) (tok : SealedToken) (uid : String) :
-    IO (Except VaultClientError (Option SealedToken)) := do
-  match ← c.callSessionEndpoint logoutEp (some tok) uid PUnit.unit with
-  | .error e => pure (.error e)
-  | .ok ((), newTok?) => pure (.ok newTok?)
+  let ⟨_, _, _, exportCall⟩ := c.sessionClient.right.right
+  runSessionPair (exportCall (some tok) uid)
 
 end VaultClient
 

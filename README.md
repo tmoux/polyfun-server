@@ -39,7 +39,8 @@ polyfun-server-core
     RFC 3986 percent-encoding, path-segment, and base64url codecs, canonical JSON
     codec (supporting arbitrary nested `Option`s via conditional `{"some": ...}`
     wrapping), `HasAtom` / `HasSchema` / `Lawful*` classes with `ofPrism` and
-    `ofRetraction` combinators, and round-trip soundness theorems.
+    `ofRetraction` combinators, `deriving HasSchema, LawfulHasSchema` handlers,
+    and round-trip soundness theorems.
 - `packages/polyfun-server-seal` (`PolyFunServer.Seal`):
   - Pure `Sealer` interface (`mint` / `verify`) with completeness law
     `Sealer.Lawful.verify_mint`, `ByteCodec` (`ByteCodec.json`), `SealedToken`
@@ -51,13 +52,17 @@ polyfun-server-core
   - Pure typed HTTP wire model (`HttpBody`, `HttpRequest`, `HttpResponse`,
     `HttpWire`) over `Std.Http.Method` and `Std.Http.Status`, typed response &
     error codecs (`HttpErrorCodec`, `LawfulHttpErrorCodec`, `HttpResponseCodec`,
-    `LawfulHttpResponseCodec`, `WithHeader`, `PlainText`, `HttpError`),
-    first-class combinator DSL (`RoutePart`, `Endpoint`, `ApiSpec`, `StateGuard`,
-    `:>` / `:<|>` notation, `Transition` for stateful endpoints, dependent
-    response codecs), deterministic routing & middleware (`httpServer`,
-    `httpServerExcept`, `httpClient`, `ApiSpec.WellFormedAt`,
-    `ApiSpec.toProtocol`), and kernel-verified round-trip and at-most-one-call
-    soundness theorems (`httpClient_apply_httpServer`,
+    `LawfulHttpResponseCodec`, `WireRep`, `LawfulWireRep`, `WithHeader`,
+    `PlainText`, `HttpError`), first-class combinator DSL (`RoutePart`,
+    `Endpoint`, `ApiSpec`, `StateGuard`, `deriving StateGuards`, `when%` /
+    `prism%` guard macros, `:>` / `:<|>` notation across routes and handlers,
+    `GetDep` / `PostDep` / `PostCreatedDep` / `PutDep`, `.consume` /
+    `.consumeOnOk`, `ApiSpec.guardBorrow`, `Transition`), deterministic routing
+    & middleware (`httpServer`, `httpServerExcept`, `httpClient`,
+    `ApiSpec.WellFormedAt`, `wellFormedAt_of_globallyWellFormed`,
+    `ApiSpec.toProtocol`), `Lawful` / `BorrowStays` typeclasses with
+    `api_lawful` / `api_borrow_stays` tactics, and kernel-verified round-trip
+    and at-most-one-call soundness theorems (`httpClient_apply_httpServer`,
     `httpServer_withinCharge`).
 - `packages/polyfun-server-http` (`PolyFunServer.Http`):
   - Real async HTTP/1.1 TCP server and client built on Lean 4.37's `Std.Http`
@@ -77,11 +82,15 @@ polyfun-server-core
     safety theorems (`ideal_step_safe`, `ideal_step_minted`,
     `ideal_step_error_unchanged`, `ideal_run_safe`).
   - `PolyFunServer.Auth.Http`: bridges stateful `ApiSpec S S` onto
-    `ProtocolCodec` (`ApiSpec.toProtocolCodec`, `toProtocolCodec_lawful`),
-    RFC 9110 `Authorization: Bearer` server/client middleware
-    (`bearerServerMiddleware`, `bearerClientMiddleware`,
-    `bearerClient_apply_bearerServer_apply`), `mountPublicAndSession` (with
-    merged `405 Allow` headers), and `Std.Mutex`-backed `concurrentRefBackend`.
+    `ProtocolCodec` (`ApiSpec.toProtocolCodec`, `toProtocolCodec_lawful` with
+    auto-discharged proof obligations), RFC 9110 `Authorization: Bearer`
+    server/client middleware (`bearerServerMiddleware`, `bearerClientMiddleware`,
+    `bearerClient_apply_bearerServer_apply`), derived curried session HTTP
+    clients (`Endpoint.SessionClientT`, `ApiSpec.SessionClientT`,
+    `toSessionClient`, `toSessionClientWith`,
+    `invokeGuard_toSessionClientWith_bearerServer_ok`), `mountPublicAndSession`
+    (with merged `405 Allow` headers), and `Std.Mutex`-backed
+    `concurrentRefBackend`.
 - `packages/polyfun-server-throttle` (`PolyFunServer.Throttle`, `PolyFunServer.Throttle.Http`):
   - Rate-limiting middleware `throttle` over `RateLimitE` (`throttle_unkeyed`,
     `throttle_keyed`, `throttle_allow`, `throttle_deny`, `throttle_withinCharge`)

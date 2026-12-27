@@ -230,9 +230,11 @@ def listEntries (store : VaultStore) (uid : String) : IO (OwnedEntries uid) :=
       let entry ← readEntryRow stmt
       rev := entry :: rev
     stmt.reset
-    match decodeOwnedEntries uid rev.reverse with
-    | .ok owned => pure owned
-    | .error err => throw (IO.userError s!"SQLite ownership invariant violated: {reprStr err}")
+    let entries := rev.reverse
+    if h : ∀ e ∈ entries, e.owner = uid then
+      pure ⟨entries, h⟩
+    else
+      throw (IO.userError s!"SQLite ownership invariant violated for user {uid}")
 
 /-- Create a new vault entry owned by `uid` (initial version `1`). -/
 def createEntry (store : VaultStore) (uid : String) (req : CreateEntryReq) :
@@ -269,9 +271,10 @@ def getEntry (store : VaultStore) (uid : String) (entryId : Nat) :
     if (← stmt.step) then
       let entry ← readEntryRow stmt
       stmt.reset
-      match decodeOwnedEntry uid entry with
-      | .ok owned => pure (.ok owned)
-      | .error err => throw (IO.userError s!"SQLite ownership invariant violated: {reprStr err}")
+      if h : entry.owner = uid then
+        pure (.ok ⟨entry, h⟩)
+      else
+        throw (IO.userError s!"SQLite ownership invariant violated for user {uid}")
     else
       stmt.reset
       pure (.error .notFound)
