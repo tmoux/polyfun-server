@@ -47,13 +47,15 @@ class ApiGroup.{v'} (G : Type 1) (S_in : outParam Type) (S_out : outParam Type)
   ofAlt_toAlt : ∀ {g : G} {F : ∀ {A B : Type}, StateOptic S_in S_out A B → Endpoint A B → Type v'}
     (r : Record g F), ofAlt (toAlt r) = r
 
+attribute [reducible] ApiGroup.Record
+
 /-- Every single `Endpoint S_in S_out` has a trivial `HasApiSpec`. -/
 @[api_spec_simp] instance instHasApiSpecEndpoint {S_in S_out : Type} :
     HasApiSpec (Endpoint S_in S_out) S_in S_out where
   toApiSpec := ApiSpec.ep
 
 /-- Every single `Endpoint S_in S_out` is trivially an `ApiGroup`. -/
-instance instApiGroupEndpoint {S_in S_out : Type} :
+@[reducible] instance instApiGroupEndpoint {S_in S_out : Type} :
     ApiGroup.{v} (Endpoint S_in S_out) S_in S_out where
   Record ep F := F StateOptic.id ep
   toAlt := id
@@ -67,7 +69,7 @@ instance instApiGroupEndpoint {S_in S_out : Type} :
   toApiSpec := id
 
 /-- Every `ApiSpec S_in S_out` is trivially an `ApiGroup`. -/
-instance instApiGroupApiSpec {S_in S_out : Type} :
+@[reducible] instance instApiGroupApiSpec {S_in S_out : Type} :
     ApiGroup.{v} (ApiSpec S_in S_out) S_in S_out where
   Record api F := api.MapAlt F
   toAlt := id
@@ -85,11 +87,13 @@ structure PrefixedPath (G : Type 1) : Type 1 where
   /-- Inner route group. -/
   inner : G
 
+/-- `HasApiSpec` instance for `PrefixedPath` prepending literal path segments. -/
 @[api_spec_simp] instance instHasApiSpecPrefixedPath {G : Type 1} {S_in S_out : Type}
     [inst : HasApiSpec G S_in S_out] : HasApiSpec (PrefixedPath G) S_in S_out where
   toApiSpec w := .prefixPath w.segs (inst.toApiSpec w.inner)
 
-instance instApiGroupPrefixedPath {G : Type 1} {S_in S_out : Type}
+/-- `ApiGroup` instance for `PrefixedPath` preserving the inner flat `Record` view. -/
+@[reducible] instance instApiGroupPrefixedPath {G : Type 1} {S_in S_out : Type}
     [inst : ApiGroup.{v} G S_in S_out] : ApiGroup.{v} (PrefixedPath G) S_in S_out where
   Record w F := inst.Record w.inner F
   toAlt := inst.toAlt
@@ -106,11 +110,13 @@ structure Focused (S_in S_out P Q : Type) (G : Type 1) : Type 1 where
   /-- Inner route group. -/
   inner : G
 
+/-- `HasApiSpec` instance for `Focused` wrapping the inner spec in `ApiSpec.focus`. -/
 @[api_spec_simp] instance instHasApiSpecFocused {S_in S_out P Q : Type} {G : Type 1}
     [inst : HasApiSpec G S_in S_out] : HasApiSpec (Focused S_in S_out P Q G) P Q where
   toApiSpec w := .focus w.preview w.update (inst.toApiSpec w.inner)
 
-instance instApiGroupFocused {S_in S_out P Q : Type} {G : Type 1}
+/-- `ApiGroup` instance for `Focused` composing the optic into the flat `Record` view. -/
+@[reducible] instance instApiGroupFocused {S_in S_out P Q : Type} {G : Type 1}
     [inst : ApiGroup.{v} G S_in S_out] : ApiGroup.{v} (Focused S_in S_out P Q G) P Q where
   Record w F :=
     inst.Record w.inner fun o e ↦ F (StateOptic.comp (StateOptic.ofPair w.preview w.update) o) e
@@ -131,11 +137,13 @@ structure FocusedOptic (S' S : Type) (G : Type 1) : Type 1 where
   /-- Inner route group. -/
   inner : G
 
+/-- `HasApiSpec` instance for `FocusedOptic` wrapping the inner spec in `ApiSpec.focusOptic`. -/
 @[api_spec_simp] instance instHasApiSpecFocusedOptic {S' S : Type} {G : Type 1}
     [inst : HasApiSpec G S' S'] : HasApiSpec (FocusedOptic S' S G) S S where
   toApiSpec w := .focusOptic w.preview w.update w.getPut (inst.toApiSpec w.inner)
 
-instance instApiGroupFocusedOptic {S' S : Type} {G : Type 1}
+/-- `ApiGroup` instance for `FocusedOptic` composing the optic into the flat `Record` view. -/
+@[reducible] instance instApiGroupFocusedOptic {S' S : Type} {G : Type 1}
     [inst : ApiGroup.{v} G S' S'] : ApiGroup.{v} (FocusedOptic S' S G) S S where
   Record w F :=
     inst.Record w.inner fun o e ↦ F (StateOptic.comp (StateOptic.ofPair w.preview w.update) o) e
@@ -152,11 +160,13 @@ structure FocusedBorrow (S' S : Type) (G : Type 1) : Type 1 where
   /-- Inner route group. -/
   inner : G
 
+/-- `HasApiSpec` instance for `FocusedBorrow` wrapping the inner spec in `ApiSpec.focusBorrow`. -/
 @[api_spec_simp] instance instHasApiSpecFocusedBorrow {S' S : Type} {G : Type 1}
     [inst : HasApiSpec G S' S'] : HasApiSpec (FocusedBorrow S' S G) S S where
   toApiSpec w := .focusBorrow w.preview (inst.toApiSpec w.inner)
 
-instance instApiGroupFocusedBorrow {S' S : Type} {G : Type 1}
+/-- `ApiGroup` instance for `FocusedBorrow` composing the read-only optic into `Record`. -/
+@[reducible] instance instApiGroupFocusedBorrow {S' S : Type} {G : Type 1}
     [inst : ApiGroup.{v} G S' S'] : ApiGroup.{v} (FocusedBorrow S' S G) S S where
   Record w F :=
     inst.Record w.inner fun o e ↦
@@ -165,6 +175,21 @@ instance instApiGroupFocusedBorrow {S' S : Type} {G : Type 1}
   ofAlt := inst.ofAlt
   toAlt_ofAlt := inst.toAlt_ofAlt
   ofAlt_toAlt := inst.ofAlt_toAlt
+
+/-- Type-inferring alias for `FocusedBorrow` inferring the inner state `S'` from `HasApiSpec`. -/
+@[nolint unusedArguments]
+abbrev Borrowed {S' : Type} (S : Type) (G : Type 1) [HasApiSpec G S' S'] : Type 1 :=
+  FocusedBorrow S' S G
+
+/-- Type-inferring alias for `Focused` inferring `(S_in, S_out)` from `HasApiSpec`. -/
+@[nolint unusedArguments]
+abbrev Scoped {S_in S_out : Type} (P Q : Type) (G : Type 1) [HasApiSpec G S_in S_out] : Type 1 :=
+  Focused S_in S_out P Q G
+
+/-- Type-inferring alias for `FocusedOptic` inferring `S'` from `HasApiSpec`. -/
+@[nolint unusedArguments]
+abbrev ScopedOptic {S' : Type} (S : Type) (G : Type 1) [HasApiSpec G S' S'] : Type 1 :=
+  FocusedOptic S' S G
 
 /-! ## Named server and client aliases on `ApiGroup` -/
 

@@ -32,7 +32,7 @@ namespace PolyFunServer.Schema.Deriving
 open Lean Elab Meta Command Term Lean.Parser.Term
 
 /-- Extract a printable leaf string from a `Name` without calling partial projections. -/
-private def nameLeafStr (n : Name) (fallback : String) : String :=
+def nameLeafStr (n : Name) (fallback : String) : String :=
   if n.hasMacroScopes then
     fallback
   else
@@ -41,7 +41,7 @@ private def nameLeafStr (n : Name) (fallback : String) : String :=
     | _ => fallback
 
 /-- Choose a name not already present in `used`, appending `_1`, `_2`, ... if needed. -/
-private def freshFieldName (used : Array String) (base : String) : String := Id.run do
+def freshFieldName (used : Array String) (base : String) : String := Id.run do
   if !used.contains base then
     return base
   let mut k := 1
@@ -117,7 +117,7 @@ private def mkRecordCodec (wId : Ident) (fields : Array (String × Term × Term 
 
 /-- Convert a local `Expr` into a `Term` with proof/depth truncation disabled so delaborated types
 never emit `⋯` placeholders. -/
-private def exprToTerm (e : Expr) : TermElabM Term :=
+def exprToTerm (e : Expr) : TermElabM Term :=
   withOptions (fun o => o.setBool `pp.proofs true |>.setBool `pp.deepTerms true) do
     PrettyPrinter.delab e
 

@@ -14,13 +14,18 @@ public import PolyFunServer.Api.Group
 public import PolyFunServer.Api.Route
 public import PolyFunServer.Api.Soundness
 public import PolyFunServer.Api.TrieRouter
+public import PolyFunServer.Api.Policy
 public import PolyFunServer.Api.Middleware
 public import PolyFunServer.Api.Derive
+public import PolyFunServer.Api.Verify
+public import PolyFunServer.Api.Syntax
 
 /-!
 # `polyfun-server-api`
 
-Pure, transport-independent typed HTTP API specification DSL, compiled `Type 0` prefix-trie
-router, polynomial-functor middleware, and kernel-verified routing and response codec soundness
-theorems. Static introspection lives in the opt-in `PolyFunServer.Api.Introspect` module.
+Pure, transport-independent typed HTTP API specification DSL (combinators and declarative
+`routes`/`service` commands), compiled `Type 0` prefix-trie router and `PolicyMatcher`,
+polynomial-functor middleware, `VerifiedApi`/`VerifiedService` bundles with diagnostic tactics,
+and kernel-verified routing and response codec soundness theorems. Static introspection lives in
+the opt-in `PolyFunServer.Api.Introspect` module.
 -/
