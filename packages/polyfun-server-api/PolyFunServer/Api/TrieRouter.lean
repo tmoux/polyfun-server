@@ -1106,6 +1106,151 @@ theorem matchRequestAt_compile_encodeRequestAt {S_in S_out : Type}
   (matchRequestAt_compile_ok_iff api s hwf _ req).mpr
     (ApiSpec.matchRequestAt_encodeRequestAt api hl s hwf req)
 
+/-- Inspect whether `req` matches any route in a compiled `RouteTrie`, ignoring state optics.
+On `.methodNotAllowed`, allowed methods are returned in trie traversal order (set-equivalent to
+`ApiSpec.routeHintIgnoringGuards`). -/
+def routeHintIgnoringGuards {S_in S_out : Type} {api : ApiSpec S_in S_out}
+    (rt : RouteTrie api) (req : HttpRequest HttpBody) : ApiSpec.RouteHint :=
+  let cands := (rt.trie.lookup req.path).filterMap (rt.routes[·]?)
+  if cands.isEmpty then .notFound
+  else if cands.any fun c ↦ decide (c.mounted.method = req.method) then .matched
+  else .methodNotAllowed ((cands.map (·.mounted.method)).eraseDupsBy fun a b ↦ decide (a = b))
+
+private theorem mem_cands_mounted_iff {S_in S_out : Type}
+    (api : ApiSpec S_in S_out) (req : HttpRequest HttpBody) (ep : MountedEndpoint S_in S_out) :
+    let rt := compile api
+    ep ∈ ((rt.trie.lookup req.path).filterMap (rt.routes[·]?)).map (·.mounted) ↔
+      ep ∈ api.endpoints.filter
+        (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path) := by
+  simp only [List.mem_map, mem_candidates_iff, List.mem_filter,
+    ← ApiSpec.map_mounted_compiledRoutes api, CompiledRoute.pathPattern]
+  exact ⟨fun ⟨c, ⟨hc, hp⟩, heq⟩ ↦ ⟨⟨c, hc, heq⟩, heq ▸ hp⟩,
+    fun ⟨⟨c, hc, heq⟩, hp⟩ ↦ ⟨c, ⟨hc, heq ▸ hp⟩, heq⟩⟩
+
+private theorem routeHint_cands_empty_iff {S_in S_out : Type}
+    (api : ApiSpec S_in S_out) (req : HttpRequest HttpBody) :
+    (((compile api).trie.lookup req.path).filterMap ((compile api).routes[·]?)).isEmpty =
+      (api.endpoints.filter
+        (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path)).isEmpty := by
+  rw [Bool.eq_iff_iff, List.isEmpty_iff, List.isEmpty_iff,
+    List.eq_nil_iff_forall_not_mem, List.eq_nil_iff_forall_not_mem]
+  have h := mem_cands_mounted_iff api req
+  constructor
+  · intro hc ep hep
+    obtain ⟨c, hcm, _⟩ := List.mem_map.mp ((h ep).mpr hep)
+    exact hc c hcm
+  · intro hp c hc
+    exact hp c.mounted ((h c.mounted).mp (List.mem_map_of_mem hc))
+
+private theorem routeHint_cands_any_method_iff {S_in S_out : Type}
+    (api : ApiSpec S_in S_out) (req : HttpRequest HttpBody) :
+    (((compile api).trie.lookup req.path).filterMap ((compile api).routes[·]?)).any
+        (fun c ↦ decide (c.mounted.method = req.method)) =
+      (api.endpoints.filter
+        (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path)).any
+        (fun m ↦ decide (m.method = req.method)) := by
+  rw [Bool.eq_iff_iff, List.any_eq_true, List.any_eq_true]
+  constructor
+  · rintro ⟨c, hc, hm⟩
+    exact ⟨c.mounted, (mem_cands_mounted_iff api req c.mounted).mp (List.mem_map_of_mem hc), hm⟩
+  · rintro ⟨ep, hep, hm⟩
+    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp ((mem_cands_mounted_iff api req ep).mpr hep)
+    exact ⟨c, hc, hm⟩
+
+/-- `RouteTrie.routeHintIgnoringGuards` agrees with `ApiSpec.routeHintIgnoringGuards` on
+`.notFound`. -/
+theorem routeHintIgnoringGuards_compile_notFound_iff {S_in S_out : Type}
+    (api : ApiSpec S_in S_out) (req : HttpRequest HttpBody) :
+    (compile api).routeHintIgnoringGuards req = .notFound ↔
+      api.routeHintIgnoringGuards req = .notFound := by
+  dsimp only [routeHintIgnoringGuards, ApiSpec.routeHintIgnoringGuards]
+  rw [routeHint_cands_empty_iff api req]
+  by_cases he : (api.endpoints.filter
+      (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path)).isEmpty = true
+  · simp [he]
+  · simp only [he, Bool.false_eq_true, ↓reduceIte]
+    split <;> split <;> simp
+
+/-- `RouteTrie.routeHintIgnoringGuards` agrees with `ApiSpec.routeHintIgnoringGuards` on
+`.matched`. -/
+theorem routeHintIgnoringGuards_compile_matched_iff {S_in S_out : Type}
+    (api : ApiSpec S_in S_out) (req : HttpRequest HttpBody) :
+    (compile api).routeHintIgnoringGuards req = .matched ↔
+      api.routeHintIgnoringGuards req = .matched := by
+  dsimp only [routeHintIgnoringGuards, ApiSpec.routeHintIgnoringGuards]
+  rw [routeHint_cands_empty_iff api req, routeHint_cands_any_method_iff api req]
+  by_cases he : (api.endpoints.filter
+      (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path)).isEmpty = true
+  · simp [he]
+  · simp only [he, Bool.false_eq_true, ↓reduceIte]
+    by_cases ha : (api.endpoints.filter
+        (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path)).any
+        (fun m ↦ decide (m.method = req.method)) = true <;> simp [ha]
+
+private theorem mem_eraseDupsBy_loop_decide {α : Type} [DecidableEq α] (a : α) :
+    ∀ (l acc : List α),
+      a ∈ List.eraseDupsBy.loop (fun x y ↦ decide (x = y)) l acc ↔ a ∈ l ∨ a ∈ acc
+  | [], acc => by simp [List.eraseDupsBy.loop]
+  | x :: xs, acc => by
+    simp only [List.eraseDupsBy.loop]
+    split
+    · rename_i hmem
+      have hx : x ∈ acc := by simpa using hmem
+      rw [mem_eraseDupsBy_loop_decide a xs acc]
+      constructor
+      · rintro (h | h) <;> [exact Or.inl (List.mem_cons_of_mem _ h); exact Or.inr h]
+      · rintro (h | h)
+        · rcases List.mem_cons.mp h with rfl | h' <;> [exact Or.inr hx; exact Or.inl h']
+        · exact Or.inr h
+    · rw [mem_eraseDupsBy_loop_decide a xs (x :: acc)]; simp; tauto
+
+private theorem mem_eraseDupsBy_decide {α : Type} [DecidableEq α] (a : α) (l : List α) :
+    a ∈ l.eraseDupsBy (fun x y ↦ decide (x = y)) ↔ a ∈ l := by
+  simpa [List.eraseDupsBy] using mem_eraseDupsBy_loop_decide a l []
+
+/-- `RouteTrie.routeHintIgnoringGuards` agrees with `ApiSpec.routeHintIgnoringGuards` on the
+`Allow` method set of `.methodNotAllowed`. -/
+theorem routeHintIgnoringGuards_compile_methodNotAllowed_iff {S_in S_out : Type}
+    (api : ApiSpec S_in S_out) (req : HttpRequest HttpBody) (m : Std.Http.Method) :
+    (∃ ms, (compile api).routeHintIgnoringGuards req = .methodNotAllowed ms ∧ m ∈ ms) ↔
+      ∃ ms, api.routeHintIgnoringGuards req = .methodNotAllowed ms ∧ m ∈ ms := by
+  dsimp only [routeHintIgnoringGuards, ApiSpec.routeHintIgnoringGuards]
+  rw [routeHint_cands_empty_iff api req, routeHint_cands_any_method_iff api req]
+  by_cases he : (api.endpoints.filter
+      (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path)).isEmpty = true
+  · simp [he]
+  · simp only [he, Bool.false_eq_true, ↓reduceIte]
+    by_cases ha : (api.endpoints.filter
+        (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path)).any
+        (fun m ↦ decide (m.method = req.method)) = true
+    · simp [ha]
+    · simp only [ha, Bool.false_eq_true, ↓reduceIte, ApiSpec.RouteHint.methodNotAllowed.injEq,
+        exists_eq_left', mem_eraseDupsBy_decide, List.mem_map]
+      constructor
+      · rintro ⟨c, hc, rfl⟩
+        exact ⟨c.mounted,
+          (mem_cands_mounted_iff api req c.mounted).mp (List.mem_map_of_mem hc), rfl⟩
+      · rintro ⟨ep, hep, rfl⟩
+        obtain ⟨c, hc, rfl⟩ := List.mem_map.mp ((mem_cands_mounted_iff api req ep).mpr hep)
+        exact ⟨c, hc, rfl⟩
+
+/-- Any `.ok` match from a compiled `RouteTrie` witnesses an active matching endpoint in
+`api.endpoints` (without requiring `WellFormedAt`). -/
+theorem matchRequestAt_compile_ok_witness {S_in S_out : Type}
+    (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody)
+    (v : api.toTransitionSpec.Req s)
+    (hmatch : (compile api).matchRequestAt s req = .ok v) :
+    ∃ ep ∈ api.endpoints, ep.isActive s = true ∧ ep.method = req.method ∧
+      PathPattern.matchesPath (RequestSpec.pathPattern ep.parts) req.path = true := by
+  rw [matchRequestAt, matchCandidates_eq_foldOrElse] at hmatch
+  obtain ⟨c, hcand, hok⟩ := List.mem_map.mp (foldOrElse_eq_ok_imp_mem _ v hmatch)
+  have hc := ((mem_candidates_iff api req.path c).mp hcand).1
+  obtain ⟨ha, hm, hp⟩ := compiledRoute_ok_props hc s req v hok
+  have hep : c.mounted ∈ api.endpoints := by
+    rw [← ApiSpec.map_mounted_compiledRoutes api]
+    exact List.mem_map_of_mem hc
+  exact ⟨c.mounted, hep, ha, hm.symm, hp⟩
+
 end RouteTrie
 
 end PolyFunServer.Api

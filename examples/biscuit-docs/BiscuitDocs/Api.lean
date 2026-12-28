@@ -55,7 +55,7 @@ structure PublicRoutes where
   deriving ApiGroup
 
 /-- Default public route-group instance. -/
-def publicRoutes : PublicRoutes := {}
+abbrev publicRoutes : PublicRoutes := {}
 
 /-- Combined public stateless `ApiSpec` for the full server. -/
 abbrev publicApi : ApiSpec :=
@@ -68,7 +68,7 @@ structure VerifierPublicRoutes where
   deriving ApiGroup
 
 /-- Default verifier public route-group instance. -/
-def verifierPublicRoutes : VerifierPublicRoutes := {}
+abbrev verifierPublicRoutes : VerifierPublicRoutes := {}
 
 /-- Combined public stateless `ApiSpec` for the verifier microservice. -/
 abbrev verifierPublicApi : ApiSpec :=
@@ -158,7 +158,7 @@ structure DocShareRoutes where
   deriving ApiGroup
 
 /-- Default full workspace route-group instance. -/
-def docShareRoutes : DocShareRoutes := {}
+abbrev docShareRoutes : DocShareRoutes := {}
 
 /-- Complete stateful `ApiSpec` for the full BiscuitDocs server. -/
 abbrev docShareApi : ApiSpec DocSessionState :=
@@ -172,7 +172,7 @@ structure DocsVerifierRoutes where
   deriving ApiGroup
 
 /-- Default verifier route-group instance. -/
-def docsVerifierRoutes : DocsVerifierRoutes := {}
+abbrev docsVerifierRoutes : DocsVerifierRoutes := {}
 
 /-- Complete stateful `ApiSpec` for the public-key-only verifier microservice. -/
 abbrev docsVerifierApi : ApiSpec DocSessionState :=

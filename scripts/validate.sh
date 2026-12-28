@@ -154,7 +154,7 @@ declare -A root_map=(
   [polyfun-server-seal]="PolyFunServer.Seal"
   [polyfun-server-api]="PolyFunServer.Api PolyFunServer.Api.Introspect"
   [polyfun-server-http]="PolyFunServer.Http"
-  [polyfun-server-auth]="PolyFunServer.Auth"
+  [polyfun-server-auth]="PolyFunServer.Auth PolyFunServer.Auth.Http"
   [polyfun-server-throttle]="PolyFunServer.Throttle PolyFunServer.Throttle.Http"
 )
 for pkg in "${pure_pkgs[@]}"; do

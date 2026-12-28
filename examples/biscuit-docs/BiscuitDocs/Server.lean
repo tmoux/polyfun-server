@@ -166,14 +166,13 @@ private def docShareAuthInfra (store : DocStore) (keyRing : BiscuitKeyRing)
     verify := biscuitSessionVerifyHandler biscuitCfg }
 
 /-- Authentication infrastructure for the **public-key-only** verifier microservice.
-Takes only `BiscuitPublicKeyRing` and a read-only revocation handler. The `issue` handler
-always fails closed (and is statically unreachable by `docsVerifierApi_allBorrow`). -/
+Takes only read-only revocation checks and signature verification; `IssueE` and `NullifierOp.burn`
+are statically absent from the `VerifierAuthInfra` type. -/
 private def docsVerifierAuthInfra (store : DocStore)
     (biscuitCfg : BiscuitConfig) (wallClockSec : IO Nat) :
-    AuthInfra IO DocSessionState Nat Nat BiscuitSessionToken (BiscuitError DecodeError) :=
+    VerifierAuthInfra IO DocSessionState Nat Nat BiscuitSessionToken (BiscuitError DecodeError) :=
   { clock := ⟨fun _ ↦ wallClockSec⟩
-    nullifier := store.readOnlyNullifierHandler
-    issue := ⟨fun _ ↦ throw (IO.userError "public-key-only verifier cannot mint tokens")⟩
+    checkNullifier := store.revocationCheckHandler
     verify := biscuitSessionVerifyHandler biscuitCfg }
 
 /-- Allocate a thread-safe, bounded, evicting fixed-window rate limiter. -/
@@ -206,14 +205,16 @@ private def sessionHttpHandler (store : DocStore) (keyRing : BiscuitKeyRing)
     (extraFacts := fun _ ↦ do return [currentTimeFact (← wallClockSec)])
     (stateless := stateless)
 
-/-- **Layer 2 (verifier single-pass session routes):** Public-key-only verification over
-`docsVerifierApi`. -/
+/-- **Layer 2 (verifier single-pass session routes):** Public-key-only verification narrowed
+statically via `compileVerifier` over `docsVerifierApi_allBorrow`. -/
 private def verifierSessionHttpHandler (store : DocStore) (pkRing : BiscuitPublicKeyRing)
     (biscuitCfg : BiscuitConfig) (wallClockSec : IO Nat) (tokenTtlSeconds : Nat)
     (bearer : BearerConfig := {}) : Handler IO (HttpWire HttpBody) :=
   let app := ApiGroup.toServer (docsOnlyHandlers store)
   let backend := (docsVerifierAuthInfra store biscuitCfg wallClockSec).withServer app
-  let stateless := (compile (docShareAuthConfig tokenTtlSeconds) docsVerifierCodec).apply backend
+  let stateless :=
+    (compileVerifier docsVerifierApi_allBorrow (docShareAuthConfig tokenTtlSeconds)
+      docsVerifierCodec).apply backend
   withBiscuitSession docsVerifierApi pkRing biscuitCfg bearer
     (extraFacts := fun _ ↦ do return [currentTimeFact (← wallClockSec)])
     (stateless := stateless)

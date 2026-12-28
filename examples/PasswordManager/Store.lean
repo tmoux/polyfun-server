@@ -358,14 +358,14 @@ def pruneExpiredNullifiers (store : VaultStore) (nowSec : Nat) : IO Nat := do
 /-! ## Persistent `PolyFunServer.Auth` infrastructure handlers -/
 
 /-- Persistent SQLite `NullifierE Nat Nat` handler: `.burn` atomically records consumed token IDs
-in `spent_nullifiers` so replay protection survives full server restarts; `.isSpent` performs a
-read-only revocation check for `.borrow`/`.spawn` calls. -/
+in `spent_nullifiers` so replay protection survives full server restarts; `.check` performs a
+read-only revocation query for `.borrow`/`.spawn` calls. -/
 @[simps]
 def nullifierHandler (store : VaultStore) : Handler IO (NullifierE Nat Nat) where
   toFun
     | .burn tokId exp? => do
       let some id64 := natToInt64? tokId
-        | return false
+        | return .spent
       store.withDb fun db ↦ do
         let stmt ← db.prepare
           "INSERT OR IGNORE INTO spent_nullifiers (token_id, expires_at) VALUES (?1, ?2)"
@@ -377,17 +377,17 @@ def nullifierHandler (store : VaultStore) : Handler IO (NullifierE Nat Nat) wher
           | some exp64 => stmt.bindInt64 2 exp64
           | none => stmt.bindNull 2
         stmt.exec
-        pure ((← db.changes) > 0)
-    | .isSpent tokId => do
+        pure (if (← db.changes) > 0 then .fresh else .spent)
+    | .check tokId => do
       let some id64 := natToInt64? tokId
-        | return true
+        | return .spent
       store.withDb fun db ↦ do
         let stmt ← db.prepare
           "SELECT 1 FROM spent_nullifiers WHERE token_id = ?1 LIMIT 1"
         stmt.bindInt64 1 id64
         let spent ← stmt.step
         stmt.reset
-        pure spent
+        pure (if spent then .spent else .fresh)
 
 /-- Persistent SQLite `IssueE SessionState Nat KeyedToken` handler: atomically reserves a
 monotonic token ID from `token_counter` via a single `UPDATE ... RETURNING` statement, releases

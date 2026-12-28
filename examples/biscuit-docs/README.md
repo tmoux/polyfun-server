@@ -144,9 +144,9 @@ Full Server (docshare_server)                  Verifier Microservice (--verifier
             └─ mountPublicAndSession                       └─ mountPublicAndSession
                  ├─ publicApi (TrieRouter)                      ├─ GET /health (TrieRouter)
                  └─ withBiscuitSession                          └─ withBiscuitSession
-                      └─ Auth.compile (BiscuitKeyRing)               └─ Auth.compile
-                           └─ SQLite (users, docs,                      (BiscuitPublicKeyRing
-                              spent_nullifiers, counter)                + read-only nullifiers)
+                      └─ Auth.compile (BiscuitKeyRing)               └─ Auth.compileVerifier
+                           └─ SQLite (users, docs,                      (VerifierAuthInfra:
+                              spent_nullifiers, counter)                 no IssueE / no burn)
 ```
 
 Layers from innermost to outermost:
@@ -155,7 +155,8 @@ Layers from innermost to outermost:
 2. **Single-pass Biscuit session layer (`withBiscuitSession` ∘ `Auth.compile`):** Parses
    `Authorization: Bearer`, verifies Ed25519 signature chain and Datalog policies once against
    live HTTP/route facts and `current_time`, and forwards the `VerifiedBiscuit` into
-   `Auth.compile` so policy denials return `403` without burning nullifiers.
+   `Auth.compile` (or `Auth.compileVerifier` in `--verifier-only` mode) so policy denials return
+   `403` without burning nullifiers.
 3. **Mount layer (`mountPublicAndSession`):** Dispatches public routes first, falling through to
    the session pipeline.
 4. **Outer guards (`withOuterGuards`):** Bounded, evicting per-IP fixed-window rate limiter
@@ -164,9 +165,10 @@ Layers from innermost to outermost:
 > **Security & demo notes:**
 > - `docShareAuthInfra` and `docsVerifierAuthInfra` are `private` so callers always pair
 >   `biscuitSessionVerifyHandler` with `withBiscuitSession`.
-> - In this single-SQLite demo, `--verifier-only` enforces read-only nullifier access in Lean
->   (`readOnlyNullifierHandler`) while keeping `docs` writable; production deployments can split
->   nullifiers into a separate read-only database replica.
+> - In this single-SQLite demo, `--verifier-only` enforces read-only revocation access via
+>   `revocationCheckHandler : Handler IO (RevocationCheckE Nat)` and `VerifierAuthInfra`
+>   (no `IssueE`, no `NullifierOp.burn`) while keeping `docs` writable; production deployments can
+>   split nullifiers into a separate read-only database replica.
 > - Each authenticated request performs a single Ed25519 chain verification and Datalog
 >   authorization pass before `Auth.compile` inspects claims. Use TLS in front of non-loopback
 >   bindings (the server warns otherwise).
@@ -183,14 +185,15 @@ Layers from innermost to outermost:
 - [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): named `ApiGroup` route specs (`publicRoutes`,
   `verifierPublicRoutes`, `authRoutes`, `docsRoutes`, `docShareRoutes`, `docsVerifierRoutes`).
 - [BiscuitDocs/Proofs.lean](BiscuitDocs/Proofs.lean): kernel-verified lawfulness, disjointness,
-  well-formedness, `docsVerifierApi_allBorrow`, safety, charge-bound, and claim-extraction proofs.
+  well-formedness, `docsVerifierApi_allBorrow`, `docsVerifier_noIssue`, `docsVerifier_noBurn`,
+  safety, charge-bound, and claim-extraction proofs.
 - [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): WAL SQLite + `Std.Mutex` store (`users`,
-  `docs`, `spent_nullifiers`, `token_counter`), `nullifierHandler`, `readOnlyNullifierHandler`,
+  `docs`, `spent_nullifiers`, `token_counter`), `nullifierHandler`, `revocationCheckHandler`,
   and out-of-band `setUserRole`.
 - [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): 4-layer HTTP server assembly for both full
   and public-key-only verifier modes plus lifecycle helpers.
-- [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` over `HttpPool` and
-  `TokenTextCodec.biscuitToken`, including the derived `SessionHandle` client.
+- [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` over `HttpPool`,
+  `TokenTextCodec.biscuitToken`, and unified `ServiceClient`.
 - [BiscuitDocs/ServerMain.lean](BiscuitDocs/ServerMain.lean): `docshare_server` CLI (full and
   `--verifier-only` modes, `--print-routes`, `--print-mermaid`).
 - [BiscuitDocs/CliMain.lean](BiscuitDocs/CliMain.lean): `docshare_cli` executable (online
@@ -205,7 +208,8 @@ Layers from innermost to outermost:
   `publicApi_docShareApi_disjoint`, `verifierPublicApi_docsVerifierApi_disjoint`, and lawful
   `ProtocolCodec` instances (`docShareCodec`, `docsVerifierCodec`).
 - **Least-privilege verifier:** `docsVerifierApi_allBorrow` proves every endpoint on the
-  public-key-only verifier uses `.borrow`, so neither minting nor burning is reachable.
+  public-key-only verifier uses `.borrow`, feeding `compileVerifier`, `docsVerifier_noIssue`, and
+  `docsVerifier_noBurn` so neither minting nor burning exists in the verifier's effect signature.
 - **Safety & resource bounds:** `docShare_atMostOneAppCall`, `docsVerifier_atMostOneAppCall`,
   `docShare_ideal_run_safe`, `docsVerifier_ideal_run_safe`, and `docShare_throttle_withinCharge`.
 - **Block-0 claim integrity:** `docShare_extractAuthorityClaims_sound` instantiates

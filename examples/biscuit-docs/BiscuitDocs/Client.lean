@@ -6,10 +6,8 @@ import BiscuitDocs.Proofs
 /-!
 # Typed HTTP client for BiscuitDocs
 
-Derives field-named typed clients directly from `publicRoutes` and `docShareRoutes` using
+Derives a single unified `ServiceClient` over `publicRoutes` and `docShareRoutes` using
 `TokenTextCodec.biscuitToken` over `PolyFunServer.Http.HttpPool` (or one-shot TCP connections).
-Also exposes `handleClient` (`ApiGroup.HandleClientFlat`) for compile-time state-tracked
-`SessionHandle` calls with zero manual guard annotations.
 -/
 
 namespace BiscuitDocs
@@ -92,106 +90,79 @@ def wireHandler (c : DocShareClient) : Handler (ExceptT DocClientError IO) (Http
     else
       pure resp
 
-/-- Derived field-named public client (`health`, `publicKeys`, `register`). -/
-def publicClient (c : DocShareClient) :
-    ApiGroup.Client (ExceptT DocClientError IO) ClientError publicRoutes :=
-  ApiGroup.toClient publicRoutes ((httpClient publicApi).apply c.wireHandler)
+/-- Unified typed client over `publicRoutes` and `docShareRoutes`.
 
-/-- Derived field-named session client (`auth`, `docs`) over `BiscuitToken`. -/
-def sessionClient (c : DocShareClient) :
-    ApiGroup.SessionClient (ExceptT DocClientError IO) BiscuitToken DocClientError
-      docShareRoutes :=
-  ApiGroup.toSessionClientWith docShareRoutes c.bearer TokenTextCodec.biscuitToken
+Note: on response decode failure for `.consume`/`.spawn` endpoints, `ExceptT` drops any rotated
+successor token; callers that must recover rotated tokens should use `Endpoint.callHandleRecover`
+or `Endpoint.callOpticHandleRecover`. -/
+def serviceClient (c : DocShareClient) :
+    ServiceClient IO BiscuitToken DocClientError publicRoutes docShareRoutes :=
+  ServiceClient.ofGroups publicRoutes docShareRoutes c.bearer TokenTextCodec.biscuitToken
     DocClientError.auth
     (fun st err ↦ DocClientError.decode st.toCode (reprStr err))
     c.wireHandler
 
-/-- Derived field-named compile-time state-tracked `SessionHandle` client for `docShareRoutes`. -/
-def handleClient (c : DocShareClient) :
-    ApiGroup.HandleClientFlat IO BiscuitToken DocClientError docShareRoutes :=
-  ApiGroup.toHandleClientFlat docShareRoutes c.bearer TokenTextCodec.biscuitToken
-    DocClientError.auth
-    (fun st err ↦ DocClientError.decode st.toCode (reprStr err))
-    c.wireHandler
-
-/-- Unpack a public API call into `IO (Except DocClientError α)`. -/
-def runPublic {α : Type} (act : ExceptT DocClientError IO (Except ClientError α)) :
-    IO (Except DocClientError α) := do
-  match ← ExceptT.run act with
-  | .error e => pure (.error e)
-  | .ok (.error err) => pure (.error (.decode 0 (reprStr err)))
-  | .ok (.ok a) => pure (.ok a)
-
-/-- Unpack a session transition call, returning `(response, newToken?)`.
-Note: drops any rotated token if response decoding fails; call `c.sessionClient` directly
-to retain rotated tokens across decode errors. -/
-def runTransition {α : Type}
-    (act : ExceptT DocClientError IO (Except DocClientError α × Option BiscuitToken)) :
-    IO (Except DocClientError (α × Option BiscuitToken)) := do
-  match ← ExceptT.run act with
-  | .error e => pure (.error e)
-  | .ok (.error e, _) => pure (.error e)
-  | .ok (.ok a, tok?) => pure (.ok (a, tok?))
-
-/-- Unpack a non-minting `.borrow` call. -/
-def runBorrow {α : Type}
-    (act : ExceptT DocClientError IO (Except DocClientError α × Option BiscuitToken)) :
-    IO (Except DocClientError α) :=
-  (·.map Prod.fst) <$> runTransition act
+private def unpackPair {S α : Type} {s : α → S}
+    (act : ExceptT DocClientError IO ((r : α) × SessionHandle BiscuitToken (s r))) :
+    IO (Except DocClientError (α × Option BiscuitToken)) :=
+  (·.map fun p ↦ (p.1, p.2.token)) <$> act.run
 
 /-- Call `GET /health`. -/
 def health (c : DocShareClient) : IO (Except DocClientError PlainText) :=
-  runPublic c.publicClient.health
+  c.serviceClient.pub.health.run
 
 /-- Call `GET /auth/public-keys` and validate into a `BiscuitPublicKeyRing`. -/
 def fetchPublicKeys (c : DocShareClient) : IO (Except DocClientError PublicKeyRingResp) :=
-  runPublic c.publicClient.publicKeys
+  c.serviceClient.pub.publicKeys.run
 
 /-- Call `POST /auth/register`. -/
 def register (c : DocShareClient) (req : RegisterReq) :
     IO (Except DocClientError (Except DocError RegisterResp)) :=
-  runPublic (c.publicClient.register req)
+  (c.serviceClient.pub.register req).run
 
 /-- Call `POST /auth/login`. Returns `(Except DocError LoginResp, Option BiscuitToken)`. -/
 def login (c : DocShareClient) (req : LoginReq) :
     IO (Except DocClientError (Except DocError LoginResp × Option BiscuitToken)) :=
-  runTransition (c.sessionClient.auth.login none req)
+  unpackPair (c.serviceClient.session.auth.login (.init BiscuitToken DocSessionState.unauth) req)
 
 /-- Call `POST /auth/delegate` (`.spawn`) to mint an independent revocable child Biscuit. -/
 def delegate (c : DocShareClient) (tok : BiscuitToken) (uid : String) (role : Role) :
     IO (Except DocClientError (DelegateResp × Option BiscuitToken)) :=
-  runTransition (c.sessionClient.auth.delegate (some tok) (uid, role))
+  unpackPair (c.serviceClient.session.auth.delegate
+    (.ofToken (DocSessionState.active uid role) tok))
 
 /-- Call `POST /auth/logout` (`.consume`) to revoke `tok`. -/
 def logout (c : DocShareClient) (tok : BiscuitToken) (uid : String) (role : Role) :
     IO (Except DocClientError (Unit × Option BiscuitToken)) :=
-  runTransition (c.sessionClient.auth.logout (some tok) (uid, role))
+  unpackPair (c.serviceClient.session.auth.logout
+    (.ofToken (DocSessionState.active uid role) tok))
 
 /-- Call `GET /docs` (`.borrow`). -/
 def listDocs (c : DocShareClient) (tok : BiscuitToken) (uid : String) (role : Role) :
     IO (Except DocClientError (OwnedDocList uid)) :=
-  runBorrow (c.sessionClient.docs.list (some tok) (uid, role))
+  (c.serviceClient.session.docs.list (.ofToken (DocSessionState.active uid role) tok)).run
 
 /-- Call `POST /docs` (`.borrow`, `201 Created`). -/
 def createDoc (c : DocShareClient) (tok : BiscuitToken) (uid : String) (role : Role)
     (req : CreateDocReq) : IO (Except DocClientError (Except DocError (OwnedDoc uid))) :=
-  runBorrow (c.sessionClient.docs.create (some tok) (uid, role) req)
+  (c.serviceClient.session.docs.create (.ofToken (DocSessionState.active uid role) tok) req).run
 
 /-- Call `GET /docs/:id` (`.borrow`). -/
 def getDoc (c : DocShareClient) (tok : BiscuitToken) (uid : String) (role : Role)
     (docId : Nat) : IO (Except DocClientError (Except DocError (OwnedDoc uid))) :=
-  runBorrow (c.sessionClient.docs.get (some tok) (uid, role) docId)
+  (c.serviceClient.session.docs.get (.ofToken (DocSessionState.active uid role) tok) docId).run
 
 /-- Call `PUT /docs/:id` (`.borrow`). -/
 def updateDoc (c : DocShareClient) (tok : BiscuitToken) (uid : String) (role : Role)
     (docId : Nat) (req : UpdateDocReq) :
     IO (Except DocClientError (Except DocError (OwnedDoc uid))) :=
-  runBorrow (c.sessionClient.docs.update (some tok) (uid, role) docId req)
+  (c.serviceClient.session.docs.update
+    (.ofToken (DocSessionState.active uid role) tok) docId req).run
 
 /-- Call `DELETE /docs/:id` (`.borrow`, `204 No Content`). -/
 def deleteDoc (c : DocShareClient) (tok : BiscuitToken) (uid : String) (role : Role)
     (docId : Nat) : IO (Except DocClientError (Except DocError Unit)) :=
-  runBorrow (c.sessionClient.docs.delete (some tok) (uid, role) docId)
+  (c.serviceClient.session.docs.delete (.ofToken (DocSessionState.active uid role) tok) docId).run
 
 end DocShareClient
 

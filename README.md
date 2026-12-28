@@ -134,19 +134,18 @@ polyfun-server-core
     theorems `runRemote_compile` / `runRemoteVal_compile`, and ideal-world
     adversarial safety theorems (`ideal_step_safe`, `ideal_step_minted`,
     `ideal_step_error_unchanged`, `ideal_run_safe`).
-  - `PolyFunServer.Auth.Http` (split into `Codec`, `Bearer`, `SessionClient`,
-    `SessionHandle`, `Mount`): bridges stateful `ApiSpec S S` onto
-    `ProtocolCodec` (`ApiSpec.toProtocolCodec`, `toProtocolCodec_lawful`),
-    `TokenTextCodec.{sealedToken,keyedToken}`, RFC 9110 `Authorization: Bearer`
-    server/client middleware preserving distinct `401` / `403` / `404` / `405` /
-    `400` tags (`bearerServerMiddleware`, `bearerClientMiddleware`,
-    `bearerClient_apply_bearerServer_apply`), derived curried and record-named
-    session HTTP clients (`Endpoint.SessionClientT`, `ApiGroup.SessionClient`),
-    compile-time state-tracked `SessionHandle Tok s` client wrappers with
-    zero-annotation context inference (`callHandle`, `callBorrowHandle`,
-    `ApiGroup.HandleClient`), `ApiSpec.DisjointWith`, `mountPublicAndSession`
-    (with merged `405 Allow` headers), and `Std.Mutex`-backed
-    `concurrentRefBackend` / `AuthInfra.concurrentRef`.
+  - `PolyFunServer.Auth.Http` (split into `Codec`, `Bearer`, `Client`, `Mount`):
+    bridges stateful `ApiSpec S S` onto `ProtocolCodec` (`ApiSpec.toProtocolCodec`,
+    `toProtocolCodec_lawful`), `TokenTextCodec.{sealedToken,keyedToken}`, RFC 9110
+    `Authorization: Bearer` server/client middleware preserving distinct
+    `401` / `403` / `404` / `405` / `400` tags (`bearerServerMiddleware`,
+    `bearerClientMiddleware`, `bearerClient_apply_bearerServer_apply`), unified
+    state-tracked `SessionHandle Tok s` / `SessionT` and `Transition`-driven
+    curried HTTP clients (`callOpticHandle`, `callHandleRecover`,
+    `Endpoint.SessionClientT`, `ApiGroup.SessionClient`, `ApiGroup.toPublicClient`,
+    `ServiceClient`), `ApiSpec.DisjointWith`, `mountPublicAndSession` (with merged
+    `405 Allow` headers), and `Std.Mutex`-backed `concurrentRefBackend` /
+    `AuthInfra.concurrentRef`.
 - `packages/polyfun-server-throttle` (`PolyFunServer.Throttle`, `PolyFunServer.Throttle.Http`):
   - Rate-limiting middleware `throttle` over `RateLimitE` (`throttle_unkeyed`,
     `throttle_keyed`, `throttle_allow`, `throttle_deny`, `throttle_withinCharge`)

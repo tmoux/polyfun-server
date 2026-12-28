@@ -326,13 +326,13 @@ def pruneExpiredNullifiers (store : DocStore) (nowSec : Nat) : IO Nat := do
     stmt.exec
     pure (← db.changes).toNatClampNeg
 
-/-- Persistent SQLite `NullifierE Nat Nat` handler supporting both `.burn` and `.isSpent`. -/
+/-- Persistent SQLite `NullifierE Nat Nat` handler supporting both `.burn` and `.check`. -/
 @[simps]
 def nullifierHandler (store : DocStore) : Handler IO (NullifierE Nat Nat) where
   toFun
     | .burn tokId exp? => do
       let some id64 := natToInt64? tokId
-        | return false
+        | return .spent
       store.withDb fun db ↦ do
         let stmt ← db.prepare
           "INSERT OR IGNORE INTO spent_nullifiers (token_id, expires_at) VALUES (?1, ?2)"
@@ -344,25 +344,23 @@ def nullifierHandler (store : DocStore) : Handler IO (NullifierE Nat Nat) where
           | some exp64 => stmt.bindInt64 2 exp64
           | none => stmt.bindNull 2
         stmt.exec
-        pure ((← db.changes) > 0)
-    | .isSpent tokId => do
+        pure (if (← db.changes) > 0 then .fresh else .spent)
+    | .check tokId => do
       let some id64 := natToInt64? tokId
-        | return true
+        | return .spent
       store.withDb fun db ↦ do
         let stmt ← db.prepare
           "SELECT 1 FROM spent_nullifiers WHERE token_id = ?1 LIMIT 1"
         stmt.bindInt64 1 id64
         let spent ← stmt.step
         stmt.reset
-        pure spent
+        pure (if spent then .spent else .fresh)
 
-/-- Read-only `NullifierE Nat Nat` handler for the public-key-only verifier microservice:
-checks `.isSpent` against the shared revocation table and always rejects `.burn`. -/
+/-- Read-only `RevocationCheckE Nat` handler for the public-key-only verifier microservice:
+queries the shared revocation table with no ability to burn tokens. -/
 @[simps]
-def readOnlyNullifierHandler (store : DocStore) : Handler IO (NullifierE Nat Nat) where
-  toFun
-    | .burn _ _ => pure false
-    | .isSpent tokId => store.nullifierHandler (.isSpent tokId)
+def revocationCheckHandler (store : DocStore) : Handler IO (RevocationCheckE Nat) where
+  toFun tokId := store.nullifierHandler (.check tokId)
 
 end DocStore
 

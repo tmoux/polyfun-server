@@ -51,7 +51,7 @@ structure PublicRoutes where
   deriving ApiGroup
 
 /-- Default public route-group instance. -/
-def publicRoutes : PublicRoutes := {}
+abbrev publicRoutes : PublicRoutes := {}
 
 /-- Combined public stateless `ApiSpec`. -/
 abbrev publicApi : ApiSpec :=
@@ -190,7 +190,7 @@ structure VaultRoutes where
   deriving ApiGroup
 
 /-- Default stateful vault route-group instance. -/
-def vaultRoutes : VaultRoutes := {}
+abbrev vaultRoutes : VaultRoutes := {}
 
 /-- Complete stateful password-manager session `ApiSpec`. -/
 abbrev vaultApi : ApiSpec SessionState :=

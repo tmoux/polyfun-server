@@ -319,7 +319,7 @@ def routeHintIgnoringGuards {S_in S_out : Type} (api : ApiSpec S_in S_out)
     PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path
   if pathMatches.isEmpty then .notFound
   else if pathMatches.any fun m ↦ decide (m.method = req.method) then .matched
-  else .methodNotAllowed (pathMatches.map (·.method)).eraseDups
+  else .methodNotAllowed ((pathMatches.map (·.method)).eraseDupsBy fun a b ↦ decide (a = b))
 
 end ApiSpec
 

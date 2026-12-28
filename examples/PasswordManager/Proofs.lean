@@ -1,6 +1,7 @@
 module
 
 public import PolyFunServer.Auth
+public import PolyFunServer.Auth.Http
 public import PolyFunServer.Throttle.Http
 public import PasswordManager.Api
 public import PasswordManager.Crypto

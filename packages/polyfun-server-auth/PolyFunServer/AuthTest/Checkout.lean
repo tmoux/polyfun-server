@@ -368,4 +368,57 @@ example (oracle : IdealOracle checkoutProtocol Nat Nat SealedToken (SealError De
       (runIdealTrace checkoutCfg checkoutCodec oracle envs {}) :=
   ideal_run_safe checkoutCfg checkoutCodec oracle envs
 
+/-- Minimal `.borrow`-only protocol exercising `compileVerifier` and zero-charge bounds. -/
+abbrev readOnlyProto : Protocol PUnit where
+  init := PUnit.unit
+  toIPFunctor := { A := fun _ ↦ String, B := fun _ _ ↦ String, src := fun _ _ _ ↦ PUnit.unit }
+  usage _ _ := .borrow
+  borrow_stays _ _ _ _ := rfl
+
+theorem readOnlyProto_allBorrow : readOnlyProto.AllBorrow := fun _ _ ↦ rfl
+
+abbrev readOnlyCodec : ProtocolCodec readOnlyProto String String String where
+  encodeReq _ r := r
+  decodeReq _ s := .ok s
+  encodeResp _ _ b := b
+  decodeResp _ _ s := .ok s
+
+example (cfg : AuthConfig PUnit Nat) :
+    (compile (Id := Nat) (Tok := SealedToken) (TokErr := SealError DecodeError)
+      cfg readOnlyCodec).WithinCharge issueCallCharge (fun _ ↦ 0) :=
+  compile_noIssue_of_allBorrow readOnlyProto_allBorrow cfg readOnlyCodec
+
+example (cfg : AuthConfig PUnit Nat) :
+    (compile (Id := Nat) (Tok := SealedToken) (TokErr := SealError DecodeError)
+      cfg readOnlyCodec).WithinCharge burnCallCharge (fun _ ↦ 0) :=
+  compile_noBurn_of_allBorrow readOnlyProto_allBorrow cfg readOnlyCodec
+
+example (cfg : AuthConfig PUnit Nat) :
+    (compileVerifier (Id := Nat) (Tok := SealedToken) (TokErr := SealError DecodeError)
+      readOnlyProto_allBorrow cfg readOnlyCodec).WithinCharge
+      verifierAppCallCharge (fun _ ↦ 1) :=
+  compileVerifier_atMostOneAppCall readOnlyProto_allBorrow cfg readOnlyCodec
+
+example (cfg : AuthConfig PUnit Nat)
+    (app : Handler Id (WithCtx (Option (TokenClaims PUnit Nat Nat))
+      readOnlyProto.toIPFunctor.sigmaPFunctor))
+    (vInfra : VerifierAuthInfra Id PUnit Nat Nat SealedToken (SealError DecodeError))
+    (fullInfra : AuthInfra Id PUnit Nat Nat SealedToken (SealError DecodeError))
+    (hClock : fullInfra.clock PUnit.unit = vInfra.clock PUnit.unit)
+    (hCheck : ∀ id, fullInfra.nullifier (.check id) = vInfra.checkNullifier id)
+    (hVerify : ∀ tok, fullInfra.verify tok = vInfra.verify tok)
+    (env : Envelope SealedToken String) :
+    (compileVerifier readOnlyProto_allBorrow cfg readOnlyCodec).apply (vInfra.withApp app) env =
+      (compile cfg readOnlyCodec).apply (fullInfra.withApp app) env :=
+  compileVerifier_apply_eq readOnlyProto_allBorrow cfg readOnlyCodec app vInfra fullInfra
+    hClock hCheck hVerify env
+
+-- Typecheck relocated concurrentRef / VerifierAuthInfra.concurrentRef in pure Auth package.
+def makeConcurrentBackends (store : Std.Mutex RefStore)
+    (B : Sealer (TokenClaims CheckoutState Nat Nat) SealedToken Unit (SealError DecodeError)) :
+    AuthInfra IO CheckoutState Nat Nat SealedToken (SealError DecodeError) ×
+      VerifierAuthInfra IO CheckoutState Nat Nat SealedToken (SealError DecodeError) :=
+  (AuthInfra.concurrentRef store (pure 10) B (fun _ ↦ ()),
+   VerifierAuthInfra.concurrentRef store (pure 10) B)
+
 end PolyFunServer.AuthTest.Checkout

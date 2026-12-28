@@ -22,7 +22,7 @@ verifying:
 10. Full SQLite persistence across server shutdown & restart, zero-downtime `KeyRing` signing-key
     rotation (`k1` → `k2` with `k1` retired, then `k1` pruned), token expiration (`401` /
     `AuthError.expired`), and `pruneExpiredNullifiers`.
-11. Compile-time state-tracked `SessionHandle` client (`c.handleClient`) over `HttpPool`
+11. Compile-time state-tracked `SessionHandle` client (`c.serviceClient.session`) over `HttpPool`
     keep-alive connections (including `204 No Content` endpoints `delete`, `lock`, and `logout`).
 12. Live TCP weighted rate limiting (`429 Too Many Requests` + RFC 9110 `Retry-After`) with
     `/health` exemption.
@@ -92,10 +92,11 @@ private def runAuthAndMfaTests (client : VaultClient) (mfaStep : Nat)
   expect "unauthenticated /vault/entries -> 401 + WWW-Authenticate"
     (unauthRaw.status.toCode == 401 &&
      lookupHeader unauthRaw.headers "www-authenticate" == some "Bearer")
-  let unauthTyped ← client.sessionClient.entries.list none "alice" |> ExceptT.run
+  let unauthTyped ←
+    (client.serviceClient.session.entries.list (.init KeyedToken (.active "alice"))).run
   expect "unauthenticated typed client -> AuthError.badRequest .unauthorized"
     (match unauthTyped with
-     | .ok (.error (.auth (.badRequest .unauthorized)), _) => true
+     | .error (.auth (.badRequest .unauthorized)) => true
      | _ => false)
   let sessWire :=
     (bearerClientMiddleware client.bearer TokenTextCodec.keyedToken).apply client.wireHandler
@@ -326,7 +327,7 @@ call-site guard annotations. -/
 private def runSessionHandlePooledTest (client : VaultClient) (mfaStep : Nat) : IO Unit := do
   let daveMfaSecret := "dave-mfa-secret"
   let _ ← expectOk "register dave" (← client.register ⟨"dave", "dave-pass!", daveMfaSecret⟩)
-  let hc := client.handleClient
+  let hc := client.serviceClient.session
   let h0 : SessionHandle KeyedToken SessionState.unauth :=
     SessionHandle.init KeyedToken SessionState.unauth
   let loginPair ← expectHandleOk "handle login"
@@ -343,19 +344,19 @@ private def runSessionHandlePooledTest (client : VaultClient) (mfaStep : Nat) : 
     match mfaPair with
     | ⟨.ok _, h⟩ => pure h
     | ⟨.error e, _⟩ => throw (IO.userError s!"FAIL handle mfa: {reprStr e}")
-  let ⟨created, hActive⟩ ← expectHandleOk "handle create"
+  let created ← expectHandleOk "handle create"
     (hc.entries.create hActive ⟨"pooled", "dave", "enc:p"⟩)
   let entry ← match created with
     | .ok ⟨e, _⟩ => pure e
     | .error err => throw (IO.userError s!"FAIL handle create vault err: {reprStr err}")
-  let ⟨delRes, hActive⟩ ← expectHandleOk "handle delete (204 over HttpPool)"
+  let delRes ← expectHandleOk "handle delete (204 over HttpPool)"
     (hc.entries.delete hActive entry.id)
   expect "SessionHandle delete succeeded over HttpPool"
     (match delRes with | .ok () => true | .error _ => false)
   let ⟨(), hLocked⟩ ← expectHandleOk "handle lock (204 over HttpPool)"
-    (hc.lifecycle.lock hActive ())
+    (hc.lifecycle.lock hActive)
   let ⟨(), _hClosed⟩ ← expectHandleOk "handle logout (204 over HttpPool)"
-    (hc.auth.logout hLocked ())
+    (hc.auth.logout hLocked)
   IO.println "  ok: SessionHandle full flow over HttpPool (including 204 endpoints)"
 
 /-- Run the complete live TCP + SQLite test suite. -/

@@ -6,21 +6,17 @@ public import PolyFunServer.Auth.Compile
 # Ideal-world safety of the compiled stateless server
 
 In the ideal world, token verification is symbolic: `IdealOracle.verify` may return `.ok c`
-only for claims `c` that were previously minted by the server (`verify_unforgeable`). Every
-other component — clock, identifier choice, wire token formatting, application handler, and
-the sequence of client envelopes — is completely arbitrary and adaptive.
+only for claims `c` previously minted by the server (`verify_unforgeable`). Every other
+component — clock, identifier choice, wire formatting, application handler, and the sequence
+of client envelopes — is completely arbitrary and adaptive.
 
 Under this assumption, `SafeGhost` is preserved across every request:
 * every minted token attests to a `P.Reachable` protocol state;
-* every application call occurs at a `P.Reachable` state (at `P.init` with no token, or at a
-  previously minted claim's state);
-* every `.consume` call with a token records the parent's identifier as spent, and no parent
-  identifier is ever consumed twice (`consume_nodup`);
-* when `AuthConfig.checkRevocationOnBorrow = true`, no call (`.borrow`, `.spawn`, or `.consume`)
-  ever executes with a parent identifier that was already consumed earlier (`NoUseAfterConsume`);
-* any minted child has state `P.next s r b`, and `.borrow` transitions mint nothing
-  (`ideal_step_minted`);
-* rejected requests leave the ghost state unchanged (`ideal_step_error_unchanged`).
+* every application call occurs at a `P.Reachable` state matching its parent claims;
+* every `.consume` call with a token records its parent identifier in `spent`, with no duplicates;
+* when `AuthConfig.checkRevocationOnBorrow = true`, no call executes with an already-consumed ID;
+* `.borrow` transitions never mint tokens (`ideal_step_minted`), and errors leave ghost state
+  unchanged (`ideal_step_error_unchanged`).
 -/
 
 @[expose] public section
@@ -79,9 +75,9 @@ def idealBackend {S Id Time Tok TokErr : Type} [DecidableEq Id] {P : Protocol.{0
   let hNull : Handler.Stateful _root_.Id (Ghost P Id Time) (NullifierE Id Time) :=
     ⟨fun
       | .burn id _ => StateT.mk fun g ↦
-        if id ∈ g.spent then (false, g) else (true, { g with spent := id :: g.spent })
-      | .isSpent id => StateT.mk fun g ↦
-        (decide (id ∈ g.spent), g)⟩
+        if id ∈ g.spent then (.spent, g) else (.fresh, { g with spent := id :: g.spent })
+      | .check id => StateT.mk fun g ↦
+        (if id ∈ g.spent then .spent else .fresh, g)⟩
   let hIssue : Handler.Stateful _root_.Id (Ghost P Id Time) (IssueE S Time Tok) :=
     ⟨fun (s, exp) ↦ StateT.mk fun g ↦
       let c : TokenClaims S Id Time := ⟨s, oracle.pickId g s exp, exp⟩
@@ -183,16 +179,14 @@ private theorem burnGhost_safe {checkBorrow : Bool} (g : Ghost P Id Time)
     (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s)
     (hsafe : SafeGhost checkBorrow g) :
     SafeGhost checkBorrow (burnGhost g claims s r) := by
-  cases hcon : (P.usage s r).consumesToken with
-  | false => simpa [burnGhost, hcon] using hsafe
-  | true =>
-    cases claims with
-    | none => simpa [burnGhost, hcon] using hsafe
-    | some c =>
-      simp only [burnGhost, hcon]
-      exact ⟨hsafe.minted_reachable, hsafe.edges_valid,
-        fun e he c' hp hu ↦ List.mem_cons_of_mem _ (hsafe.consumed_spent e he c' hp hu),
-        hsafe.consume_nodup, hsafe.no_use_after_consume⟩
+  cases hcon : (P.usage s r).consumesToken <;> cases claims
+  · simpa [burnGhost, hcon] using hsafe
+  · simpa [burnGhost, hcon] using hsafe
+  · simpa [burnGhost, hcon] using hsafe
+  · simp only [burnGhost, hcon]
+    exact ⟨hsafe.minted_reachable, hsafe.edges_valid,
+      fun e he c' hp hu ↦ List.mem_cons_of_mem _ (hsafe.consumed_spent e he c' hp hu),
+      hsafe.consume_nodup, hsafe.no_use_after_consume⟩
 
 private theorem mem_spent_of_mem_consumed {checkBorrow : Bool} {g : Ghost P Id Time}
     (hsafe : SafeGhost checkBorrow g) {id : Id} (hmem : id ∈ consumedParentIds g) :
@@ -204,10 +198,34 @@ private theorem mem_spent_of_mem_consumed {checkBorrow : Bool} {g : Ghost P Id T
     simp only [hp] at heq
     split at heq
     · rename_i hcon'
-      have hu' : P.usage e'.state e'.req = .consume :=
-        (TokenUsage.consumesToken_eq_true_iff _).mp hcon'
-      exact Option.some.inj heq ▸ hsafe.consumed_spent e' he' c' hp hu'
+      exact Option.some.inj heq ▸
+        hsafe.consumed_spent e' he' c' hp ((TokenUsage.consumesToken_eq_true_iff _).mp hcon')
     · cases heq
+
+private theorem pushEdge_consume_nodup {checkBorrow : Bool} (g : Ghost P Id Time)
+    (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) (resp : P.Resp s r)
+    (hsafe : SafeGhost checkBorrow g)
+    (hfresh : ∀ c, claims = some c →
+      ((P.usage s r).consumesToken = true ∨ checkBorrow = true) → c.id ∉ g.spent) :
+    (consumedParentIds { burnGhost g claims s r with
+      edges := ⟨claims, s, r, resp⟩ :: (burnGhost g claims s r).edges }).Nodup := by
+  have h1 := (burnGhost_safe g claims s r hsafe).consume_nodup
+  cases claims with
+  | none =>
+    simp only [consumedParentIds, consumedEdgeIds, List.filterMap_cons]
+    exact h1
+  | some c =>
+    cases hcon : (P.usage s r).consumesToken with
+    | false =>
+      simp only [consumedParentIds, consumedEdgeIds, List.filterMap_cons, hcon,
+        Bool.false_eq_true, ↓reduceIte]
+      exact h1
+    | true =>
+      have hnot : c.id ∉ consumedParentIds (burnGhost g (some c) s r) := fun hcons ↦
+        hfresh c rfl (Or.inl hcon) <| mem_spent_of_mem_consumed hsafe <| by
+          simpa [consumedParentIds, burnGhost_edges] using hcons
+      simp only [consumedParentIds, consumedEdgeIds, List.filterMap_cons, hcon, ↓reduceIte]
+      exact List.nodup_cons.mpr ⟨hnot, h1⟩
 
 private theorem pushEdge_safe {checkBorrow : Bool} (g : Ghost P Id Time)
     (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) (resp : P.Resp s r)
@@ -216,44 +234,21 @@ private theorem pushEdge_safe {checkBorrow : Bool} (g : Ghost P Id Time)
     (hfresh : ∀ c, claims = some c →
       ((P.usage s r).consumesToken = true ∨ checkBorrow = true) → c.id ∉ g.spent) :
     SafeGhost checkBorrow { burnGhost g claims s r with
-      edges := ⟨claims, s, r, resp⟩ :: (burnGhost g claims s r).edges } :=
-  let g1 := burnGhost g claims s r
-  let e : AppEdge P Id Time := ⟨claims, s, r, resp⟩
-  have hsafe1 : SafeGhost checkBorrow g1 := burnGhost_safe g claims s r hsafe
-  { minted_reachable := hsafe1.minted_reachable
-    edges_valid := fun e' he' ↦ by
-      rcases List.mem_cons.mp he' with rfl | he'
-      · exact ⟨hreach, by simpa [g1, e, burnGhost_minted] using hparent⟩
-      · exact hsafe1.edges_valid e' he'
-    consumed_spent := fun e' he' c' hp hu ↦ by
-      rcases List.mem_cons.mp he' with rfl | he'
-      · cases hp
-        simp only [burnGhost, hu, TokenUsage.consumesToken_consume]
-        exact List.mem_cons_self
-      · exact hsafe1.consumed_spent e' he' c' hp hu
-    consume_nodup := by
-      cases claims with
-      | none =>
-        simp only [consumedParentIds, consumedEdgeIds, List.filterMap_cons]
-        exact hsafe1.consume_nodup
-      | some c =>
-        cases hcon : (P.usage s r).consumesToken with
-        | false =>
-          simp only [consumedParentIds, consumedEdgeIds, List.filterMap_cons, hcon,
-            Bool.false_eq_true, ↓reduceIte]
-          exact hsafe1.consume_nodup
-        | true =>
-          have hnot : c.id ∉ consumedParentIds g1 := fun hcons ↦ by
-            have hconsG : c.id ∈ consumedParentIds g := by
-              simpa [consumedParentIds, g1, burnGhost_edges] using hcons
-            exact hfresh c rfl (Or.inl hcon) (mem_spent_of_mem_consumed hsafe hconsG)
-          simp only [consumedParentIds, consumedEdgeIds, List.filterMap_cons, hcon, ↓reduceIte]
-          exact List.nodup_cons.mpr ⟨hnot, hsafe1.consume_nodup⟩
-    no_use_after_consume := fun hcb ↦ by
-      have hedg : (burnGhost g claims s r).edges = g.edges := burnGhost_edges g claims s r
-      refine ⟨hsafe1.no_use_after_consume hcb, fun c hc hmem ↦ ?_⟩
-      rw [hedg] at hmem
-      exact hfresh c hc (Or.inr hcb) (mem_spent_of_mem_consumed hsafe hmem) }
+      edges := ⟨claims, s, r, resp⟩ :: (burnGhost g claims s r).edges } where
+  minted_reachable := (burnGhost_safe g claims s r hsafe).minted_reachable
+  edges_valid e' he' := by
+    rcases List.mem_cons.mp he' with rfl | he'
+    · exact ⟨hreach, by simpa [burnGhost_minted] using hparent⟩
+    · exact (burnGhost_safe g claims s r hsafe).edges_valid e' he'
+  consumed_spent e' he' c' hp hu := by
+    rcases List.mem_cons.mp he' with rfl | he'
+    · cases hp; simp [burnGhost, hu]
+    · exact (burnGhost_safe g claims s r hsafe).consumed_spent e' he' c' hp hu
+  consume_nodup := pushEdge_consume_nodup g claims s r resp hsafe hfresh
+  no_use_after_consume hcb :=
+    ⟨(burnGhost_safe g claims s r hsafe).no_use_after_consume hcb, fun c hc hmem ↦
+      hfresh c hc (Or.inr hcb) <| mem_spent_of_mem_consumed hsafe <| by
+        simpa [consumedParentIds, burnGhost_edges] using hmem⟩
 
 private theorem pushMint_safe {checkBorrow : Bool} (g : Ghost P Id Time)
     (c' : TokenClaims S Id Time) (hsafe : SafeGhost checkBorrow g) (hreach : P.Reachable c'.state) :
@@ -267,9 +262,7 @@ private theorem pushMint_safe {checkBorrow : Bool} (g : Ghost P Id Time)
     refine ⟨hr, ?_⟩
     cases hpe : e'.parent with
     | none => simpa [hpe] using hp
-    | some c'' =>
-      simp only [hpe] at hp
-      exact ⟨List.mem_cons_of_mem _ hp.1, hp.2⟩
+    | some c'' => simp only [hpe] at hp; exact ⟨List.mem_cons_of_mem _ hp.1, hp.2⟩
   consumed_spent := hsafe.consumed_spent
   consume_nodup := hsafe.consume_nodup
   no_use_after_consume := hsafe.no_use_after_consume
@@ -281,108 +274,119 @@ section Proofs
 variable {S Id Time Tok Wire WireResp TokErr DErr : Type}
 variable [DecidableEq Id] {P : Protocol.{0, 0, 0} S}
 
+private abbrev AppStepOk (oracle : IdealOracle P Id Time Tok TokErr)
+    (g1 : Ghost P Id Time) (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s)
+    (res : Except (AuthError TokErr DErr) (Accepted Tok WireResp) × Ghost P Id Time) : Prop :=
+  let e : AppEdge P Id Time := ⟨claims, s, r, oracle.app g1 claims s r⟩
+  let g2 : Ghost P Id Time := { g1 with edges := e :: g1.edges }
+  res.1.isOk = true ∧
+    if (P.usage s r).mintsToken then
+      ∃ c', c'.state = P.next s r e.resp ∧ res.2 = { g2 with minted := c' :: g2.minted }
+    else
+      res.2 = g2
+
 private theorem runAppIdeal_spec (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr)
     (oracle : IdealOracle P Id Time Tok TokErr) (now : Time)
     (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) (g1 : Ghost P Id Time) :
-    let rApp := ((runApp cfg codec now claims s r).liftM (idealBackend oracle)).run g1
-    let e : AppEdge P Id Time := ⟨claims, s, r, oracle.app g1 claims s r⟩
-    let g2 : Ghost P Id Time := { g1 with edges := e :: g1.edges }
-    rApp.1.isOk = true ∧
-      if (P.usage s r).mintsToken then
-        ∃ c', c'.state = P.next s r e.resp ∧ rApp.2 = { g2 with minted := c' :: g2.minted }
-      else
-        rApp.2 = g2 := by
-  have hopApp : ∀ g' ctx s r, (idealBackend oracle (opApp ctx s r)).run g' =
-      (oracle.app g' ctx s r,
-        { g' with edges := ⟨ctx, s, r, oracle.app g' ctx s r⟩ :: g'.edges }) :=
-    fun _ _ _ _ ↦ rfl
-  have hopIssue : ∀ g' s exp, (idealBackend oracle (opIssue (P := P) s exp)).run g' =
-      (oracle.formatTok g' ⟨s, oracle.pickId g' s exp, exp⟩,
-        { g' with minted := ⟨s, oracle.pickId g' s exp, exp⟩ :: g'.minted }) :=
-    fun _ _ _ ↦ rfl
-  unfold runApp
-  rw [freeM_liftM_liftBind, StateT.run_bind, hopApp]
-  dsimp only [bind, Bind.bind]
+    AppStepOk oracle g1 claims s r
+      (((runApp cfg codec now claims s r).liftM (idealBackend oracle)).run g1) := by
+  unfold AppStepOk runApp
+  rw [freeM_liftM_liftBind, StateT.run_bind]
+  dsimp only [idealBackend, opApp, Handler.sum, bind, Bind.bind, StateT.mk]
   split
-  · rw [freeM_liftM_liftBind, StateT.run_bind, hopIssue]
+  · rw [freeM_liftM_liftBind, StateT.run_bind]
     exact ⟨rfl, ⟨_, rfl, rfl⟩⟩
   · exact ⟨rfl, rfl⟩
+
+private theorem checkNullifierOpIdeal_spec (oracle : IdealOracle P Id Time Tok TokErr)
+    (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) (g : Ghost P Id Time)
+    (c : TokenClaims S Id Time) (hc : claims = some c)
+    (op : NullifierOp Id Time)
+    (hop : op = .check c.id ∧ (P.usage s r).consumesToken = false ∨
+           op = .burn c.id c.exp ∧ (P.usage s r).consumesToken = true)
+    (k : FreeM (ServerInner P Id Time Tok TokErr)
+      (Except (AuthError TokErr DErr) (Accepted Tok WireResp)))
+    (hk : AppStepOk oracle (burnGhost g claims s r) claims s r
+      ((k.liftM (idealBackend oracle)).run (burnGhost g claims s r))) :
+    let res := ((FreeM.liftBind (opNullifier op) fun
+      | .fresh => k | .spent => FreeM.pure (.error .replayed)).liftM
+        (idealBackend oracle)).run g
+    (res.1.isOk = false ∧ res.2 = g) ∨
+      (c.id ∉ g.spent ∧ AppStepOk oracle (burnGhost g claims s r) claims s r res) := by
+  subst hc; rw [freeM_liftM_liftBind, StateT.run_bind]
+  rcases hop with ⟨rfl, hcon⟩ | ⟨rfl, hcon⟩ <;>
+    by_cases hmem : c.id ∈ g.spent
+  · refine Or.inl ?_
+    simp only [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
+      StateT.mk, StateT.run, hmem, ↓reduceIte, hAdd_B, hAdd_A, FreeM.pure_eq_pure]
+    exact ⟨rfl, rfl⟩
+  · exact Or.inr ⟨hmem, by simpa [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
+      StateT.mk, StateT.run, hmem, burnGhost, hcon] using hk⟩
+  · refine Or.inl ?_
+    simp only [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
+      StateT.mk, StateT.run, hmem, ↓reduceIte, hAdd_B, hAdd_A, FreeM.pure_eq_pure]
+    exact ⟨rfl, rfl⟩
+  · exact Or.inr ⟨hmem, by simpa [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
+      StateT.mk, StateT.run, hmem, burnGhost, hcon] using hk⟩
+
+private theorem checkNullifierIdeal_spec (cfg : AuthConfig S Time)
+    (oracle : IdealOracle P Id Time Tok TokErr)
+    (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) (g : Ghost P Id Time)
+    (k : FreeM (ServerInner P Id Time Tok TokErr)
+      (Except (AuthError TokErr DErr) (Accepted Tok WireResp)))
+    (hk : AppStepOk oracle (burnGhost g claims s r) claims s r
+      ((k.liftM (idealBackend oracle)).run (burnGhost g claims s r))) :
+    let res := ((checkNullifier cfg claims s r k).liftM (idealBackend oracle)).run g
+    (res.1.isOk = false ∧ res.2 = g) ∨
+      ((∀ c, claims = some c →
+          ((P.usage s r).consumesToken = true ∨ cfg.checkRevocationOnBorrow = true) →
+          c.id ∉ g.spent) ∧
+        AppStepOk oracle (burnGhost g claims s r) claims s r res) := by
+  unfold checkNullifier nullifierOp?
+  cases hcon : (P.usage s r).consumesToken with
+  | false =>
+    cases claims with
+    | none => exact Or.inr ⟨(fun _ h _ ↦ nomatch h), by simpa [burnGhost, hcon] using hk⟩
+    | some c =>
+      cases hchk : cfg.checkRevocationOnBorrow with
+      | false =>
+        exact Or.inr ⟨fun _ _ h ↦ by cases h <;> simp_all, by simpa [burnGhost, hcon] using hk⟩
+      | true =>
+        simp only [↓reduceIte]
+        exact (checkNullifierOpIdeal_spec oracle (some c) s r g c rfl (.check c.id)
+          (Or.inl ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
+            ⟨fun c' hc' _ ↦ by cases hc'; exact hn, ha⟩
+  | true =>
+    cases claims with
+    | none => exact Or.inr ⟨(fun _ h _ ↦ nomatch h), by simpa [burnGhost, hcon] using hk⟩
+    | some c =>
+      exact (checkNullifierOpIdeal_spec oracle (some c) s r g c rfl (.burn c.id c.exp)
+        (Or.inr ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
+          ⟨fun c' hc' _ ↦ by cases hc'; exact hn, ha⟩
 
 private theorem afterVerifyIdeal_spec (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr)
     (oracle : IdealOracle P Id Time Tok TokErr) (now : Time)
     (claims : Option (TokenClaims S Id Time)) (s : S) (body : Wire) (g : Ghost P Id Time) :
-    let rAfter := ((afterVerify cfg codec now claims s body).liftM (idealBackend oracle)).run g
-    (rAfter.1.isOk = false ∧ rAfter.2 = g) ∨
+    let res := ((afterVerify cfg codec now claims s body).liftM (idealBackend oracle)).run g
+    (res.1.isOk = false ∧ res.2 = g) ∨
       ∃ r : P.Req s,
         (∀ c, claims = some c →
           ((P.usage s r).consumesToken = true ∨ cfg.checkRevocationOnBorrow = true) →
           c.id ∉ g.spent) ∧
-        let g1 := burnGhost g claims s r
-        let e : AppEdge P Id Time := ⟨claims, s, r, oracle.app g1 claims s r⟩
-        let g2 : Ghost P Id Time := { g1 with edges := e :: g1.edges }
-        rAfter.1.isOk = true ∧
-          if (P.usage s r).mintsToken then
-            ∃ c', c'.state = P.next s r e.resp ∧ rAfter.2 = { g2 with minted := c' :: g2.minted }
-          else
-            rAfter.2 = g2 := by
-  have hopBurn : ∀ g' id exp, (idealBackend oracle (opBurn (P := P) id exp)).run g' =
-      if id ∈ g'.spent then (false, g') else (true, { g' with spent := id :: g'.spent }) :=
-    fun _ _ _ ↦ rfl
-  have hopIsSpent : ∀ g' id, (idealBackend oracle (opIsSpent (P := P) id)).run g' =
-      (decide (id ∈ g'.spent), g') :=
-    fun _ _ ↦ rfl
+        AppStepOk oracle (burnGhost g claims s r) claims s r res := by
   unfold afterVerify
   cases codec.decodeReq s body with
-  | error _ => left; exact ⟨rfl, rfl⟩
+  | error _ => exact Or.inl ⟨rfl, rfl⟩
   | ok r =>
-    dsimp only
-    cases hcon : (P.usage s r).consumesToken with
-    | false =>
-      cases claims with
-      | none =>
-        right
-        exact ⟨r, (fun _ h _ ↦ nomatch h),
-          by simpa [burnGhost, hcon] using runAppIdeal_spec cfg codec oracle now none s r g⟩
-      | some c =>
-        cases hchk : cfg.checkRevocationOnBorrow with
-        | false =>
-          right
-          exact ⟨r, (fun _ _ h ↦ by simp [hcon] at h),
-            by simpa [burnGhost, hcon] using runAppIdeal_spec cfg codec oracle now (some c) s r g⟩
-        | true =>
-          simp only [↓reduceIte]
-          rw [freeM_liftM_liftBind, StateT.run_bind, hopIsSpent]
-          dsimp only [bind, Bind.bind]
-          by_cases hmem : c.id ∈ g.spent
-          · left; simp only [hmem, decide_true, ↓reduceIte]; exact ⟨rfl, rfl⟩
-          · right
-            refine ⟨r, (fun c' hc' _ ↦ by cases hc'; exact hmem), ?_⟩
-            simpa [hmem, decide_false, burnGhost, hcon] using
-              runAppIdeal_spec cfg codec oracle now (some c) s r g
-    | true =>
-      cases claims with
-      | none =>
-        right
-        exact ⟨r, (fun _ h _ ↦ nomatch h),
-          by simpa [burnGhost, hcon] using runAppIdeal_spec cfg codec oracle now none s r g⟩
-      | some c =>
-        rw [freeM_liftM_liftBind, StateT.run_bind, hopBurn]
-        dsimp only [bind, Bind.bind]
-        by_cases hmem : c.id ∈ g.spent
-        · left; simp only [hmem, ↓reduceIte]; exact ⟨rfl, rfl⟩
-        · right
-          refine ⟨r, (fun c' hc' _ ↦ by cases hc'; exact hmem), ?_⟩
-          simpa [hmem, burnGhost, hcon] using
-            runAppIdeal_spec cfg codec oracle now (some c) s r { g with spent := c.id :: g.spent }
+    rcases checkNullifierIdeal_spec cfg oracle claims s r g (runApp cfg codec now claims s r)
+        (runAppIdeal_spec cfg codec oracle now claims s r (burnGhost g claims s r)) with h | h
+    · exact Or.inl h
+    · exact Or.inr ⟨r, h⟩
 
 variable [LE Time] [DecidableLE Time]
 
-/-- Exact outcome characterization for a single ideal-world step: either the request fails
-with no ghost-state change, or a valid application call executes (burning an unspent parent
-identifier when `consumesToken` is `true`, checking revocation when `checkRevocationOnBorrow`
-is `true`, and minting a successor claim at `P.next` iff `mintsToken` is `true`). -/
 private theorem runIdealStep_spec (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr)
     (oracle : IdealOracle P Id Time Tok TokErr) (env : Envelope Tok Wire) (g : Ghost P Id Time) :
@@ -393,19 +397,11 @@ private theorem runIdealStep_spec (cfg : AuthConfig S Time)
         (∀ c, claims = some c →
           ((P.usage s r).consumesToken = true ∨ cfg.checkRevocationOnBorrow = true) →
           c.id ∉ g.spent) ∧
-        let g1 := burnGhost g claims s r
-        let e : AppEdge P Id Time := ⟨claims, s, r, oracle.app g1 claims s r⟩
-        let g2 : Ghost P Id Time := { g1 with edges := e :: g1.edges }
-        res.1.isOk = true ∧
-          if (P.usage s r).mintsToken then
-            ∃ c', c'.state = P.next s r e.resp ∧ res.2 = { g2 with minted := c' :: g2.minted }
-          else
-            res.2 = g2 := by
-  have hopNow : ∀ g', (idealBackend oracle (opNow (P := P))).run g' = (oracle.clock g', g') :=
+        AppStepOk oracle (burnGhost g claims s r) claims s r res := by
+  have hopNow : (idealBackend oracle (opNow (P := P))).run g = (oracle.clock g, g) := rfl
+  have hopVer : ∀ tok,
+      (idealBackend oracle (opVerify (P := P) tok)).run g = (oracle.verify g tok, g) :=
     fun _ ↦ rfl
-  have hopVerify : ∀ g' tok, (idealBackend oracle (opVerify (P := P) tok)).run g' =
-      (oracle.verify g' tok, g') :=
-    fun _ _ ↦ rfl
   unfold runIdealStep
   simp only [compile_apply, freeM_liftM_liftBind, StateT.run_bind, hopNow]
   dsimp only [bind, Bind.bind]
@@ -413,21 +409,21 @@ private theorem runIdealStep_spec (cfg : AuthConfig S Time)
   | none =>
     rcases afterVerifyIdeal_spec cfg codec oracle (oracle.clock g) none P.init env.body g with
       h | ⟨r, h⟩
-    · left; exact h
-    · right; exact ⟨none, P.init, r, rfl, h⟩
+    · exact Or.inl h
+    · exact Or.inr ⟨none, P.init, r, rfl, h⟩
   | some tok =>
-    rw [freeM_liftM_liftBind, StateT.run_bind, hopVerify]
+    rw [freeM_liftM_liftBind, StateT.run_bind, hopVer]
     dsimp only [bind, Bind.bind]
     cases hv : oracle.verify g tok with
-    | error _ => left; exact ⟨rfl, rfl⟩
+    | error _ => exact Or.inl ⟨rfl, rfl⟩
     | ok c =>
       dsimp only
       split
-      · left; exact ⟨rfl, rfl⟩
+      · exact Or.inl ⟨rfl, rfl⟩
       · rcases afterVerifyIdeal_spec cfg codec oracle (oracle.clock g) (some c) c.state
             env.body g with h | ⟨r, h⟩
-        · left; exact h
-        · right; exact ⟨some c, c.state, r, ⟨oracle.verify_unforgeable g tok c hv, rfl⟩, h⟩
+        · exact Or.inl h
+        · exact Or.inr ⟨some c, c.state, r, ⟨oracle.verify_unforgeable g tok c hv, rfl⟩, h⟩
 
 /-- A rejected request leaves the ideal-world ghost state unchanged (in particular, a failed
 decode or replay never burns another identifier or mints a token). -/
@@ -452,16 +448,13 @@ theorem ideal_step_minted (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wir
         (P.usage e.state e.req).mintsToken = true ∧ c'.state = P.next e.state e.req e.resp := by
   rcases runIdealStep_spec cfg codec oracle env g with
     ⟨_, heq⟩ | ⟨claims, s, r, _, _, _, hmint⟩
-  · left; exact congrArg Ghost.minted heq
-  · dsimp only at hmint
-    split at hmint
+  · exact Or.inl (congrArg Ghost.minted heq)
+  · dsimp only at hmint; split at hmint
     · rename_i hm
       obtain ⟨c', hstate, heq⟩ := hmint
-      right
-      exact ⟨⟨claims, s, r, oracle.app (burnGhost g claims s r) claims s r⟩, c',
-        by rw [heq]; simp [burnGhost_edges],
-        by rw [heq]; simp [burnGhost_minted], hm, hstate⟩
-    · left; rw [hmint]; exact burnGhost_minted g claims s r
+      exact Or.inr ⟨⟨claims, s, r, oracle.app (burnGhost g claims s r) claims s r⟩, c',
+        by rw [heq]; simp [burnGhost_edges], by rw [heq]; simp [burnGhost_minted], hm, hstate⟩
+    · exact Or.inl (by rw [hmint]; exact burnGhost_minted g claims s r)
 
 /-- Every ideal-world request preserves `SafeGhost cfg.checkRevocationOnBorrow`. -/
 theorem ideal_step_safe (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp DErr)
@@ -477,12 +470,11 @@ theorem ideal_step_safe (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire 
       | none => exact hparent ▸ .init
       | some c => exact hparent.2 ▸ hsafe.minted_reachable c hparent.1
     set g1 := burnGhost g claims s r
-    set resp := oracle.app g1 claims s r
-    have hsafe2 := pushEdge_safe g claims s r resp hsafe hreach hparent hfresh
+    have hsafe2 := pushEdge_safe g claims s r (oracle.app g1 claims s r) hsafe hreach hparent
+      hfresh
     split at hmint
     · obtain ⟨c', hstate, heq⟩ := hmint
-      rw [heq]
-      exact pushMint_safe _ c' hsafe2 (hstate ▸ hreach.step r resp)
+      rw [heq]; exact pushMint_safe _ c' hsafe2 (hstate ▸ hreach.step r _)
     · exact hmint ▸ hsafe2
 
 private theorem ideal_run_safe_aux (cfg : AuthConfig S Time)

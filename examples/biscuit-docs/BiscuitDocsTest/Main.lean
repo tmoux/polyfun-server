@@ -301,13 +301,13 @@ def main : IO UInt32 := do
         check "6 concurrent TCP creates persist cleanly under SQLite Mutex" <|
           concOk == 6 && (match bobList with | .ok ⟨rows, _⟩ => rows.length == 6 | _ => false)
         -- SessionHandle flow over HttpPool.
-        let hc := c.handleClient
+        let hc := c.serviceClient.session
         let hBob : SessionHandle BiscuitToken (DocSessionState.active "bob" .member) :=
-          ⟨some bobTok⟩
-        let handleList ← ExceptT.run (hc.docs.list hBob ())
+          .ofToken _ bobTok
+        let handleList ← (hc.docs.list hBob).run
         check "SessionHandle docs.list succeeds over HttpPool" <|
           match handleList with
-          | .ok ⟨⟨rows, _⟩, _⟩ => rows.length == 6
+          | .ok ⟨rows, _⟩ => rows.length == 6
           | .error _ => false
         -- 4–7. Offline attenuation, injection resistance, time bounds, and sealing.
         runAttenuationTests port pkRing aliceTok d1.id d2.id nowRef

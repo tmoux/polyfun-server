@@ -1,4 +1,5 @@
 import PolyFunServer.Auth
+import PolyFunServer.Auth.Http
 import PolyFunServer.Throttle.Http
 import BiscuitDocs.Api
 import BiscuitDocs.Keys
@@ -123,12 +124,28 @@ theorem docShare_ideal_run_safe (cfg : AuthConfig DocSessionState Nat)
     SafeGhost cfg.checkRevocationOnBorrow (runIdealTrace cfg docShareCodec oracle envs {}) :=
   ideal_run_safe cfg docShareCodec oracle envs
 
-/-- Every wire request to the verifier microservice triggers at most one app handler call. -/
+/-- Every wire request to the verifier microservice triggers at most one app handler call,
+and `IssueE` / `NullifierOp.burn` are statically removed by `compileVerifier`. -/
 theorem docsVerifier_atMostOneAppCall (cfg : AuthConfig DocSessionState Nat) :
-    (compile (Id := Nat) (Tok := BiscuitSessionToken)
+    (compileVerifier (Id := Nat) (Tok := BiscuitSessionToken)
       (TokErr := BiscuitError DecodeError)
-      cfg docsVerifierCodec).WithinCharge appCallCharge (fun _ ↦ 1) :=
-  compile_atMostOneAppCall cfg docsVerifierCodec
+      docsVerifierApi_allBorrow cfg docsVerifierCodec).WithinCharge
+      verifierAppCallCharge (fun _ ↦ 1) :=
+  compileVerifier_atMostOneAppCall docsVerifierApi_allBorrow cfg docsVerifierCodec
+
+/-- `Auth.compile` on `docsVerifierApi` never invokes `opIssue`. -/
+theorem docsVerifier_noIssue (cfg : AuthConfig DocSessionState Nat) :
+    (compile (Id := Nat) (Tok := BiscuitSessionToken)
+      (TokErr := BiscuitError DecodeError) cfg docsVerifierCodec).WithinCharge
+      issueCallCharge (fun _ ↦ 0) :=
+  compile_noIssue_of_allBorrow docsVerifierApi_allBorrow cfg docsVerifierCodec
+
+/-- `Auth.compile` on `docsVerifierApi` never invokes `opBurn`. -/
+theorem docsVerifier_noBurn (cfg : AuthConfig DocSessionState Nat) :
+    (compile (Id := Nat) (Tok := BiscuitSessionToken)
+      (TokErr := BiscuitError DecodeError) cfg docsVerifierCodec).WithinCharge
+      burnCallCharge (fun _ ↦ 0) :=
+  compile_noBurn_of_allBorrow docsVerifierApi_allBorrow cfg docsVerifierCodec
 
 /-- Adversarial ideal-world token safety across any trace on the verifier microservice. -/
 theorem docsVerifier_ideal_run_safe (cfg : AuthConfig DocSessionState Nat)

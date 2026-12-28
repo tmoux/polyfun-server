@@ -10,7 +10,8 @@ public import PolyFunServer.Auth.Reference
 Bridges stateful `PolyFunServer.Api.ApiSpec S S` specifications and `PolyFunServer.Seal`
 tokens (`SealedToken`, `KeyedToken`) onto HTTP wire types:
 
-* `ApiSpec.toProtocolCodec` and `ApiSpec.toProtocolCodec_lawful`.
+* Trie-backed `ApiSpec.toProtocolCodec` and `ApiSpec.toProtocolCodec_lawful`.
+* `ApiSpec.toProtocol_allBorrow` connecting `ApiSpec.allBorrow` to `Protocol.AllBorrow`.
 * Re-exported `PolyFunServer.Seal.TokenTextCodec` (note: callers using dot-names such as
   `TokenTextCodec.sealedToken` or `TokenTextCodec.keyedToken` must also `open PolyFunServer.Seal`
   or qualify `PolyFunServer.Seal.TokenTextCodec.*`).
@@ -24,17 +25,19 @@ namespace PolyFunServer.Api.ApiSpec
 
 open PolyFunServer.Core PolyFunServer.Auth
 
-/-- Compile a stateful `ApiSpec S S` into a `ProtocolCodec` over `HttpRequest HttpBody`
-and `HttpResponse HttpBody`, preserving `RouteError` (`400`/`401`/`403`/`404`/`405`). -/
+/-- Compile a stateful `ApiSpec S S` into a trie-backed `ProtocolCodec` over
+`HttpRequest HttpBody` and `HttpResponse HttpBody`, preserving `RouteError`
+(`400`/`401`/`403`/`404`/`405`). -/
 def toProtocolCodec {S : Type} (api : ApiSpec S S) (init : S)
     (hb : api.borrowSafe = true := by decide) :
     ProtocolCodec (api.toProtocol init hb) (HttpRequest HttpBody) (HttpResponse HttpBody)
-      RouteError where
-  encodeReq s req := api.encodeRequestAt s req
-  decodeReq s req := (api.matchRequestAt s req).toExcept
-  encodeResp s req resp := api.encodeResponseAt s req resp
-  decodeResp s req resp :=
-    (api.decodeResponseAt s req resp).mapError fun e ↦ .badRequest (reprStr e)
+      RouteError :=
+  let trie := RouteTrie.compile api
+  { encodeReq s req := api.encodeRequestAt s req
+    decodeReq s req := (trie.matchRequestAt s req).toExcept
+    encodeResp s req resp := api.encodeResponseAt s req resp
+    decodeResp s req resp :=
+      (api.decodeResponseAt s req resp).mapError fun e ↦ .badRequest (reprStr e) }
 
 /-- `ApiSpec.toProtocolCodec` is lawful whenever `api` is lawful and well-formed at every
 protocol state (permitting the same path/method in disjoint states). -/
@@ -47,10 +50,18 @@ theorem toProtocolCodec_lawful {S : Type} (api : ApiSpec S S) (init : S)
     (api.toProtocolCodec init hb).Lawful where
   decodeReq_encodeReq s r := by
     simp [toProtocolCodec, toProtocol,
-      ApiSpec.matchRequestAt_encodeRequestAt api hl s (hwf s) r, MatchResult.toExcept]
+      RouteTrie.matchRequestAt_compile_encodeRequestAt api hl s (hwf s) r, MatchResult.toExcept]
   decodeResp_encodeResp s r b := by
     simp [toProtocolCodec, toProtocol,
       ApiSpec.decodeResponseAt_encodeResponseAt api hl s r b, Except.mapError]
+
+/-- Any `ApiSpec S S` satisfying `api.allBorrow = true` compiles to a `Protocol` satisfying
+`Protocol.AllBorrow` (usable directly with `Auth.compileVerifier`). -/
+theorem toProtocol_allBorrow {S : Type} (api : ApiSpec S S) (init : S)
+    (hall : api.allBorrow = true := by decide)
+    (hb : api.borrowSafe = true := by decide) :
+    (api.toProtocol init hb).AllBorrow :=
+  api.allBorrow_toTransitionSpec hall
 
 end PolyFunServer.Api.ApiSpec
 
@@ -98,20 +109,17 @@ theorem stripAuthScheme_formatAuthScheme (scheme tok : String)
       List.append_assoc, List.length_map, isPrefixOf_append_self]
     have hdrop : (scheme.toList ++ (" ".toList ++ tok.toList)).drop scheme.toList.length =
         ' ' :: tok.toList := by
-      rw [List.drop_left]
-      rfl
+      rw [List.drop_left]; rfl
     rw [hdrop]
     cases htok : tok.toList with
     | nil =>
-      have : tok = "" := by
-        simpa [htok] using (String.ofList_toList (s := tok)).symm
+      have : tok = "" := by simpa [htok] using (String.ofList_toList (s := tok)).symm
       subst this; rfl
     | cons c cs =>
       simp only [htok, List.head?_cons, ne_eq, Option.some.injEq] at hNoLeadingSp
       have hne : (c == ' ') = false := beq_eq_false_iff_ne.mpr hNoLeadingSp
       simp only [List.dropWhile_cons, hne, Bool.false_eq_true, ↓reduceIte]
-      rw [← htok]
-      simp
+      rw [← htok]; simp
 
 /-- If `lookupHeader` finds no matching header, `extractHeader` also returns `none`. -/
 theorem extractHeader_eq_none_of_lookupHeader_none (name : String) :
