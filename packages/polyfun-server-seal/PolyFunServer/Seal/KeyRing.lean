@@ -192,22 +192,23 @@ variable {C : Type u} {E : Type v}
 
 /-- Key-ring HMAC-SHA256 sealer authenticating `(kid, payload)` together with a uniform
 `.error .badTag` rejection for unknown `kid`s and `constantTimeEq` tag comparison. On unknown
-`kid`, still performs a dummy HMAC verification against `activeKey` to avoid short-circuiting. -/
+`kid`, unconditionally computes `hmacSha256` and `constantTimeEq` against `activeKey` before
+branching on `found`. -/
 def hmacKeyRing (kr : KeyRing) (codec : ByteCodec C E) :
     Sealer C KeyedToken Unit (SealError E) where
   mint c _ :=
     let payload := codec.encode c
     ⟨kr.activeKid, payload, hmacSha256 kr.activeKey (KeyedToken.macInput kr.activeKid payload)⟩
   verify t :=
-    match kr.lookup t.kid with
-    | none =>
-      let _ := constantTimeEq t.tag (hmacSha256 kr.activeKey (KeyedToken.macInput t.kid t.payload))
+    let macInput := KeyedToken.macInput t.kid t.payload
+    let (found, key) := match kr.lookup t.kid with
+      | some k => (true, k)
+      | none => (false, kr.activeKey)
+    let tagOk := constantTimeEq t.tag (hmacSha256 key macInput)
+    if tagOk && found then
+      (codec.decode t.payload).mapError .badPayload
+    else
       .error .badTag
-    | some key =>
-      if constantTimeEq t.tag (hmacSha256 key (KeyedToken.macInput t.kid t.payload)) then
-        (codec.decode t.payload).mapError .badPayload
-      else
-        .error .badTag
 
 instance (kr : KeyRing) (codec : ByteCodec C E) [codec.Lawful] :
     (hmacKeyRing kr codec).Lawful where

@@ -28,6 +28,27 @@ elif [[ "$hygiene_rc" -ne 1 ]]; then
   exit "$hygiene_rc"
 fi
 
+echo "==> Checking pure-Lean boundary (no unsafe / implemented_by / extern / axiom)"
+pure_dirs=(
+  "$REPO_ROOT/packages/polyfun-server-core"
+  "$REPO_ROOT/packages/polyfun-server-seal"
+  "$REPO_ROOT/packages/polyfun-server-api"
+  "$REPO_ROOT/packages/polyfun-server-http"
+  "$REPO_ROOT/packages/polyfun-server-auth"
+  "$REPO_ROOT/packages/polyfun-server-throttle"
+)
+pure_rc=0
+grep -rnE --include='*.lean' --exclude-dir=.lake \
+  '(^|[^[:alnum:]_])(unsafe|implemented_by|extern|axiom)([^[:alnum:]_]|$)' \
+  "${pure_dirs[@]}" || pure_rc=$?
+if [[ "$pure_rc" -eq 0 ]]; then
+  echo "ERROR: impure construct found in a pure-Lean package above." >&2
+  exit 1
+elif [[ "$pure_rc" -ne 1 ]]; then
+  echo "ERROR: pure-Lean boundary check failed (grep exit $pure_rc)." >&2
+  exit "$pure_rc"
+fi
+
 for pkg in \
   polyfun-server-core \
   polyfun-server-seal \
@@ -44,21 +65,31 @@ for pkg in \
   )
 done
 
-if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsodium libcrypto; then
-  echo "==> Building, testing, and linting polyfun-server-biscuit"
-  (
-    cd "$REPO_ROOT/packages/polyfun-server-biscuit"
-    lake build
-    lake test
-    lake lint
-  )
-elif command -v nix >/dev/null 2>&1; then
-  echo "==> Building, testing, and linting polyfun-server-biscuit (via nix develop)"
-  nix develop "$REPO_ROOT" --command bash -c \
-    'cd "$1/packages/polyfun-server-biscuit" && lake build && lake test && lake lint' _ "$REPO_ROOT"
-else
-  echo "WARNING: skipping polyfun-server-biscuit (neither libsodium/libcrypto nor nix found)." >&2
-fi
+run_native_pkg() {
+  local pkg="$1"
+  local pc_libs="$2"
+  shift 2
+  # shellcheck disable=SC2086
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists $pc_libs; then
+    echo "==> Building, testing, and linting $pkg"
+    (
+      cd "$REPO_ROOT/packages/$pkg"
+      lake build
+      lake test
+      lake lint
+    )
+  elif command -v nix >/dev/null 2>&1; then
+    echo "==> Building, testing, and linting $pkg (via nix develop)"
+    nix develop "$REPO_ROOT" --command bash -c \
+      'cd "$1/packages/$2" && lake build && lake test && lake lint' _ "$REPO_ROOT" "$pkg"
+  else
+    echo "WARNING: skipping $pkg (neither $pc_libs nor nix found)." >&2
+  fi
+}
+
+run_native_pkg polyfun-server-crypto "libsodium"
+run_native_pkg polyfun-server-tls "libssl libcrypto"
+run_native_pkg polyfun-server-biscuit "libsodium libcrypto"
 
 if ! command -v cc >/dev/null 2>&1; then
   echo "WARNING: 'cc' not found on PATH; native SQLite build in examples/ may fail." >&2
