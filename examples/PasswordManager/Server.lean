@@ -80,20 +80,12 @@ def requestRateCost (authCost : Nat) (req : HttpRequest HttpBody) : Nat :=
 /-- Fixed-window configuration for `limit` units per `windowMs` milliseconds (clamped to at least
 `1` ms). -/
 def vaultWindowConfig (limit windowMs : Nat) : FixedWindowConfig Nat Nat :=
-  let window := max 1 windowMs
-  { limit := limit
-    windowOf := fun t ↦ t / window
-    windowEnd := fun w ↦ (w + 1) * window }
+  FixedWindowConfig.perMillis limit windowMs
 
 /-- Outer HTTP throttling policy: exempts `GET /health`, keys all other requests by client IP,
 charges `requestRateCost authCost`, and formats RFC 9110 `Retry-After` delta-seconds. -/
 def vaultThrottleConfig (authCost : Nat) : HttpThrottleConfig String Nat :=
-  { key := fun req ↦
-      if req.method == .get && req.path == ["health"] then none
-      else some (extractClientIp req.remoteAddr)
-    cost := requestRateCost authCost
-    retryAfterHeader := fun delaySec ↦ toString (max 1 delaySec)
-    message := "Rate limit exceeded" }
+  HttpThrottleConfig.perIp (cost := requestRateCost authCost)
 
 /-! ## Application handlers -/
 

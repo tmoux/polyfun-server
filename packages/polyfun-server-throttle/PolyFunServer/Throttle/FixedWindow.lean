@@ -12,7 +12,9 @@ window `w` is allowed iff `used + cost ≤ limit`; otherwise it is denied with
 
 ## Main definitions
 
-* `FixedWindowConfig`, `WindowState`, `usedIn`, `step`.
+* `FixedWindowConfig`, `FixedWindowConfig.ofDuration`, `FixedWindowConfig.perMillis`,
+  `FixedWindowConfig.perSeconds`, `delaySeconds`, `delaySecondsFromMillis`,
+  `WindowState`, `usedIn`, `step`.
 * `WithinLimit`, `admittedCost`, `runTrace`, `admittedCostInWindow`.
 * `fixedWindow`: stateful handler for `RateLimitE Key Time` given any time-reading action
   `clock : m Time`.
@@ -45,6 +47,37 @@ structure FixedWindowConfig (Win Time : Type u) where
   windowOf : Time → Win
   /-- Maps a window to the retry timestamp returned on denial. -/
   windowEnd : Win → Time
+
+namespace FixedWindowConfig
+
+/-- Fixed-window configuration allowing `limit` units per window of `duration` ticks (clamped to
+at least `1`). -/
+def ofDuration (limit duration : Nat) : FixedWindowConfig Nat Nat :=
+  let w := max 1 duration
+  { limit := limit
+    windowOf := fun t ↦ t / w
+    windowEnd := fun win ↦ (win + 1) * w }
+
+/-- Fixed-window configuration allowing `limit` units per `windowMs`-millisecond window (clamped
+to at least `1` ms). -/
+abbrev perMillis (limit windowMs : Nat) : FixedWindowConfig Nat Nat :=
+  ofDuration limit windowMs
+
+/-- Fixed-window configuration allowing `limit` units per `windowSec`-second window (clamped to
+at least `1` s). -/
+abbrev perSeconds (limit windowSec : Nat) : FixedWindowConfig Nat Nat :=
+  ofDuration limit windowSec
+
+end FixedWindowConfig
+
+/-- Relative `delay-seconds` from two second-resolution timestamps `(now, retryAt)`. -/
+def delaySeconds (now retryAt : Nat) : Nat :=
+  retryAt - now
+
+/-- Ceiling relative `delay-seconds` from two millisecond-resolution timestamps `(now, retryAt)`,
+suitable for pairing a millisecond monotonic clock with RFC 9110 `Retry-After`. -/
+def delaySecondsFromMillis (now retryAt : Nat) : Nat :=
+  (retryAt - now + 999) / 1000
 
 /-- Per-key fixed-window counters: the last active window and the cost admitted in it. -/
 abbrev WindowState (Key Win : Type u) := Key → Option (Win × Nat)
@@ -258,6 +291,22 @@ private theorem admittedCostInWindow_eq_zero (cfg : FixedWindowConfig Win Time)
     simp [runTrace, admittedCostInWindow, hhead,
       ih _ fun r' hr' ↦ hne r' (List.mem_cons_of_mem _ hr')]
 
+private theorem step_preserves_keyMono [Preorder Win] (cfg : FixedWindowConfig Win Time)
+    (st : WindowState Key Win) (now : Time) (k' k : Key) (cost : Nat)
+    (rest : List (Time × Key × Nat))
+    (hle : k' = k → ∀ r' ∈ rest, r'.2.1 = k → cfg.windowOf now ≤ cfg.windowOf r'.1)
+    (hmono : ∀ r' ∈ rest, r'.2.1 = k → ∀ w' u', st k = some (w', u') → w' ≤ cfg.windowOf r'.1) :
+    ∀ r' ∈ rest, r'.2.1 = k → ∀ w' u',
+      (step cfg st now k' cost).2 k = some (w', u') → w' ≤ cfg.windowOf r'.1 := by
+  intro r' hr' hk' w' u' hs
+  by_cases hk : k' = k
+  · subst hk
+    rcases step_window_mem cfg st now k' cost hs with hold | rfl
+    · exact hmono r' hr' hk' w' u' hold
+    · exact hle rfl r' hr' hk'
+  · rw [step_apply_ne cfg st now cost hk] at hs
+    exact hmono r' hr' hk' w' u' hs
+
 private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowConfig Win Time)
     (st : WindowState Key Win) (k : Key) (w : Win) (reqs : List (Time × Key × Nat))
     (hlim : WithinLimit cfg st)
@@ -266,8 +315,7 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
     (hmono : ∀ r ∈ reqs, r.2.1 = k → ∀ w' u', st k = some (w', u') → w' ≤ cfg.windowOf r.1) :
     usedIn st k w + admittedCostInWindow cfg k w (runTrace cfg st reqs).1 ≤ cfg.limit := by
   induction reqs generalizing st with
-  | nil =>
-    simpa [runTrace, admittedCostInWindow] using usedIn_le_limit hlim k w
+  | nil => simpa [runTrace, admittedCostInWindow] using usedIn_le_limit hlim k w
   | cons r rest ih =>
     obtain ⟨now, k', cost⟩ := r
     have hlim' := step_preserves_withinLimit cfg st now k' cost hlim
@@ -276,20 +324,14 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
     · subst hk
       simp only [List.filter_cons, decide_true, ↓reduceIte, List.map_cons, List.pairwise_cons,
         List.mem_map, List.mem_filter, decide_eq_true_eq] at hsorted
-      obtain ⟨hle_rest, hsorted_rest⟩ := hsorted
       have hle_now : ∀ r' ∈ rest, r'.2.1 = k' → cfg.windowOf now ≤ cfg.windowOf r'.1 :=
-        fun r' hr' hk' ↦ hle_rest _ ⟨r', ⟨hr', hk'⟩, rfl⟩
-      have hmono' : ∀ r' ∈ rest, r'.2.1 = k' → ∀ w' u',
-          (step cfg st now k' cost).2 k' = some (w', u') → w' ≤ cfg.windowOf r'.1 := by
-        intro r' hr' hk' w' u' hs
-        rcases step_window_mem cfg st now k' cost hs with hold | rfl
-        · exact hmono r' (List.mem_cons_of_mem _ hr') hk' w' u' hold
-        · exact hle_now r' hr' hk'
-      have hih := ih _ hlim' hsorted_rest hmono'
+        fun r' hr' hk' ↦ hsorted.1 _ ⟨r', ⟨hr', hk'⟩, rfl⟩
+      have hmono' := step_preserves_keyMono cfg st now k' k' cost rest (fun _ ↦ hle_now)
+        (fun r' hr' ↦ hmono r' (List.mem_cons_of_mem _ hr'))
+      have hih := ih _ hlim' hsorted.2 hmono'
       by_cases hw : cfg.windowOf now = w
       · rw [usedIn_step_same cfg st now k' cost hw] at hih
-        simp only [hw, and_self, ↓reduceIte]
-        omega
+        simp only [hw, and_self, ↓reduceIte]; omega
       · simp only [hw, and_false, ↓reduceIte, Nat.zero_add]
         rcases usedIn_step_other_window cfg st now k' cost hw with hzero | hsame
         · rw [hzero, Nat.zero_add] at hih
@@ -297,19 +339,15 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
           | none => simpa [usedIn, hs] using hih
           | some p =>
             by_cases hw0 : p.1 = w
-            · have hzero_rest := admittedCostInWindow_eq_zero cfg (step cfg st now k' cost).2
-                k' w rest fun r' hr' hk' heq ↦
-                hw <| le_antisymm (heq ▸ hle_now r' hr' hk')
+            · have hz := admittedCostInWindow_eq_zero cfg (step cfg st now k' cost).2
+                k' w rest fun r' hr' hk' heq ↦ hw <| le_antisymm (heq ▸ hle_now r' hr' hk')
                   (hw0 ▸ hmono (now, k', cost) List.mem_cons_self rfl p.1 p.2 hs)
-              rw [hzero_rest, Nat.add_zero]
-              exact usedIn_le_limit hlim k' w
+              rw [hz, Nat.add_zero]; exact usedIn_le_limit hlim k' w
             · simpa [usedIn, hs, hw0] using hih
         · rw [hsame] at hih ⊢; exact hih
     · simp only [List.filter_cons, hk, decide_false, Bool.false_eq_true, ↓reduceIte] at hsorted
-      have hmono' : ∀ r' ∈ rest, r'.2.1 = k → ∀ w' u',
-          (step cfg st now k' cost).2 k = some (w', u') → w' ≤ cfg.windowOf r'.1 := by
-        rw [step_apply_ne cfg st now cost hk]
-        exact fun r' hr' ↦ hmono r' (List.mem_cons_of_mem _ hr')
+      have hmono' := step_preserves_keyMono cfg st now k' k cost rest (fun h ↦ absurd h hk)
+        (fun r' hr' ↦ hmono r' (List.mem_cons_of_mem _ hr'))
       have hih := ih _ hlim' hsorted hmono'
       rw [usedIn_step_ne cfg st now w cost hk] at hih
       simpa [hk] using hih

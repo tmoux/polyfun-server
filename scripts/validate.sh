@@ -155,7 +155,7 @@ declare -A root_map=(
   [polyfun-server-api]="PolyFunServer.Api PolyFunServer.Api.Introspect"
   [polyfun-server-http]="PolyFunServer.Http"
   [polyfun-server-auth]="PolyFunServer.Auth"
-  [polyfun-server-throttle]="PolyFunServer.Throttle"
+  [polyfun-server-throttle]="PolyFunServer.Throttle PolyFunServer.Throttle.Http"
 )
 for pkg in "${pure_pkgs[@]}"; do
   # shellcheck disable=SC2086

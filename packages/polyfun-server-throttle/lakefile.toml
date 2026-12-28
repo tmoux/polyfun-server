@@ -1,10 +1,10 @@
 name = "polyfun-server-throttle"
-defaultTargets = ["PolyFunServer.Throttle"]
+defaultTargets = ["PolyFunServer.Throttle", "PolyFunServer.Throttle.Http"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
 testDriver = "PolyFunServer.ThrottleTest"
 lintDriver = "batteries/runLinter"
-lintDriverArgs = ["PolyFunServer.Throttle"]
+lintDriverArgs = ["PolyFunServer.Throttle", "PolyFunServer.Throttle.Http"]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -29,7 +29,17 @@ path = "../polyfun-server-api"
 [[lean_lib]]
 name = "PolyFunServer.Throttle"
 roots = ["PolyFunServer.Throttle"]
-globs = ["PolyFunServer.Throttle", "PolyFunServer.Throttle.+"]
+globs = [
+  "PolyFunServer.Throttle",
+  "PolyFunServer.Throttle.Middleware",
+  "PolyFunServer.Throttle.FixedWindow",
+  "PolyFunServer.Throttle.BoundedWindow",
+]
+
+[[lean_lib]]
+name = "PolyFunServer.Throttle.Http"
+roots = ["PolyFunServer.Throttle.Http"]
+globs = ["PolyFunServer.Throttle.Http"]
 
 [[lean_lib]]
 name = "PolyFunServer.ThrottleTest"

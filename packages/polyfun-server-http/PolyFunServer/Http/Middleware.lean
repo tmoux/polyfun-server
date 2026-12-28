@@ -1,6 +1,5 @@
 module
 
-public import Std.Net.Addr
 public import PolyFun.PFunctor.Handler.Charge
 public import PolyFunServer.Core
 public import PolyFunServer.Api.Middleware
@@ -278,46 +277,13 @@ theorem securityHeadersMiddleware_withinCharge (cfg : SecurityHeadersConfig := {
 
 /-! ## Trusted-proxy IP extraction middleware -/
 
-/-- Parse an IPv4 or IPv6 literal using `Std.Net.IPAddr`. -/
-def parseIpAddr (s : String) : Option Std.Net.IPAddr :=
-  match Std.Net.IPv4Addr.ofString s with
-  | some v4 => some (.v4 v4)
-  | none => (Std.Net.IPv6Addr.ofString s).map .v6
+export PolyFunServer.Api (parseIpAddr hasValidPortDigits stripAddressPort)
 
 /-- Canonicalize an IP address string via `Std.Net.IPAddr` when valid, falling back to trimmed
 ASCII lowercase text. -/
 def normalizeIp (s : String) : String :=
   let t := s.trimAscii.toString
   ((parseIpAddr t).map toString).getD (asciiToLower t)
-
-/-- Return `true` iff `port` is a non-empty ASCII decimal port number `≤ 65535`. -/
-def hasValidPortDigits (port : String) : Bool :=
-  !port.isEmpty && port.toList.all Char.isDigit &&
-    match port.toNat? with
-    | some n => n ≤ 65535
-    | none => false
-
-/-- Strip an optional valid numeric `:port` suffix (`≤ 65535`) from an IPv4 or bracketed IPv6
-address and canonicalize the resulting host via `Std.Net.IPAddr`. Returns `none` on empty or
-malformed IPs (including IPv4 addresses wrapped in brackets). -/
-def stripAddressPort (addr : String) : Option String :=
-  let s := addr.trimAscii.toString
-  if s.isEmpty then none
-  else if s.startsWith "[" then
-    match (s.drop 1).toString.splitOn "]" with
-    | [ip, suffix] =>
-      let portOk :=
-        suffix.isEmpty || (suffix.startsWith ":" && hasValidPortDigits (suffix.drop 1).toString)
-      if ip.isEmpty || !portOk then none
-      else match parseIpAddr ip with
-        | some (.v6 v6) => some (toString v6)
-        | _ => none
-    | _ => none
-  else
-    let host? := match s.splitOn ":" with
-      | [ip, port] => if ip.isEmpty || !hasValidPortDigits port then none else some ip
-      | _ => some s
-    host?.bind fun h ↦ (parseIpAddr h).map toString
 
 /-- Configuration for `trustedProxyMiddleware`. -/
 structure TrustedProxyConfig where

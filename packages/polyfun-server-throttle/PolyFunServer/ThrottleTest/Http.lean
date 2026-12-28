@@ -102,7 +102,22 @@ def runReq (now : Nat) (req : HttpRequest HttpBody) (st : WindowState String Nat
   extractClientIp (some "") == "unknown" &&
   extractClientIp (some ":54321") == "unknown" &&
   extractClientIp (some "[]:1234") == "unknown" &&
-  extractClientIp (some "[::1") == "unknown"
+  extractClientIp (some "[::1") == "unknown" &&
+  extractClientIp (some "[2001:0DB8::0001]:443") == "2001:db8::1" &&
+  extractClientIp (some "[::1]junk") == "unknown" &&
+  extractClientIp (some "127.0.0.1:abc") == "unknown" &&
+  extractClientIp (some "127.0.0.1:99999") == "unknown" &&
+  extractClientIp (some "[127.0.0.1]:80") == "unknown" &&
+  extractClientIp (some "not:an:ip:junk") == "unknown" &&
+  extractClientIp (some "127.0.0.1:") == "unknown" &&
+  extractClientIp (some "[::1]:") == "unknown" &&
+  extractClientIp (some "[::1]:99999") == "unknown" &&
+  extractClientIp (some "[::1]:abc") == "unknown" &&
+  extractClientIp (some "127.0.0.1:65535") == "127.0.0.1" &&
+  extractClientIp (some "127.0.0.1:65536") == "unknown" &&
+  extractClientIp (some "[::1]") == "::1" &&
+  extractClientIp (some "[::1]]") == "unknown" &&
+  extractClientIp (some "   ") == "unknown"
 
 -- 4. Instantiate all kernel-verified HTTP throttle laws.
 example (app : Handler Id (HttpWire HttpBody)) (limiter : Handler Id (RateLimitE String Nat))
@@ -129,57 +144,25 @@ example :
       (fun _ ↦ 1) :=
   httpThrottle_withinCharge testHttpThrottleCfg (fun _ ↦ 1)
 
--- 5. Bounded/evicting `stepBounded` tests: fail closed at `maxKeys`, evict expired windows once
---    per window, partial eviction, `maxKeys = 0`, `cost > limit`, and existing expired key reset.
+-- 5. `HttpThrottleConfig.perIp` and `ThrottlePolicy.perIp` / `wrap`.
 #guard
-  let m0 : BoundedWindowState String Nat := {}
-  let (d1, m1) := stepBounded testWindowCfg 2 1 "a" 1 m0
-  let (d2, m2) := stepBounded testWindowCfg 2 1 "b" 1 m1
-  -- Saturated in window 0: new key "c" triggers eviction once, fails closed, sets lastEvictWindow.
-  let (d3, m3) := stepBounded testWindowCfg 2 1 "c" 1 m2
-  -- Second flood key "d" skips eviction scan because lastEvictWindow = some 0.
-  let (d3b, m3b) := stepBounded testWindowCfg 2 1 "d" 1 m3
-  -- Existing key "a" still allowed within its quota (now 2/2).
-  let (d4, m4) := stepBounded testWindowCfg 2 1 "a" 1 m3b
-  -- Advance to window 1 (t = 10): existing key "a" resets in place without evicting "b".
-  let (d5, m5) := stepBounded testWindowCfg 2 10 "a" 1 m4
-  -- New key "c" in window 1 partially evicts expired "b", preserving active "a", and is admitted.
-  let (d6, m6) := stepBounded testWindowCfg 2 10 "c" 1 m5
-  -- cost > limit denied without inserting or evicting.
-  let (d7, m7) := stepBounded testWindowCfg 2 10 "z" 99 m6
-  -- maxKeys = 0 denies even cost = 0 cleanly.
-  let (d8, m8) := stepBounded testWindowCfg 0 10 "x" 0 {}
-  (d1 matches .allow) && (d2 matches .allow) &&
-  (d3 matches .deny 10) && m3.entries.size == 2 && m3.lastEvictWindow == some 0 &&
-  (d3b matches .deny 10) && m3b.entries.size == 2 && m3b.lastEvictWindow == some 0 &&
-  (d4 matches .allow) && m4.entries.size == 2 &&
-  (d5 matches .allow) && m5.entries.size == 2 && m5.entries["a"]? == some (1, 1) &&
-  (d6 matches .allow) && m6.entries.size == 2 && m6.lastEvictWindow.isNone &&
-  m6.entries["a"]? == some (1, 1) && m6.entries["b"]?.isNone &&
-  m6.entries["c"]? == some (1, 1) &&
-  (d7 matches .deny 20) && m7.entries.size == 2 &&
-  (d8 matches .deny 20) && m8.entries.isEmpty
+  let cfg := HttpThrottleConfig.perIp
+    (exempt := fun r ↦ r.path == ["ping"])
+    (cost := fun r ↦ if r.method == .post then 3 else 1)
+    (message := "throttled")
+  let ping : HttpRequest HttpBody := ⟨.get, ["ping"], [], [], .empty, some "127.0.0.1:1234"⟩
+  let post : HttpRequest HttpBody := ⟨.post, ["api"], [], [], .empty, some "[::1]:54321"⟩
+  let noAddr : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, none⟩
+  let badAddr : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, some "[::1]junk"⟩
+  let pol := ThrottlePolicy.perIp 10 60000
+  cfg.key ping == none && cfg.key post == some "::1" && cfg.cost post == 3 &&
+  cfg.key noAddr == some "unknown" && cfg.key badAddr == some "unknown" &&
+  cfg.retryAfterHeader 0 == "1" && cfg.retryAfterHeader 5 == "5" && cfg.message == "throttled" &&
+  pol.window.limit == 10 && pol.window.windowEnd 0 == 60000
 
-example (maxKeys now cost : Nat) (k : String) (st : BoundedWindowState String Nat)
-    (hsize : st.entries.size ≤ maxKeys) :
-    (stepBounded testWindowCfg maxKeys now k cost st).2.entries.size ≤ maxKeys :=
-  stepBounded_size_le testWindowCfg maxKeys now k cost st hsize
-
-example (maxKeys now cost : Nat) (k : String) (st : BoundedWindowState String Nat)
-    (hwl : WithinLimit testWindowCfg (fun x : String ↦ st.entries[x]?)) :
-    WithinLimit testWindowCfg
-      (fun x : String ↦ (stepBounded testWindowCfg maxKeys now k cost st).2.entries[x]?) :=
-  stepBounded_preserves_withinLimit testWindowCfg maxKeys now k cost st hwl
-
-example (maxKeys now cost : Nat) (k : String) (st : BoundedWindowState String Nat)
-    (hlt : st.entries.size < maxKeys) :
-    let (d, st') := stepBounded testWindowCfg maxKeys now k cost st
-    (d, fun x : String ↦ st'.entries[x]?) =
-      step testWindowCfg (fun x : String ↦ st.entries[x]?) now k cost :=
-  stepBounded_eq_of_lt testWindowCfg maxKeys now k cost st hlt
-
--- 6. Typecheck `mkConcurrentFixedWindow` instantiation in `IO` with millisecond clock.
-def makeConcurrentLimiter (clockMs : IO Nat) : IO (Handler IO (RateLimitE String Nat)) :=
-  mkConcurrentFixedWindow testWindowCfg clockMs delaySecondsFromMillis (maxKeys := 4096)
+/-- Typecheck `ThrottlePolicy.wrap` instantiation in `IO` with millisecond clock. -/
+def wrapWithPolicy (clockMs : IO Nat) (inner : Handler IO (HttpWire HttpBody)) :
+    IO (Handler IO (HttpWire HttpBody)) :=
+  (ThrottlePolicy.perIp 2 10).wrap clockMs inner
 
 end PolyFunServer.ThrottleTest.Http
