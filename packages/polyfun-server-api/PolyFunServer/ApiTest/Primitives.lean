@@ -1,7 +1,7 @@
 import PolyFunServer.Api
 
 /-!
-# Tests for Wave 2.1 HTTP primitives (`PolyFunServer.Api`)
+# Tests for HTTP primitives (`PolyFunServer.Api`)
 
 Exercises:
 * `Cookie`, `CookieReq`, `WithSetCookie`, `SetCookie.encodeHeader`/`decodeHeader`,
@@ -241,7 +241,7 @@ theorem primitives_roundtrip (req : primitivesApi.toPFunctor.A) :
       Except.ok <$> primitivesHandlers.toPFunctorHandler req :=
   httpClient_apply_httpServer primitivesApi primitivesApi_lawful primitivesApi_wf _ req
 
-/-! ## Regression tests (review hardening) -/
+/-! ## Content-negotiation and media-range edge-case tests -/
 
 -- Strict RFC 9110 `qvalue` and media-range parsing.
 #guard parseQuality? "1" == some 1000

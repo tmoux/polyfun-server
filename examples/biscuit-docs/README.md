@@ -245,7 +245,8 @@ $SERVER --port 8090 --db /tmp/docshare.db --ephemeral-key
 ```
 
 Note the printed active public key line, e.g. `1:<base64url-pubkey>`. You can also inspect the
-auto-generated route table or state diagram with `--print-routes` or `--print-mermaid`.
+auto-generated route table with `--print-routes` or the session state diagram with
+`--print-mermaid`.
 
 ### 2. Register, log in, create docs, and save the public key
 

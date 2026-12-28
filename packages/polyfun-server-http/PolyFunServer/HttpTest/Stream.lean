@@ -18,7 +18,7 @@ private def checkEqStream {α : Type} [BEq α] [Repr α] (label : String) (actua
   if actual != expected then
     throw (IO.userError s!"[{label}] expected {repr expected}, got {repr actual}")
 
-/-- Run all W3.2 streaming & SSE tests. -/
+/-- Run all streaming & SSE tests. -/
 def runStreamTests : IO Unit := do
   -- 1. Pure SSE encoding: multi-line data (\r\n, \n, lone \r, \r\r\n), CTL stripping, retry.
   let ev : SseEvent :=

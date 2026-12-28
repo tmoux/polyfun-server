@@ -183,7 +183,9 @@ def verifyUserPassword (store : VaultStore) (username password : String) : IO Bo
     return false
   match ← store.findUser username with
   | none =>
-    let _ := derivePasswordHash dummyPasswordSalt password
+    if verifyPasswordHash dummyPasswordSalt password dummyPasswordHash then
+      let _ ← IO.monoNanosNow
+      pure ()
     pure false
   | some rec =>
     pure (verifyPasswordHash rec.passwordSalt password rec.passwordHash)
@@ -344,7 +346,8 @@ def exportVault (store : VaultStore) (uid : String) : IO (OwnedExport uid) := do
 /-- Delete expired rows from `spent_nullifiers` (`expires_at ≤ nowSec`, matching
 `TokenClaims.expired`), returning the number of pruned rows. -/
 def pruneExpiredNullifiers (store : VaultStore) (nowSec : Nat) : IO Nat := do
-  let cutoff64 := (natToInt64? nowSec).getD Int64.maxValue
+  let some cutoff64 := natToInt64? nowSec
+    | return 0
   store.withDb fun db ↦ do
     let stmt ← db.prepare
       "DELETE FROM spent_nullifiers WHERE expires_at IS NOT NULL AND expires_at <= ?1"

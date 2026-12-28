@@ -80,8 +80,26 @@ example (t : SealedToken) : SealedToken.ofText t.toText = .ok t :=
 example (key : ByteArray) (codec : ByteCodec (Nat × Nat) DecodeError)
     (t : SealedToken) (c : Nat × Nat) :
     (Sealer.hmac key codec).verify t = .ok c ↔
-      t.tag = hmacSha256 key t.payload ∧ codec.decode t.payload = .ok c :=
+      t.tag = hmacSha256 key (Sealer.macInput t.payload) ∧ codec.decode t.payload = .ok c :=
   Sealer.hmac_verify_eq_ok_iff
+
+/-- Domain separation between `KeyedToken` and `Sealer.hmac`. -/
+example (kid : String) (p₁ p₂ : ByteArray) :
+    KeyedToken.macInput kid p₁ ≠ Sealer.macInput p₂ :=
+  KeyedToken.domain_separation_disjoint kid p₁ p₂
+
+-- Pre-MAC `kid` and token bounds reject outer/inner 0xff floods and oversized inputs.
+#guard
+  let badOuter := base64UrlEncode (rep 16 0xff)
+  let badInner := base64UrlEncode (ByteArray.mk #[0x01] ++ rep 16 0xff)
+  let hugeKid := base64UrlEncode (rep 130 0x41)
+  let hugeTok := String.ofList (List.replicate (KeyedToken.defaultMaxTokenBytes + 1) 'a')
+  let okTok : KeyedToken := { kid := "k1", payload := utf8 "p", tag := utf8 "t" }
+  (KeyedToken.ofTextBounded s!"{badOuter}.AA.AA").toOption.isNone &&
+  (KeyedToken.ofTextBounded s!"{badInner}.AA.AA").toOption.isNone &&
+  (KeyedToken.ofTextBounded s!"{hugeKid}.AA.AA").toOption.isNone &&
+  (KeyedToken.ofTextBounded hugeTok).toOption.isNone &&
+  (KeyedToken.ofTextBounded okTok.toText).toOption == some okTok
 
 /-! ## Verified binary codec and `KeyRing` rotation tests -/
 

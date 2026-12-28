@@ -214,9 +214,11 @@ note the following explicit trust boundaries:
     authorization via `biscuit-lean`), and
   - `polyfun-server-tls` (OpenSSL TLS 1.2+ transport security).
 - **Revocation on `.borrow` endpoints**: Token replay prevention checks the
-  nullifier store on `.consume` transitions by default; enable read-only
-  revocation checking on `.borrow` endpoints in `AuthConfig` when immediate
-  post-logout / post-lock invalidation is required.
+  nullifier store on `.consume` transitions and performs read-only revocation
+  checking on `.borrow` endpoints by default (`checkRevocationOnBorrow := true`
+  in `AuthConfig`). Disable `checkRevocationOnBorrow` only when stateless
+  bearer verification without immediate post-logout / post-lock invalidation is
+  explicitly desired.
 
 ## Development Setup
 
@@ -228,12 +230,11 @@ Enter the reproducible Nix development shell from the repository root (includes
 nix develop
 ```
 
-Then fetch dependencies and precompiled `.olean` cache for a package
-(for example, `polyfun-server-core`):
+Then fetch the precompiled `.olean` cache for a package (for example,
+`polyfun-server-core`) without mutating individual manifests out of lockstep:
 
 ```bash
 cd packages/polyfun-server-core
-lake update
 lake exe cache get
 ```
 

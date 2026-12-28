@@ -208,7 +208,7 @@ def main : IO UInt32 := do
         keyRing := kr1
         rateLimitPerWindow := 1000
         wallClockSec := wallClock }
-    -- Phase 1: Full issuer + workspace server (keyId = 1) + split-key verifier server.
+    -- Full issuer + workspace server (keyId = 1) + split-key verifier server.
     let (doc1Id, doc2Id, aliceTok, delegateTok, readOnlyDelTok, scopedDelTok,
         fetchedPkRing) ← withDocShareServer cfg1 fun srv ↦ do
       let port ← serverPort srv

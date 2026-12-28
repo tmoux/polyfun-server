@@ -12,7 +12,8 @@ tokens (`SealedToken`, `KeyedToken`) onto HTTP wire types:
 
 * `ApiSpec.toProtocolCodec` and `ApiSpec.toProtocolCodec_lawful`.
 * `TokenTextCodec` and `TokenTextCodec.Lawful`.
-* `TokenTextCodec.sealedToken` and `TokenTextCodec.keyedToken` (both kernel-verified `Lawful`).
+* `TokenTextCodec.sealedToken` and `TokenTextCodec.keyedToken` (both kernel-verified `Lawful`),
+  plus bounded wire parser `TokenTextCodec.keyedTokenBounded`.
 * `formatAuthScheme`, `stripAuthScheme`, `stripAuthScheme_formatAuthScheme`, and
   `extractHeader_eq_none_of_lookupHeader_none`.
 -/
@@ -88,6 +89,13 @@ def TokenTextCodec.keyedToken : TokenTextCodec KeyedToken where
 instance : TokenTextCodec.keyedToken.Lawful where
   ofText_toText t := by
     simp [TokenTextCodec.keyedToken, KeyedToken.ofText_toText, Except.mapError]
+
+/-- Bounded text codec for untrusted `KeyedToken` headers enforcing raw token and `kid` size
+limits before decoding `kid` or verifying the MAC. -/
+def TokenTextCodec.keyedTokenBounded (maxKidBytes : Nat := KeyedToken.defaultMaxKidBytes)
+    (maxTokenBytes : Nat := KeyedToken.defaultMaxTokenBytes) : TokenTextCodec KeyedToken where
+  toText := KeyedToken.toText
+  ofText s := (KeyedToken.ofTextBounded s maxKidBytes maxTokenBytes).mapError reprStr
 
 /-- Format an HTTP `Authorization` header value from a scheme name and token string.
 When `scheme` is empty, returns `tokText` directly; otherwise returns `scheme ++ " " ++ tokText`. -/

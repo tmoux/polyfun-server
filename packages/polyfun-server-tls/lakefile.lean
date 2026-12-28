@@ -1,10 +1,24 @@
 import Lake
 open Lake DSL
 
+private def pkgConfigFlags (flag : String) (pkgs : Array String) (fallback : Array String) :
+    IO (Array String) := do
+  try
+    let out ← IO.Process.output { cmd := "pkg-config", args := #[flag] ++ pkgs }
+    if out.exitCode != 0 then
+      return fallback
+    let base := out.stdout.trimAscii.toString.splitOn " " |>.filter (!·.isEmpty) |>.toArray
+    if flag != "--libs" then
+      return base
+    pure (base.filter fun tok =>
+      tok != "-L/usr/lib" && tok != "-L/usr/lib/x86_64-linux-gnu")
+  catch _ =>
+    pure fallback
+
 package «polyfun-server-tls» where
   packagesDir := "../../.lake/packages"
   buildDir := "../../.lake/build"
-  moreLinkArgs := #["-lssl", "-lcrypto"]
+  moreLinkArgs := run_io pkgConfigFlags "--libs" #["libssl", "libcrypto"] #["-lssl", "-lcrypto"]
   testDriver := "tls_test"
   lintDriver := "batteries/runLinter"
   lintDriverArgs := #["PolyFunServer.Tls"]
@@ -24,7 +38,8 @@ require «polyfun-server-http» from "../polyfun-server-http"
 target polyfun_tls_ffi.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "polyfun_tls.o"
   let srcJob ← inputTextFile <| pkg.dir / "c" / "polyfun_tls.c"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let cflags ← pkgConfigFlags "--cflags" #["libssl", "libcrypto"] #[]
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString] ++ cflags
   let traceArgs := #["-fPIC", "-O2", "-Wall", "-Wextra"]
   buildO oFile srcJob weakArgs traceArgs "cc"
 

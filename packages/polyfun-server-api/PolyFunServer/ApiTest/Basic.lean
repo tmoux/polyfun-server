@@ -791,8 +791,7 @@ private def itemCrudSrv1 : ApiGroup.Server M1 itemCrudRoutes :=
 example : ((ApiGroup.toHttpServer itemCrudSrv1)
     ⟨.get, ["all"], [], [], .empty, none⟩).down.status = .ok := rfl
 
--- Regression tests from M4 adversarial review:
--- 1. Empty `Type 1` and 1-field `deriving ApiGroup` (both `Endpoint` and wrapped nested group).
+-- Empty `Type 1` and 1-field `deriving ApiGroup` (both `Endpoint` and wrapped nested group).
 /-- Empty route group in `Type 1`. -/
 structure EmptyGroup : Type 1 where
   deriving ApiGroup

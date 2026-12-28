@@ -164,14 +164,14 @@ def publicHttpHandler (store : VaultStore) : Handler IO (HttpWire HttpBody) :=
   (httpServer publicApi).apply (ApiGroup.toPFunctorHandler (publicHandlers store))
 
 /-- **Layer 2 (session routes):** Stateful `vaultApi` wrapped in `Auth.compile` and
-`bearerServerMiddleware` (`TokenTextCodec.keyedToken`), backed by `vaultAuthInfra`. -/
+`bearerServerMiddleware` (`TokenTextCodec.keyedTokenBounded`), backed by `vaultAuthInfra`. -/
 def sessionHttpHandler (store : VaultStore) (keyRing : KeyRing) (wallClockSec : IO Nat)
     (tokenTtlSeconds : Nat) (bearer : BearerConfig := {}) :
     Handler IO (HttpWire HttpBody) :=
   let app := ApiGroup.toServer (vaultHandlers store wallClockSec)
   let backend := (vaultAuthInfra store keyRing wallClockSec).withServer app
   let middleware :=
-    (bearerServerMiddleware vaultApi bearer TokenTextCodec.keyedToken).andThen
+    (bearerServerMiddleware vaultApi bearer (TokenTextCodec.keyedTokenBounded)).andThen
       (compile (vaultAuthConfig tokenTtlSeconds) vaultCodec)
   middleware.apply backend
 

@@ -67,10 +67,21 @@ private def loadPubKeyRing (o : CliOpts) : IO BiscuitPublicKeyRing := do
     | .ok (kid, pk) => return BiscuitPublicKeyRing.single pk kid
     | .error e => throw (IO.userError e)
   if let some path := o.pubkeyFile? then
-    let txt := (← IO.FS.readFile path).trimAscii.toString
-    match parsePublicKeySpec txt with
-    | .ok (kid, pk) => return BiscuitPublicKeyRing.single pk kid
-    | .error e => throw (IO.userError e)
+    let lines := (← IO.FS.readFile path).splitOn "\n"
+      |>.map (·.trimAscii.toString)
+      |>.filter (!·.isEmpty)
+    match lines with
+    | [] => throw (IO.userError s!"public key file is empty: {path}")
+    | activeLine :: retiredLines =>
+      let (actKid, actPk) ← match parsePublicKeySpec activeLine with
+        | .ok p => pure p
+        | .error e => throw (IO.userError e)
+      let retired ← match retiredLines.mapM parsePublicKeySpec with
+        | .ok rs => pure rs
+        | .error e => throw (IO.userError e)
+      match checkDistinctKeyIds actKid (retired.map Prod.fst) with
+      | .ok () => return ⟨actKid, actPk, retired⟩
+      | .error e => throw (IO.userError e)
   throw (IO.userError "offline command requires --pubkey <id>:<b64url> or --pubkey-file <path>")
 
 /-- Load `(tok, uid, role)` from `o.tokenFile` using `pkRing` (verifying offline). -/
@@ -104,7 +115,7 @@ private def printUsage : IO Unit :=
     , "  --port PORT            Server port (default: 8090)"
     , "  --token-file PATH      Token file path (default: .docshare.token)"
     , "  --pubkey SPEC          Public key '<id>:<b64url>' for offline commands"
-    , "  --pubkey-file PATH     File containing '<id>:<b64url>'"
+    , "  --pubkey-file PATH     File with active key line and optional retired lines"
     , "Online commands:"
     , "  health"
     , "  public-keys [--save PATH]"
@@ -158,9 +169,13 @@ def main (args : List String) : IO UInt32 := do
       match ofPublicKeyRingResp resp with
       | .error e => IO.eprintln e; return 1
       | .ok kr =>
-        let spec := formatPublicKeySpec kr.activeKeyId kr.activePublicKey
-        IO.FS.writeFile path spec
-        IO.println s!"saved active public key to {path}: {spec}"
+        let activeLine := formatPublicKeySpec kr.activeKeyId kr.activePublicKey
+        let retiredLines := kr.retiredPublicKeys.map fun (kid, pk) ↦ formatPublicKeySpec kid pk
+        let content := String.intercalate "\n" (activeLine :: retiredLines) ++ "\n"
+        let tmpPath : System.FilePath := s!"{path}.tmp.{(← IO.monoNanosNow)}"
+        IO.FS.writeFile tmpPath content
+        IO.FS.rename tmpPath path
+        IO.println s!"saved public key ring ({1 + retiredLines.length} key(s)) to {path}"
         return 0
     | .error e => IO.eprintln (reprStr e); return 1
   | ["register", user, pass] =>
@@ -193,7 +208,15 @@ def main (args : List String) : IO UInt32 := do
     let (tok, uid, role) ← loadSession o
     let c ← mkClient o
     match ← c.logout tok uid role with
-    | .ok _ => IO.println "logged out (token nullifier burned)"; return 0
+    | .ok _ =>
+      let removed ←
+        try
+          IO.FS.removeFile o.tokenFile
+          pure true
+        catch _ =>
+          pure false
+      let note := if removed then s!", removed {o.tokenFile}" else ""
+      IO.println s!"logged out (token nullifier burned{note})"; return 0
     | .error e => IO.eprintln (reprStr e); return 1
   | ["list"] =>
     let (tok, uid, role) ← loadSession o

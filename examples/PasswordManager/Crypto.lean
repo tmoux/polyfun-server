@@ -38,6 +38,9 @@ def maxCiphertextBytes : Nat := 65536
 /-- Fixed salt used for dummy password hashing on unknown usernames to reduce timing leakage. -/
 def dummyPasswordSalt : String := "polyfun-pm-dummy-salt-v1"
 
+/-- Fixed 43-character dummy base64url digest matching SHA-256 output length. -/
+def dummyPasswordHash : String := String.ofList (List.replicate 43 'A')
+
 /-- Constant-time comparison for UTF-8 strings via `PolyFunServer.Seal.constantTimeEq`. -/
 def constantTimeStrEq (a b : String) : Bool :=
   constantTimeEq a.toUTF8 b.toUTF8

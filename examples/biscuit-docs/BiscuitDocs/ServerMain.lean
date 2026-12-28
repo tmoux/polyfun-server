@@ -26,9 +26,29 @@ private structure ServerOpts where
   verifierOnly : Bool := false
   printRoutes : Bool := false
   printMermaid : Bool := false
+  showHelp : Bool := false
   tokenTtlSeconds : Nat := 3600
   rateLimitPerWindow : Nat := 120
   rateLimitWindowMs : Nat := 60000
+
+private def usageText : String :=
+  String.intercalate "\n"
+    [ "Usage: docshare_server [options]"
+    , "  --host HOST            Bind address (default: 127.0.0.1)"
+    , "  --port PORT            TCP port (default: 8090)"
+    , "  --db PATH              SQLite database path (default: docshare.db)"
+    , "  --key-id N|none        Active Ed25519 rootKeyId (default: 1)"
+    , "  --secret-key B64       Base64url 32-byte Ed25519 secret key (or DOCSHARE_SECRET_KEY)"
+    , "  --retired-pubkey SPEC  Retired public key '<id>:<b64url>' (repeatable)"
+    , "  --ephemeral-key        Generate a fresh Ed25519 key pair (dev only)"
+    , "  --verifier-only        Run public-key-only /docs microservice (no secret key)"
+    , "  --public-key SPEC      Active public key '<id>:<b64url>' for --verifier-only"
+    , "  --ttl SECONDS          Token TTL in seconds (default: 3600)"
+    , "  --rate-limit N         Max units per window per IP (default: 120)"
+    , "  --window-ms MS         Rate-limit window in ms (default: 60000)"
+    , "  --print-routes         Print auto-generated route table and exit"
+    , "  --print-mermaid        Print Mermaid state graph and exit"
+    , "  --help                 Show this help message and exit" ]
 
 /-- Parse command-line arguments into `ServerOpts`. -/
 private def parseArgs : List String → ServerOpts → Except String ServerOpts
@@ -53,6 +73,7 @@ private def parseArgs : List String → ServerOpts → Except String ServerOpts
   | "--verifier-only" :: rest, opts => parseArgs rest { opts with verifierOnly := true }
   | "--print-routes" :: rest, opts => parseArgs rest { opts with printRoutes := true }
   | "--print-mermaid" :: rest, opts => parseArgs rest { opts with printMermaid := true }
+  | "--help" :: _, opts => .ok { opts with showHelp := true }
   | "--ttl" :: v :: rest, opts =>
     match v.toNat? with
     | some t => parseArgs rest { opts with tokenTtlSeconds := t }
@@ -65,23 +86,12 @@ private def parseArgs : List String → ServerOpts → Except String ServerOpts
     match v.toNat? with
     | some n => parseArgs rest { opts with rateLimitWindowMs := n }
     | none => .error s!"invalid --window-ms: {v}"
-  | "--help" :: _, _ =>
-    .error <| String.intercalate "\n"
-      [ "Usage: docshare_server [options]"
-      , "  --host HOST            Bind address (default: 127.0.0.1)"
-      , "  --port PORT            TCP port (default: 8090)"
-      , "  --db PATH              SQLite database path (default: docshare.db)"
-      , "  --key-id N|none        Active Ed25519 rootKeyId (default: 1)"
-      , "  --secret-key B64       Base64url 32-byte Ed25519 secret key (or DOCSHARE_SECRET_KEY)"
-      , "  --retired-pubkey SPEC  Retired public key '<id>:<b64url>' (repeatable)"
-      , "  --ephemeral-key        Generate a fresh Ed25519 key pair (dev only)"
-      , "  --verifier-only        Run public-key-only /docs microservice (no secret key)"
-      , "  --public-key SPEC      Active public key '<id>:<b64url>' for --verifier-only"
-      , "  --ttl SECONDS          Token TTL in seconds (default: 3600)"
-      , "  --rate-limit N         Max units per window per IP (default: 120)"
-      , "  --window-ms MS         Rate-limit window in ms (default: 60000)"
-      , "  --print-routes         Print auto-generated route table and exit"
-      , "  --print-mermaid        Print Mermaid state graph and exit" ]
+  | [flag], _ =>
+    if flag ∈ ["--host", "--port", "--db", "--key-id", "--secret-key",
+        "--retired-pubkey", "--public-key", "--ttl", "--rate-limit", "--window-ms"] then
+      .error s!"missing value for {flag}"
+    else
+      .error s!"unknown argument: {flag}"
   | arg :: _, _ => .error s!"unknown argument: {arg}"
 
 /-- Parse retired public key specs. -/
@@ -98,6 +108,14 @@ private def docShareMermaid : String :=
         path := "/auth/delegate", label := some "child", usage := some .spawn }
     , { fromLabel := "active(uid,role)", toLabel := "active(uid,role)", method := .get
         path := "/docs", label := none, usage := some .borrow }
+    , { fromLabel := "active(uid,role)", toLabel := "active(uid,role)", method := .post
+        path := "/docs", label := none, usage := some .borrow }
+    , { fromLabel := "active(uid,role)", toLabel := "active(uid,role)", method := .get
+        path := "/docs/:id", label := none, usage := some .borrow }
+    , { fromLabel := "active(uid,role)", toLabel := "active(uid,role)", method := .put
+        path := "/docs/:id", label := none, usage := some .borrow }
+    , { fromLabel := "active(uid,role)", toLabel := "active(uid,role)", method := .delete
+        path := "/docs/:id", label := none, usage := some .borrow }
     , { fromLabel := "active(uid,role)", toLabel := "closed", method := .post
         path := "/auth/logout", label := none, usage := some .consume } ]
 
@@ -108,6 +126,9 @@ def main (args : List String) : IO UInt32 := do
     | .error msg =>
       IO.eprintln msg
       return 1
+  if opts.showHelp then
+    IO.println usageText
+    return 0
   if opts.printRoutes then
     IO.println "=== Public API ==="
     IO.println publicApi.formatRouteTable

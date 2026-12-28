@@ -67,7 +67,7 @@ private def loadSession (path : System.FilePath) : IO (Except String (String × 
     let contents ← IO.FS.readFile path
     match contents.splitOn "\n" with
     | uid :: tokText :: _ =>
-      match KeyedToken.ofText tokText.trimAscii.toString with
+      match KeyedToken.ofTextBounded tokText.trimAscii.toString with
       | .ok tok => pure (.ok (uid.trimAscii.toString, tok))
       | .error e => pure (.error s!"corrupted token in {path}: {reprStr e}")
     | _ => pure (.error s!"invalid session file format at {path}")

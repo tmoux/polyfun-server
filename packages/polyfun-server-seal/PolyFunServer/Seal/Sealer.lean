@@ -190,12 +190,20 @@ namespace Sealer
 
 variable {C : Type u} {E : Type v}
 
-/-- The HMAC-SHA256 sealer: the tag is `HMAC(key, payload)`. Deterministic (`Seed := Unit`).
+/-- Domain-separation tag byte distinguishing `Sealer.hmac` MAC inputs from
+`KeyedToken.macInput` (`0x01`) even if key bytes are shared. -/
+def domainTag : ByteArray := ByteArray.mk #[0x00]
+
+/-- Canonical domain-separated MAC input for `Sealer.hmac`. -/
+def macInput (payload : ByteArray) : ByteArray :=
+  domainTag ++ payload
+
+/-- The HMAC-SHA256 sealer: the tag is `HMAC(key, 0x00 || payload)`. Deterministic (`Seed := Unit`).
 Tags are verified in constant time with `constantTimeEq`. -/
 def hmac (key : ByteArray) (codec : ByteCodec C E) : Sealer C SealedToken Unit (SealError E) where
-  mint c _ := let payload := codec.encode c; ⟨payload, hmacSha256 key payload⟩
+  mint c _ := let payload := codec.encode c; ⟨payload, hmacSha256 key (macInput payload)⟩
   verify t :=
-    if constantTimeEq t.tag (hmacSha256 key t.payload) then
+    if constantTimeEq t.tag (hmacSha256 key (macInput t.payload)) then
       (codec.decode t.payload).mapError .badPayload
     else
       .error .badTag
@@ -204,12 +212,12 @@ instance (key : ByteArray) (codec : ByteCodec C E) [codec.Lawful] : (hmac key co
   verify_mint c _ := by
     simp [hmac, Except.mapError]
 
-/-- A token is accepted by the HMAC sealer iff its tag is the HMAC of its payload and the
-payload decodes to `c`. -/
+/-- A token is accepted by the HMAC sealer iff its tag is the domain-separated HMAC of its payload
+and the payload decodes to `c`. -/
 theorem hmac_verify_eq_ok_iff {key : ByteArray} {codec : ByteCodec C E} {t : SealedToken} {c : C} :
     (hmac key codec).verify t = .ok c ↔
-      t.tag = hmacSha256 key t.payload ∧ codec.decode t.payload = .ok c := by
-  by_cases ht : t.tag = hmacSha256 key t.payload <;>
+      t.tag = hmacSha256 key (macInput t.payload) ∧ codec.decode t.payload = .ok c := by
+  by_cases ht : t.tag = hmacSha256 key (macInput t.payload) <;>
     cases hd : codec.decode t.payload <;>
     simp [hmac, ht, hd, Except.mapError]
 

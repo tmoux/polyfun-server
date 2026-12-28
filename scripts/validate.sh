@@ -2,6 +2,18 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STRICT=0
+for arg in "$@"; do
+  case "$arg" in
+    --strict) STRICT=1 ;;
+    *) echo "Unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+# Ensure elan/lean binaries are discoverable when invoked from non-login shells.
+if ! command -v lake >/dev/null 2>&1 && [[ -d "$HOME/.elan/bin" ]]; then
+  export PATH="$HOME/.elan/bin:$PATH"
+fi
 
 # Ensure a C compiler (`cc`) is on PATH for native builds (e.g., bundled SQLite in `examples/`).
 if ! command -v cc >/dev/null 2>&1; then
@@ -13,6 +25,24 @@ if ! command -v cc >/dev/null 2>&1; then
       export PATH="$PATH:$LEAN_PREFIX/bin"
     fi
   fi
+fi
+
+echo "==> Checking lean-toolchain lockstep"
+ROOT_TC="$(cat "$REPO_ROOT/lean-toolchain")"
+tc_fail=0
+for tc_dir in "$REPO_ROOT/packages"/* "$REPO_ROOT/examples" "$REPO_ROOT/examples/biscuit-docs"; do
+  [[ -d "$tc_dir" ]] || continue
+  tc_file="$tc_dir/lean-toolchain"
+  if [[ ! -f "$tc_file" ]]; then
+    echo "ERROR: missing lean-toolchain in $tc_dir" >&2
+    tc_fail=1
+  elif [[ "$(cat "$tc_file")" != "$ROOT_TC" ]]; then
+    echo "ERROR: toolchain mismatch in $tc_file: $(cat "$tc_file") != $ROOT_TC" >&2
+    tc_fail=1
+  fi
+done
+if [[ "$tc_fail" -ne 0 ]]; then
+  exit 1
 fi
 
 echo "==> Checking proof hygiene (no sorry / admit / omit / native_decide)"
@@ -28,15 +58,23 @@ elif [[ "$hygiene_rc" -ne 1 ]]; then
   exit "$hygiene_rc"
 fi
 
-echo "==> Checking pure-Lean boundary (no unsafe / implemented_by / extern / axiom)"
-pure_dirs=(
-  "$REPO_ROOT/packages/polyfun-server-core"
-  "$REPO_ROOT/packages/polyfun-server-seal"
-  "$REPO_ROOT/packages/polyfun-server-api"
-  "$REPO_ROOT/packages/polyfun-server-http"
-  "$REPO_ROOT/packages/polyfun-server-auth"
-  "$REPO_ROOT/packages/polyfun-server-throttle"
+pure_pkgs=(
+  polyfun-server-core
+  polyfun-server-seal
+  polyfun-server-api
+  polyfun-server-http
+  polyfun-server-auth
+  polyfun-server-throttle
 )
+if [[ -d "$REPO_ROOT/packages/polyfun-server-schema" ]]; then
+  pure_pkgs=(polyfun-server-schema "${pure_pkgs[@]}")
+fi
+
+echo "==> Checking pure-Lean boundary (no unsafe / implemented_by / extern / axiom)"
+pure_dirs=()
+for pkg in "${pure_pkgs[@]}"; do
+  pure_dirs+=("$REPO_ROOT/packages/$pkg")
+done
 pure_rc=0
 grep -rnE --include='*.lean' --exclude-dir=.lake \
   '(^|[^[:alnum:]_])(unsafe|implemented_by|extern|axiom)([^[:alnum:]_]|$)' \
@@ -49,74 +87,118 @@ elif [[ "$pure_rc" -ne 1 ]]; then
   exit "$pure_rc"
 fi
 
-for pkg in \
-  polyfun-server-core \
-  polyfun-server-seal \
-  polyfun-server-api \
-  polyfun-server-http \
-  polyfun-server-auth \
-  polyfun-server-throttle; do
-  echo "==> Building, testing, and linting $pkg"
+check_axioms() {
+  local pkg_dir="$1"
+  local pkg_name="$2"
+  shift 2
+  local roots=("$@")
+  echo "==> Checking kernel axioms for $pkg_name"
+  local tmp_base tmp_file
+  tmp_base="$(mktemp)"
+  tmp_file="${tmp_base}.lean"
+  mv "$tmp_base" "$tmp_file"
+  trap 'rm -f "$tmp_file"' RETURN
+  {
+    for mod in "${roots[@]}"; do
+      echo "import $mod"
+    done
+    cat <<'LEAN_EOF'
+import Lean.Util.CollectAxioms
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
+  let mut bad : Array (Name × List Name) := #[]
+  let mut checked : Nat := 0
+  for (modIdx, modData) in env.header.moduleData.mapIdx (·, ·) do
+    let modName := env.header.moduleNames[modIdx]!
+    if modName.toString.startsWith "PolyFunServer." then
+      for ci in modData.constants do
+        match ci with
+        | .thmInfo _ | .defnInfo _ | .opaqueInfo _ | .axiomInfo _ =>
+          let axs ← Lean.collectAxioms ci.name
+          let extra := axs.toList.filter fun a => !allowed.contains a
+          checked := checked + 1
+          if !extra.isEmpty then
+            bad := bad.push (ci.name, extra)
+        | _ => pure ()
+  if !bad.isEmpty then
+    for (nm, extra) in bad.extract 0 20 do
+      IO.eprintln s!"DISALLOWED AXIOMS in {nm}: {extra}"
+    throwError s!"found {bad.size} declaration(s) with disallowed axioms"
+  IO.println s!"Axiom check passed ({checked} declarations verified)."
+LEAN_EOF
+  } > "$tmp_file"
+  (cd "$pkg_dir" && lake env lean "$tmp_file")
+}
+
+run_pkg() {
+  local pkg_dir="$1"
+  local label="$2"
+  echo "==> Building, testing, and linting $label"
   (
-    cd "$REPO_ROOT/packages/$pkg"
+    cd "$pkg_dir"
     lake build
     lake test
     lake lint
   )
+}
+
+for pkg in "${pure_pkgs[@]}"; do
+  run_pkg "$REPO_ROOT/packages/$pkg" "$pkg"
 done
 
+declare -A root_map=(
+  [polyfun-server-schema]="PolyFunServer.Schema"
+  [polyfun-server-core]="PolyFunServer.Core"
+  [polyfun-server-seal]="PolyFunServer.Seal"
+  [polyfun-server-api]="PolyFunServer.Api"
+  [polyfun-server-http]="PolyFunServer.Http"
+  [polyfun-server-auth]="PolyFunServer.Auth"
+  [polyfun-server-throttle]="PolyFunServer.Throttle"
+)
+for pkg in "${pure_pkgs[@]}"; do
+  check_axioms "$REPO_ROOT/packages/$pkg" "$pkg" "${root_map[$pkg]}"
+done
+
+if ! command -v cc >/dev/null 2>&1; then
+  if [[ "$STRICT" -eq 1 ]]; then
+    echo "ERROR: --strict set and 'cc' not found on PATH." >&2
+    exit 1
+  fi
+  echo "WARNING: 'cc' not found on PATH; native builds may fail." >&2
+fi
+
 run_native_pkg() {
-  local pkg="$1"
-  local pc_libs="$2"
-  shift 2
+  local pkg_dir="$1"
+  local label="$2"
+  local pc_libs="$3"
   # shellcheck disable=SC2086
   if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists $pc_libs; then
-    echo "==> Building, testing, and linting $pkg"
-    (
-      cd "$REPO_ROOT/packages/$pkg"
-      lake build
-      lake test
-      lake lint
-    )
+    run_pkg "$pkg_dir" "$label"
+  elif [[ -n "${IN_NIX_SHELL:-}" ]]; then
+    echo "ERROR: $label requires $pc_libs inside nix shell." >&2
+    exit 1
   elif command -v nix >/dev/null 2>&1; then
-    echo "==> Building, testing, and linting $pkg (via nix develop)"
+    echo "==> Building, testing, and linting $label (via nix develop)"
     nix develop "$REPO_ROOT" --command bash -c \
-      'cd "$1/packages/$2" && lake build && lake test && lake lint' _ "$REPO_ROOT" "$pkg"
+      'cd "$1" && lake build && lake test && lake lint' _ "$pkg_dir"
+  elif [[ "$STRICT" -eq 1 ]]; then
+    echo "ERROR: --strict set and $label requires missing native libraries ($pc_libs)." >&2
+    exit 1
   else
-    echo "WARNING: skipping $pkg (neither $pc_libs nor nix found)." >&2
+    echo "WARNING: skipping $label (neither $pc_libs nor nix found)." >&2
   fi
 }
 
-run_native_pkg polyfun-server-crypto "libsodium"
-run_native_pkg polyfun-server-tls "libssl libcrypto"
-run_native_pkg polyfun-server-biscuit "libsodium libcrypto"
+run_native_pkg "$REPO_ROOT/packages/polyfun-server-crypto" \
+  "polyfun-server-crypto" "libsodium"
+run_native_pkg "$REPO_ROOT/packages/polyfun-server-tls" \
+  "polyfun-server-tls" "libssl libcrypto"
+run_native_pkg "$REPO_ROOT/packages/polyfun-server-biscuit" \
+  "polyfun-server-biscuit" "libsodium libcrypto"
 
-if ! command -v cc >/dev/null 2>&1; then
-  echo "WARNING: 'cc' not found on PATH; native SQLite build in examples/ may fail." >&2
-fi
-
-echo "==> Building, testing, and linting examples (polyfun-server-examples)"
-(
-  cd "$REPO_ROOT/examples"
-  lake build
-  lake test
-  lake lint
-)
-
-if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsodium libcrypto; then
-  echo "==> Building, testing, and linting examples/biscuit-docs"
-  (
-    cd "$REPO_ROOT/examples/biscuit-docs"
-    lake build
-    lake test
-    lake lint
-  )
-elif command -v nix >/dev/null 2>&1; then
-  echo "==> Building, testing, and linting examples/biscuit-docs (via nix develop)"
-  nix develop "$REPO_ROOT" --command bash -c \
-    'cd "$1/examples/biscuit-docs" && lake build && lake test && lake lint' _ "$REPO_ROOT"
-else
-  echo "WARNING: skipping examples/biscuit-docs (neither libsodium/libcrypto nor nix found)." >&2
-fi
+run_pkg "$REPO_ROOT/examples" "examples (polyfun-server-examples)"
+run_native_pkg "$REPO_ROOT/examples/biscuit-docs" "examples/biscuit-docs" "libsodium libcrypto"
 
 echo "==> All checks passed."

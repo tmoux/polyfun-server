@@ -244,7 +244,7 @@ example (e : Event) :
     HasSchema.decodeJsonWith optsAdjCustom (HasSchema.encodeJsonWith optsAdjCustom e) = .ok e :=
   LawfulHasSchema.decodeJsonWith_encodeJsonWith optsAdjCustom (by decide) e
 
-/-! ## Additional W3.4 edge-case coverage -/
+/-! ## Additional binary decoder edge-case coverage -/
 
 -- Duplicate keys rejected by binary `.dict` decoder.
 #guard

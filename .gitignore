@@ -11,3 +11,5 @@ result-*
 *.db-wal
 *.db-shm
 .vault-session
+.vault.token
+.docshare.token

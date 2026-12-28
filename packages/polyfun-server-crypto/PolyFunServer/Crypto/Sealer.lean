@@ -6,8 +6,8 @@ import PolyFunServer.Crypto.Sodium
 
 Drop-in native replacements for `PolyFunServer.Seal.Sealer.hmac` and
 `PolyFunServer.Seal.Sealer.hmacKeyRing` producing and verifying the exact same wire format
-(`SealedToken` and `KeyedToken` with `KeyedToken.macInput` domain separation). Tokens minted by
-pure-Lean `PolyFunServer.Seal` verify under `PolyFunServer.Crypto` and vice versa.
+(`SealedToken` and `KeyedToken` with `Sealer.macInput` / `KeyedToken.macInput` domain separation).
+Tokens minted by pure-Lean `PolyFunServer.Seal` verify under `PolyFunServer.Crypto` and vice versa.
 -/
 
 universe u v
@@ -23,9 +23,9 @@ def sodiumHmacSealer {C : Type u} {E : Type v} (key : ByteArray) (codec : ByteCo
     Sealer C SealedToken Unit (SealError E) where
   mint c _ :=
     let payload := codec.encode c
-    ⟨payload, Sodium.hmacSha256 key payload⟩
+    ⟨payload, Sodium.hmacSha256 key (Sealer.macInput payload)⟩
   verify t :=
-    if Sodium.constantTimeEq t.tag (Sodium.hmacSha256 key t.payload) then
+    if Sodium.constantTimeEq t.tag (Sodium.hmacSha256 key (Sealer.macInput t.payload)) then
       (codec.decode t.payload).mapError .badPayload
     else
       .error .badTag

@@ -1,10 +1,43 @@
 import Lake
 open Lake DSL
 
+private def pkgConfigFlags (flag : String) (pkgs : Array String) (fallback : Array String) :
+    IO (Array String) := do
+  let runPc (args : Array String) : IO (Option String) :=
+    try
+      let out ← IO.Process.output { cmd := "pkg-config", args }
+      pure (if out.exitCode == 0 then some out.stdout.trimAscii.toString else none)
+    catch _ =>
+      pure none
+  let pcArgs := if flag == "--libs" then #["--libs", "--static"] ++ pkgs else #[flag] ++ pkgs
+  let some raw ← runPc pcArgs | return fallback
+  let base := raw.splitOn " " |>.filter (!·.isEmpty) |>.toArray
+  if flag != "--libs" then
+    return base
+  let mut libDirs : Array String := #[]
+  for p in pkgs do
+    if let some d ← runPc #["--variable=libdir", p] then
+      if !d.isEmpty && !libDirs.contains d then
+        libDirs := libDirs.push d
+  let mut outFlags : Array String := #[]
+  for tok in base do
+    if tok.startsWith "-l" then
+      let libName := (tok.drop 2).toString
+      let mut resolved := tok
+      for d in libDirs do
+        let staticPath := System.FilePath.mk d / s!"lib{libName}.a"
+        if ← staticPath.pathExists then
+          resolved := staticPath.toString
+          break
+      outFlags := outFlags.push resolved
+    else if !libDirs.any (fun d => tok == s!"-L{d}") then
+      outFlags := outFlags.push tok
+  pure outFlags
+
 package «polyfun-server-crypto» where
   packagesDir := "../../.lake/packages"
   buildDir := "../../.lake/build"
-  moreLinkArgs := #["-lsodium"]
+  moreLinkArgs := run_io pkgConfigFlags "--libs" #["libsodium"] #["-lsodium"]
   testDriver := "crypto_test"
   lintDriver := "batteries/runLinter"
   lintDriverArgs := #["PolyFunServer.Crypto"]
@@ -23,7 +56,8 @@ require «polyfun-server-seal» from "../polyfun-server-seal"
 target polyfun_crypto_ffi.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "polyfun_crypto.o"
   let srcJob ← inputTextFile <| pkg.dir / "c" / "polyfun_crypto.c"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let cflags ← pkgConfigFlags "--cflags" #["libsodium"] #[]
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString] ++ cflags
   let traceArgs := #["-fPIC", "-O2", "-Wall", "-Wextra"]
   buildO oFile srcJob weakArgs traceArgs "cc"
 

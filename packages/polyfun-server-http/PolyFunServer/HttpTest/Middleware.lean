@@ -39,7 +39,7 @@ private def echoHandler : Handler IO (HttpWire HttpBody) :=
       pure ⟨.ok, [("x-frame-options", "SAMEORIGIN"), ("content-length", "22")],
         .raw "text/plain" s!"ip={ip};body=0123456789".toUTF8⟩⟩
 
-/-- Run all W2.3 middleware and observability tests. -/
+/-- Run all middleware and observability tests. -/
 def runMiddlewareTests : IO Unit := do
   -- 1. CORS: preflight 204, credentials safety (including Origin: *), duplicate Origin, Vary.
   let corsCfg : CorsConfig :=
