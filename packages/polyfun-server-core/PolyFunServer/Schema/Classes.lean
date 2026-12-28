@@ -370,4 +370,42 @@ instance (priority := default + 1) {α : Type} [HasSchema α] [LawfulHasSchema �
     (p : α → Prop) [DecidablePred p] : LawfulHasSchema { x : α // p x } :=
   LawfulHasSchema.ofPrism Subtype.val _ fun x ↦ by simp [x.property]
 
+/-- `HasSchema` instance for canonical key-sorted string maps (`JsonMap α`). -/
+instance {α : Type} [inst : HasSchema α] : HasSchema (JsonMap α) where
+  schema := .dict inst.schema
+  toWire mp := mp.map inst.toWire
+  ofWire mp := mp.mapM inst.ofWire
+
+instance {α : Type} [inst : HasSchema α] [law : LawfulHasSchema α] :
+    LawfulHasSchema (JsonMap α) where
+  wf := law.wf
+  ofWire_toWire mp := JsonMap.mapM_map_ok inst.toWire inst.ofWire mp law.ofWire_toWire
+
+/-- `HasSchema` instance for the canonical recursive JSON AST `JsonVal`. -/
+instance : HasSchema JsonVal where
+  schema := .dynamic .any
+  toWire := id
+  ofWire := .ok
+
+instance : LawfulHasSchema JsonVal where
+  wf := rfl
+  ofWire_toWire _ := rfl
+
+/-- Construct `HasSchema α` for a recursive ADT backed by a `RecSchema` descriptor and
+a prism into `JsonVal`. -/
+@[instance_reducible] def HasSchema.ofRecPrism {α : Type} (recSchema : RecSchema)
+    (toVal : α → JsonVal) (ofVal : JsonVal → Except DecodeError α) : HasSchema α where
+  schema := .dynamic recSchema
+  toWire := toVal
+  ofWire := ofVal
+
+/-- Lawfulness of `HasSchema.ofRecPrism` whenever `ofVal` is a left inverse of `toVal`. -/
+theorem LawfulHasSchema.ofRecPrism {α : Type} (recSchema : RecSchema)
+    (toVal : α → JsonVal) (ofVal : JsonVal → Except DecodeError α)
+    (hinv : ∀ x, ofVal (toVal x) = .ok x) :
+    letI := HasSchema.ofRecPrism recSchema toVal ofVal
+    LawfulHasSchema α := by
+  letI := HasSchema.ofRecPrism recSchema toVal ofVal
+  exact ⟨rfl, hinv⟩
+
 end PolyFunServer.Schema

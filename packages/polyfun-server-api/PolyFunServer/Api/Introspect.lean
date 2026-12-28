@@ -48,7 +48,8 @@ end IntrospectInternal
 def EndpointDoc.formatRow (doc : EndpointDoc) (methodWidth : Nat := 7)
     (pathWidth : Nat := 32) : String :=
   let base :=
-    s!"{IntrospectInternal.padRight (IntrospectInternal.httpMethodUpper doc.method) methodWidth} " ++
+    let m := IntrospectInternal.padRight (IntrospectInternal.httpMethodUpper doc.method) methodWidth
+    s!"{m} " ++
     s!"{IntrospectInternal.padRight doc.path pathWidth} {doc.status.toCode}"
   let extras :=
     let q := if doc.queryParams.isEmpty then []
@@ -97,6 +98,101 @@ def Scalar.toTextJsonSchema : Scalar → Json
   | .unit => Json.mkObj [("type", Json.str "string"), ("const", Json.str "")]
   | s => Scalar.toJsonSchema s
 
+/-- Escape a single RFC 6901 JSON Pointer reference token and percent-encode URI-fragment
+reserved characters so `$ref` / `$id` strings remain valid inside Draft 2020-12 URIs. -/
+def escapeJsonPointerUri (s : String) : String :=
+  let hexDigit (n : Nat) : Char :=
+    if n < 10 then Char.ofNat ('0'.toNat + n) else Char.ofNat ('A'.toNat + (n - 10))
+  let pct (b : UInt8) : String :=
+    String.ofList ['%', hexDigit (b.toNat / 16), hexDigit (b.toNat % 16)]
+  let escChar (c : Char) : String :=
+    match c with
+    | '~' => "~0"
+    | '/' => "~1"
+    | '%' | '#' | '?' | ' ' | '"' | '<' | '>' | '[' | ']' | '\\'
+    | '^' | '`' | '{' | '|' | '}' =>
+      String.join (c.toString.toUTF8.data.toList.map pct)
+    | _ =>
+      if c.toNat < 0x20 || c.toNat == 0x7f || c.toNat > 0x7f then
+        String.join (c.toString.toUTF8.data.toList.map pct)
+      else
+        c.toString
+  String.join (s.toList.map escChar)
+
+mutual
+  /-- Export a `PolyFunServer.Schema.RecSchema` to Draft 2020-12 JSON Schema, rendering
+  `.any` as `true`, `.ref name` as `{"$ref": "#/$defs/<escaped>"}`, and `.recDef root defs`
+  with a self-contained `$id: "urn:polyfun:rec:<escaped>"` and local `$defs` table so
+  embedded recursive schemas resolve locally.
+
+  Preconditions: assumes `RecSchema.WF` (distinct record fields, distinct tagged union tags,
+  distinct `$defs` names, and all `.ref` targets in scope); distinct embedded `.recDef` blocks
+  in the same document should use distinct `root` names to avoid `$id` collisions.
+  Note: `.option inner` emits bare `anyOf: [null, inner]` without wrapping nullable inner types
+  in `{"some": ...}` (unlike `Schema.toJsonSchema`), matching custom `HasSchema.ofRecPrism`
+  encodings. -/
+  def RecSchema.toJsonSchema : RecSchema → Json
+    | .any => Json.bool true
+    | .scalar s => Scalar.toJsonSchema s
+    | .option inner =>
+      Json.mkObj
+        [ ("anyOf", Json.arr #[Json.mkObj [("type", Json.str "null")],
+            RecSchema.toJsonSchema inner]) ]
+    | .array elem =>
+      Json.mkObj
+        [ ("type", Json.str "array")
+        , ("items", RecSchema.toJsonSchema elem) ]
+    | .dict val =>
+      Json.mkObj
+        [ ("type", Json.str "object")
+        , ("additionalProperties", RecSchema.toJsonSchema val) ]
+    | .record fields =>
+      let (props, req) := RecSchema.toRecordProps fields
+      Json.mkObj
+        [ ("type", Json.str "object")
+        , ("properties", Json.mkObj props)
+        , ("required", Json.arr (req.map Json.str).toArray)
+        , ("additionalProperties", Json.bool false) ]
+    | .tagged [] => Json.bool false
+    | .tagged vars =>
+      Json.mkObj
+        [ ("oneOf", Json.arr (RecSchema.toTaggedBranches vars).toArray) ]
+    | .ref name =>
+      Json.mkObj [("$ref", Json.str s!"#/$defs/{escapeJsonPointerUri name}")]
+    | .recDef root defs =>
+      let esc := escapeJsonPointerUri root
+      Json.mkObj
+        [ ("$id", Json.str s!"urn:polyfun:rec:{esc}")
+        , ("$ref", Json.str s!"#/$defs/{esc}")
+        , ("$defs", Json.mkObj (RecSchema.toDefsMap defs)) ]
+
+  /-- Collect `(fieldName, jsonSchema)` pairs and required field names for a `RecSchema` record. -/
+  def RecSchema.toRecordProps : List (String × RecSchema) → List (String × Json) × List String
+    | [] => ([], [])
+    | (name, schema) :: rest =>
+      let (tailProps, tailReq) := RecSchema.toRecordProps rest
+      ((name, RecSchema.toJsonSchema schema) :: tailProps, name :: tailReq)
+
+  /-- Collect `oneOf` branches for a `RecSchema` tagged union. -/
+  def RecSchema.toTaggedBranches : List (String × RecSchema) → List Json
+    | [] => []
+    | (tag, schema) :: rest =>
+      let branch := Json.mkObj
+        [ ("type", Json.str "object")
+        , ("properties", Json.mkObj
+            [ ("tag", Json.mkObj [("const", Json.str tag)])
+            , ("value", RecSchema.toJsonSchema schema) ])
+        , ("required", Json.arr #[Json.str "tag", Json.str "value"])
+        , ("additionalProperties", Json.bool false) ]
+      branch :: RecSchema.toTaggedBranches rest
+
+  /-- Convert a `$defs` table into JSON object entries. -/
+  def RecSchema.toDefsMap : List (String × RecSchema) → List (String × Json)
+    | [] => []
+    | (name, schema) :: rest =>
+      (name, RecSchema.toJsonSchema schema) :: RecSchema.toDefsMap rest
+end
+
 mutual
   /-- Export a `PolyFunServer.Schema.Schema` to Draft 2020-12 JSON Schema, matching the exact
   canonical encoding rules of `JsonCodec` (encode-exact: records, wrapped `some`, and tagged
@@ -121,6 +217,10 @@ mutual
       Json.mkObj
         [ ("type", Json.str "array")
         , ("items", Schema.toJsonSchema elem) ]
+    | .dict val =>
+      Json.mkObj
+        [ ("type", Json.str "object")
+        , ("additionalProperties", Schema.toJsonSchema val) ]
     | .record fields =>
       let (props, req) := Entries.toRecordProps fields
       Json.mkObj
@@ -132,6 +232,7 @@ mutual
     | .tagged vars =>
       Json.mkObj
         [ ("oneOf", Json.arr (Entries.toTaggedBranches vars).toArray) ]
+    | .dynamic recSchema => RecSchema.toJsonSchema recSchema
     | .named name doc? inner =>
       let base := match Schema.toJsonSchema inner with
         | .obj kvs => kvs.toList

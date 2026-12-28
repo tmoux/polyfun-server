@@ -381,8 +381,10 @@ theorem Schema.encodeJson_ne_null_of_not_canBeNull :
   | .scalar .bytes, _, _ => by simp [Schema.encodeJson, Scalar.encodeJson]
   | .option _, h, _ => by simp [Schema.canBeNull] at h
   | .array _, _, _ => by simp [Schema.encodeJson]
+  | .dict _, _, _ => by simp [Schema.encodeJson]
   | .record _, _, _ => by simp [Schema.encodeJson]
   | .tagged vars, _, v => entries_encodeTagged_ne_null vars v
+  | .dynamic _, h, _ => by simp [Schema.canBeNull] at h
   | .named _ _ body, h, v =>
       Schema.encodeJson_ne_null_of_not_canBeNull body h v
 
@@ -497,6 +499,11 @@ theorem Schema.decodeJson_encodeJson :
       simp only [Schema.encodeJson, Schema.decodeJson]
       exact except_array_mapM_map_ok elem.encodeJson elem.decodeJson
         fun x _ ↦ Schema.decodeJson_encodeJson elem hwf x
+  | .dict val, hwf, mp => by
+      simp only [Schema.WF] at hwf
+      simp only [Schema.encodeJson, Schema.decodeJson, JsonMap.ofTreeMap_toTreeMap]
+      exact JsonMap.mapM_map_ok val.encodeJson val.decodeJson mp
+        fun x ↦ Schema.decodeJson_encodeJson val hwf x
   | .record fields, hwf, v => by
       simp only [Schema.WF, Bool.and_eq_true, decide_eq_true_eq] at hwf
       simp only [Schema.encodeJson, Schema.decodeJson]
@@ -510,6 +517,9 @@ theorem Schema.decodeJson_encodeJson :
         hwf.1 hwf.2 v
       simp [Schema.encodeJson, henc, mkPairObj, Schema.decodeJson,
         pairObjMap_getElem?_snd "tag" _ "value" _ (by decide), hdec]
+  | .dynamic _, _, v => by
+      simp only [Schema.encodeJson, Schema.decodeJson]
+      exact JsonVal.ofJson_toJson v
   | .named _ _ body, hwf, v => by
       simp only [Schema.WF] at hwf
       exact Schema.decodeJson_encodeJson body hwf v

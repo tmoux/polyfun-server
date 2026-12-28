@@ -244,4 +244,45 @@ private abbrev demoApi : ApiSpec Phase :=
   containsSubstr mmd "#34;" &&
   containsSubstr mmd "#38;"
 
+-- `.dict` exports `{"type": "object", "additionalProperties": ...}`.
+#guard
+  let txt := (Schema.toJsonSchema (.dict (.scalar .nat))).compress
+  containsSubstr txt "\"type\":\"object\"" &&
+  containsSubstr txt "\"additionalProperties\"" &&
+  containsSubstr txt "\"minimum\":0"
+
+-- `.dynamic` with `.recDef` / `.ref` exports Draft 2020-12 `$defs` and `$ref`.
+#guard
+  let folderRec : RecSchema :=
+    .recDef "Folder"
+      [ ( "Folder"
+        , .record
+            [ ("name", .scalar .string)
+            , ("meta", .dict (.scalar .string))
+            , ("children", .array (.ref "Folder")) ] ) ]
+  let txt := (Schema.toJsonSchema (.dynamic folderRec)).compress
+  containsSubstr txt "\"$ref\":\"#/$defs/Folder\"" &&
+  containsSubstr txt "\"$id\":\"urn:polyfun:rec:Folder\"" &&
+  containsSubstr txt "\"$defs\"" &&
+  containsSubstr txt "\"additionalProperties\"" &&
+  containsSubstr txt "\"children\""
+
+-- `HasSchema JsonVal` exports `.any` as `true` (no dangling `$ref`).
+#guard Schema.toJsonSchema (HasSchema.schema (α := JsonVal)) == Json.bool true
+#guard RecSchema.toJsonSchema .any == Json.bool true
+#guard RecSchema.toJsonSchema (.tagged []) == Json.bool false
+#guard RecSchema.toJsonSchema (.scalar .bool) == Json.mkObj [("type", Json.str "boolean")]
+#guard
+  containsSubstr (RecSchema.toJsonSchema (.option (.scalar .string))).compress "\"anyOf\""
+#guard
+  let txt := (RecSchema.toJsonSchema (.tagged [("a", .scalar .nat), ("b", .scalar .bool)])).compress
+  containsSubstr txt "\"oneOf\"" && containsSubstr txt "\"const\":\"a\"" &&
+  containsSubstr txt "\"const\":\"b\""
+
+-- RFC 6901 + URI-fragment escaping in `$ref` / `$id`.
+#guard
+  let txt := (RecSchema.toJsonSchema (.recDef "a/b~c %#" [("a/b~c %#", .any)])).compress
+  containsSubstr txt "\"$ref\":\"#/$defs/a~1b~0c%20%25%23\"" &&
+  containsSubstr txt "\"$id\":\"urn:polyfun:rec:a~1b~0c%20%25%23\""
+
 end PolyFunServer.ApiTest.Introspect

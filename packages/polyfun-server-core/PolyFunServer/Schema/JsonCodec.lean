@@ -91,8 +91,10 @@ mutual
         else
           inner.encodeJson v
     | .array elem,     xs      => Json.arr (xs.map elem.encodeJson)
+    | .dict val,       mp      => Json.obj (JsonMap.toTreeMap (mp.map val.encodeJson))
     | .record fields,  v       => Json.obj (fields.encodeRecordMap v)
     | .tagged vars,    v       => vars.encodeTagged v
+    | .dynamic _,      v       => v.toJson
     | .named _ _ body, v       => body.encodeJson v
 
   /-- Encode a record entry spine right-to-left into a `Std.TreeMap.Raw`. -/
@@ -125,6 +127,8 @@ mutual
           (inner.decodeJson j).map some
     | .array elem,     Json.arr xs => xs.mapM elem.decodeJson
     | .array _,        j           => .error (.parseError "array" j.compress)
+    | .dict val,       Json.obj m  => JsonMap.mapM val.decodeJson (JsonMap.ofTreeMap m)
+    | .dict _,         j           => .error (.parseError "object map" j.compress)
     | .record fields,  Json.obj m  => fields.decodeRecordMap m
     | .record _,       j           => .error (.parseError "object" j.compress)
     | .tagged vars,    Json.obj m  =>
@@ -134,6 +138,7 @@ mutual
         | some _, none                  => .error (.missingField "value")
         | some tj, _                    => .error (.parseError "string tag" tj.compress)
     | .tagged _,       j           => .error (.parseError "tagged union object" j.compress)
+    | .dynamic _,      j           => JsonVal.ofJson j
     | .named _ _ body, j           => body.decodeJson j
 
   /-- Decode a record entry spine from a JSON object map. -/

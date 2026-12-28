@@ -54,12 +54,15 @@ def decodeVarNatAux (shift acc : Nat) : List UInt8 → Except DecodeError (Nat �
 structure BinaryLimits where
   /-- Maximum byte length of any single LEB128 varint (10 bytes covers all `UInt64` values). -/
   maxVarintBytes : Nat := 10
-  /-- Maximum element count for arrays/lists (prevents zero-byte element DoS). -/
+  /-- Maximum element count for arrays, lists, `.dict` maps, and `.dynamic` `JsonVal`
+  arrays/objects (prevents zero-byte element DoS). -/
   maxCollectionLen : Nat := 65536
   /-- Maximum character count for strings. -/
   maxStringLen : Nat := 1024 * 1024
-  /-- Maximum byte length for raw `ByteArray` scalars. -/
+  /-- Maximum byte length for raw `ByteArray` scalars and `.dynamic` `JsonVal` frames. -/
   maxBytesLen : Nat := 16 * 1024 * 1024
+  /-- Maximum nesting depth for recursive `JsonVal` payloads. -/
+  maxDepth : Nat := 64
   deriving DecidableEq, Repr
 
 /-- Decode a canonical unsigned LEB128 varint enforcing a byte-length cap (preventing quadratic
@@ -177,7 +180,8 @@ def encodeCharsBinary (cs : List Char) : List UInt8 :=
   (encodeCharsBinaryRev cs []).reverse
 
 private theorem encodeCharsBinaryRev_eq (cs : List Char) (acc : List UInt8) :
-    (encodeCharsBinaryRev cs acc).reverse = acc.reverse ++ cs.flatMap (fun c ↦ encodeVarNat c.val.toNat) := by
+    (encodeCharsBinaryRev cs acc).reverse =
+      acc.reverse ++ cs.flatMap (fun c ↦ encodeVarNat c.val.toNat) := by
   induction cs generalizing acc with
   | nil => simp [encodeCharsBinaryRev]
   | cons c cs ih =>
@@ -240,7 +244,8 @@ def Scalar.encodeBinaryBytes : (s : Scalar) → s.Denote → List UInt8
   | .bytes, bs => encodeVarNat bs.size ++ bs.data.toList
 
 /-- Decode a `Scalar` value from the front of `bs`, returning the remaining bytes. -/
-def Scalar.decodeBinaryBytes : (s : Scalar) → List UInt8 → Except DecodeError (s.Denote × List UInt8)
+def Scalar.decodeBinaryBytes :
+    (s : Scalar) → List UInt8 → Except DecodeError (s.Denote × List UInt8)
   | .unit, bs => .ok ((), bs)
   | .bool, 0 :: rest => .ok (false, rest)
   | .bool, 1 :: rest => .ok (true, rest)
@@ -312,6 +317,20 @@ def Scalar.decodeBinaryBytesBounded (limits : BinaryLimits) :
     else
       pure (ByteArray.mk (rest.take len).toArray, rest.drop len)
 
+/-! ## Binary codecs for `JsonValRaw`, `JsonVal`, and `JsonMap` -/
+
+/-- Validate that `xs` is strictly sorted by `compare` and wrap it as a `JsonMap`. -/
+def jsonMapOfSorted? {α : Type} (xs : List (String × α)) : Except DecodeError (JsonMap α) :=
+  match JsonMap.ofSorted? xs with
+  | some m => .ok m
+  | none => .error (.parseError "dict" "map keys are not strictly sorted")
+
+/-- `jsonMapOfSorted?` always succeeds on the canonical entry list of an existing `JsonMap`. -/
+@[simp]
+theorem jsonMapOfSorted?_entries {α : Type} (m : JsonMap α) :
+    jsonMapOfSorted? m.entries = .ok m := by
+  simp [jsonMapOfSorted?]
+
 /-! ## Binary schema and entry codecs -/
 
 /-- Tail-recursive helper for `encodeListBinary`. -/
@@ -370,6 +389,220 @@ private theorem decodeListBinary_encodeListBinary {α : Type}
     decodeListBinary dec xs.length (encodeListBinary enc xs ++ rest) = .ok (xs, rest) := by
   simpa [decodeListBinary] using decodeListBinaryAux_encodeListBinary enc dec hdec xs [] rest
 
+/-- Encode a `JsonValRaw` into canonical binary bytes
+(`0=null, 1=bool, 2=int, 3=str, 4=arr, 5=obj`). -/
+def encodeJsonValBinaryBytes : JsonValRaw → List UInt8
+  | .null => [0]
+  | .bool false => [1, 0]
+  | .bool true => [1, 1]
+  | .int n => 2 :: encodeVarNat (encodeZigZag n)
+  | .str s =>
+    let cs := s.toList
+    3 :: (encodeVarNat cs.length ++ encodeCharsBinary cs)
+  | .arr items => 4 :: (encodeVarNat items.length ++ encodeJsonValList items)
+  | .obj fields =>
+    5 :: (encodeVarNat fields.length ++ encodeJsonValEntries fields)
+where
+  /-- Encode a list of `JsonValRaw`s consecutively. -/
+  encodeJsonValList : List JsonValRaw → List UInt8
+    | [] => []
+    | x :: xs => encodeJsonValBinaryBytes x ++ encodeJsonValList xs
+  /-- Encode a list of `(String, JsonValRaw)` entries consecutively. -/
+  encodeJsonValEntries : List (String × JsonValRaw) → List UInt8
+    | [] => []
+    | (k, v) :: rest =>
+      Scalar.encodeBinaryBytes .string k ++ encodeJsonValBinaryBytes v ++ encodeJsonValEntries rest
+
+/-- Decode a `(String, α)` entry from the front of `bs` using `valDec`. -/
+def decodeEntryBytes {α : Type} (valDec : List UInt8 → Except DecodeError (α × List UInt8))
+    (bs : List UInt8) : Except DecodeError ((String × α) × List UInt8) := do
+  let (k, r1) ← Scalar.decodeBinaryBytes .string bs
+  let (v, r2) ← valDec r1
+  pure ((k, v), r2)
+
+/-- Bounded decoder for a `(String, α)` entry enforcing `limits` on the string key. -/
+def decodeEntryBytesBounded {α : Type} (limits : BinaryLimits)
+    (valDec : List UInt8 → Except DecodeError (α × List UInt8))
+    (bs : List UInt8) : Except DecodeError ((String × α) × List UInt8) := do
+  let (k, r1) ← Scalar.decodeBinaryBytesBounded limits .string bs
+  let (v, r2) ← valDec r1
+  pure ((k, v), r2)
+
+/-- Decode a `JsonValRaw` from `bs` using structural recursion fuel. -/
+def decodeJsonValBinaryAux : Nat → List UInt8 → Except DecodeError (JsonValRaw × List UInt8)
+  | 0, _ => .error (.parseError "json" "unexpected nesting depth or end of input")
+  | _ + 1, 0 :: rest => .ok (.null, rest)
+  | _ + 1, 1 :: 0 :: rest => .ok (.bool false, rest)
+  | _ + 1, 1 :: 1 :: rest => .ok (.bool true, rest)
+  | _ + 1, 1 :: _ => .error (.parseError "bool" "expected byte 0 or 1")
+  | _ + 1, 2 :: rest => do
+    let (z, rest') ← decodeVarNat rest
+    pure (.int (decodeZigZag z), rest')
+  | _ + 1, 3 :: rest => do
+    let (len, rest1) ← decodeVarNat rest
+    let (cs, rest2) ← decodeCharsBinary len rest1
+    pure (.str (String.ofList cs), rest2)
+  | fuel + 1, 4 :: rest => do
+    let (len, rest1) ← decodeVarNat rest
+    let (items, rest2) ← decodeListBinary (decodeJsonValBinaryAux fuel) len rest1
+    pure (.arr items, rest2)
+  | fuel + 1, 5 :: rest => do
+    let (len, rest1) ← decodeVarNat rest
+    let (es, rest2) ← decodeListBinary (decodeEntryBytes (decodeJsonValBinaryAux fuel)) len rest1
+    pure (.obj es, rest2)
+  | _ + 1, _ => .error (.parseError "json" "invalid JsonVal tag byte")
+
+private theorem len_le_flatMap_of_mem {α β : Type} (f : α → List β) :
+    ∀ {xs : List α} {x : α}, x ∈ xs → (f x).length ≤ (xs.flatMap f).length
+  | [], _, h => by cases h
+  | y :: ys, x, h => by
+    simp only [List.flatMap_cons, List.length_append]
+    rcases List.mem_cons.mp h with rfl | hrest
+    · omega
+    · have := len_le_flatMap_of_mem f hrest; omega
+
+private theorem encodeJsonValList_eq_flatMap (xs : List JsonValRaw) :
+    encodeJsonValBinaryBytes.encodeJsonValList xs = xs.flatMap encodeJsonValBinaryBytes := by
+  induction xs with
+  | nil => rfl
+  | cons _ _ ih => simp [encodeJsonValBinaryBytes.encodeJsonValList, ih]
+
+private theorem encodeJsonValEntries_eq_flatMap (xs : List (String × JsonValRaw)) :
+    encodeJsonValBinaryBytes.encodeJsonValEntries xs =
+      xs.flatMap fun p ↦
+        Scalar.encodeBinaryBytes .string p.1 ++ encodeJsonValBinaryBytes p.2 := by
+  induction xs with
+  | nil => rfl
+  | cons _ _ ih => simp [encodeJsonValBinaryBytes.encodeJsonValEntries, ih, List.append_assoc]
+
+private theorem decodeJsonValBinaryAux_encode :
+    ∀ (v : JsonValRaw) (fuel : Nat) (rest : List UInt8),
+      (encodeJsonValBinaryBytes v).length ≤ fuel →
+      decodeJsonValBinaryAux fuel (encodeJsonValBinaryBytes v ++ rest) = .ok (v, rest)
+  | v, 0, _, h => by
+    cases v with
+    | bool b => cases b <;> simp [encodeJsonValBinaryBytes] at h
+    | _ => simp [encodeJsonValBinaryBytes] at h
+  | .null, _ + 1, _, _ => rfl
+  | .bool false, _ + 1, _, _ => rfl
+  | .bool true, _ + 1, _, _ => rfl
+  | .int n, _ + 1, rest, _ => by
+    simp [encodeJsonValBinaryBytes, decodeJsonValBinaryAux, bind, Except.bind, pure, Except.pure]
+  | .str s, _ + 1, rest, _ => by
+    simp [encodeJsonValBinaryBytes, decodeJsonValBinaryAux, List.append_assoc,
+      decodeCharsBinary_encodeCharsBinary, bind, Except.bind, pure, Except.pure]
+  | .arr items, fuel + 1, rest, h => by
+    have hitem : ∀ x ∈ items, (encodeJsonValBinaryBytes x).length ≤ fuel := by
+      intro x hx
+      have hsub : (encodeJsonValBinaryBytes x).length ≤
+          (encodeJsonValBinaryBytes.encodeJsonValList items).length := by
+        rw [encodeJsonValList_eq_flatMap]
+        exact len_le_flatMap_of_mem encodeJsonValBinaryBytes hx
+      simp only [encodeJsonValBinaryBytes, List.length_cons, List.length_append] at h
+      omega
+    have hdecList : ∀ (xs acc : List JsonValRaw) (suf : List UInt8),
+        (∀ x ∈ xs, x ∈ items ∧ (encodeJsonValBinaryBytes x).length ≤ fuel) →
+        decodeListBinaryAux (decodeJsonValBinaryAux fuel) xs.length
+          (encodeJsonValBinaryBytes.encodeJsonValList xs ++ suf) acc =
+          .ok (acc.reverse ++ xs, suf) := by
+      intro xs
+      induction xs with
+      | nil =>
+        intro acc suf _; simp [decodeListBinaryAux, encodeJsonValBinaryBytes.encodeJsonValList]
+      | cons x xs ih =>
+        intro acc suf hxs
+        have ⟨hxmem, hxlen⟩ := hxs x List.mem_cons_self
+        have hdec := decodeJsonValBinaryAux_encode x fuel
+          (encodeJsonValBinaryBytes.encodeJsonValList xs ++ suf) hxlen
+        simp only [List.length_cons, encodeJsonValBinaryBytes.encodeJsonValList, List.append_assoc,
+          decodeListBinaryAux, hdec, bind, Except.bind]
+        rw [ih (x :: acc) suf (fun y hy ↦ hxs y (List.mem_cons_of_mem _ hy))]
+        simp [List.reverse_cons, List.append_assoc]
+    simp only [encodeJsonValBinaryBytes, List.cons_append, List.append_assoc,
+      decodeJsonValBinaryAux, decodeVarNat_encodeVarNat, bind, Except.bind, pure, Except.pure,
+      decodeListBinary]
+    rw [hdecList items [] rest (fun x hx ↦ ⟨hx, hitem x hx⟩)]
+    simp
+  | .obj fields, fuel + 1, rest, h => by
+    have hent : ∀ p ∈ fields, (encodeJsonValBinaryBytes p.2).length ≤ fuel := by
+      intro p hp
+      have hsub : (encodeJsonValBinaryBytes p.2).length ≤
+          (encodeJsonValBinaryBytes.encodeJsonValEntries fields).length := by
+        rw [encodeJsonValEntries_eq_flatMap]
+        have h1 := len_le_flatMap_of_mem
+          (fun q : String × JsonValRaw ↦
+            Scalar.encodeBinaryBytes .string q.1 ++ encodeJsonValBinaryBytes q.2) hp
+        simp only [List.length_append] at h1
+        omega
+      simp only [encodeJsonValBinaryBytes, List.length_cons, List.length_append] at h
+      omega
+    have hdecEnt : ∀ (xs acc : List (String × JsonValRaw)) (suf : List UInt8),
+        (∀ p ∈ xs, p ∈ fields ∧ (encodeJsonValBinaryBytes p.2).length ≤ fuel) →
+        decodeListBinaryAux (decodeEntryBytes (decodeJsonValBinaryAux fuel)) xs.length
+          (encodeJsonValBinaryBytes.encodeJsonValEntries xs ++ suf) acc =
+          .ok (acc.reverse ++ xs, suf) := by
+      intro xs
+      induction xs with
+      | nil =>
+        intro acc suf _; simp [decodeListBinaryAux, encodeJsonValBinaryBytes.encodeJsonValEntries]
+      | cons p xs ih =>
+        rcases p with ⟨k, v⟩
+        intro acc suf hxs
+        have ⟨hpmem, hplen⟩ := hxs (k, v) List.mem_cons_self
+        have hv := decodeJsonValBinaryAux_encode v fuel
+          (encodeJsonValBinaryBytes.encodeJsonValEntries xs ++ suf) hplen
+        simp only [List.length_cons, encodeJsonValBinaryBytes.encodeJsonValEntries,
+          List.append_assoc, decodeListBinaryAux, decodeEntryBytes,
+          Scalar.decodeBinaryBytes_encodeBinaryBytes .string k, hv,
+          bind, Except.bind, pure, Except.pure]
+        rw [ih ((k, v) :: acc) suf (fun q hq ↦ hxs q (List.mem_cons_of_mem _ hq))]
+        simp [List.reverse_cons, List.append_assoc]
+    simp only [encodeJsonValBinaryBytes, List.cons_append, List.append_assoc,
+      decodeJsonValBinaryAux, decodeVarNat_encodeVarNat, bind, Except.bind, pure, Except.pure,
+      decodeListBinary]
+    rw [hdecEnt fields [] rest (fun p hp ↦ ⟨hp, hent p hp⟩)]
+    simp
+termination_by v _ _ _ => sizeOf v
+decreasing_by
+  · simp_wf
+    have h := List.sizeOf_lt_of_mem hxmem
+    omega
+  · simp_wf
+    have h := List.sizeOf_lt_of_mem hpmem
+    have hs : sizeOf (k, v) = 1 + sizeOf k + sizeOf v := Prod.mk.sizeOf_spec ..
+    omega
+
+/-- Bounded binary decoder for `JsonValRaw` enforcing `limits.maxDepth` and collection limits. -/
+def decodeJsonValBinaryBounded (limits : BinaryLimits) :
+    Nat → List UInt8 → Except DecodeError (JsonValRaw × List UInt8)
+  | 0, _ => .error (.parseError "json" "JsonVal exceeds maximum nesting depth")
+  | _ + 1, 0 :: rest => .ok (.null, rest)
+  | _ + 1, 1 :: 0 :: rest => .ok (.bool false, rest)
+  | _ + 1, 1 :: 1 :: rest => .ok (.bool true, rest)
+  | _ + 1, 1 :: _ => .error (.parseError "bool" "expected byte 0 or 1")
+  | _ + 1, 2 :: rest => do
+    let (z, rest') ← decodeVarNatBounded limits.maxVarintBytes rest
+    pure (.int (decodeZigZag z), rest')
+  | _ + 1, 3 :: rest => do
+    let (s, rest') ← Scalar.decodeBinaryBytesBounded limits .string rest
+    pure (.str s, rest')
+  | fuel + 1, 4 :: rest => do
+    let (len, rest1) ← decodeVarNatBounded limits.maxVarintBytes rest
+    if len > limits.maxCollectionLen then
+      .error (.parseError "array" "JsonVal array length exceeds limit")
+    else
+      let (items, rest2) ← decodeListBinary (decodeJsonValBinaryBounded limits fuel) len rest1
+      pure (.arr items, rest2)
+  | fuel + 1, 5 :: rest => do
+    let (len, rest1) ← decodeVarNatBounded limits.maxVarintBytes rest
+    if len > limits.maxCollectionLen then
+      .error (.parseError "dict" "JsonVal object length exceeds limit")
+    else
+      let (es, rest2) ← decodeListBinary
+        (decodeEntryBytesBounded limits (decodeJsonValBinaryBounded limits fuel)) len rest1
+      pure (.obj es, rest2)
+  | _ + 1, _ => .error (.parseError "json" "invalid JsonVal tag byte")
+
 mutual
   /-- Encode a value denoted by `s` to canonical bytes. -/
   def Schema.encodeBinaryBytes : (s : Schema) → s.Denote → List UInt8
@@ -378,10 +611,17 @@ mutual
     | .option inner, some v => 1 :: inner.encodeBinaryBytes v
     | .array elem, arr =>
       encodeVarNat arr.size ++ encodeListBinary elem.encodeBinaryBytes arr.toList
+    | .dict val, mp =>
+      encodeVarNat mp.entries.length ++
+        encodeListBinary (fun p ↦ Scalar.encodeBinaryBytes .string p.1 ++ val.encodeBinaryBytes p.2)
+          mp.entries
     | .record fields, v => fields.encodeRecordBinaryBytes v
     | .tagged vars, v =>
       let (idx, payload) := vars.taggedPayloadBinary v
       encodeVarNat idx ++ payload
+    | .dynamic _, v =>
+      let payload := encodeJsonValBinaryBytes v.val
+      encodeVarNat payload.length ++ payload
     | .named _ _ body, v => body.encodeBinaryBytes v
 
   /-- Encode a record payload sequentially without field-name overhead. -/
@@ -400,7 +640,8 @@ end
 
 mutual
   /-- Decode a value denoted by `s` from the front of `bs`, returning unconsumed bytes. -/
-  def Schema.decodeBinaryBytes : (s : Schema) → List UInt8 → Except DecodeError (s.Denote × List UInt8)
+  def Schema.decodeBinaryBytes :
+      (s : Schema) → List UInt8 → Except DecodeError (s.Denote × List UInt8)
     | .scalar s, bs => s.decodeBinaryBytes bs
     | .option _, 0 :: rest => .ok (none, rest)
     | .option inner, 1 :: rest => do
@@ -411,10 +652,28 @@ mutual
       let (len, rest1) ← decodeVarNat bs
       let (xs, rest2) ← decodeListBinary elem.decodeBinaryBytes len rest1
       pure (xs.toArray, rest2)
+    | .dict val, bs => do
+      let (len, rest1) ← decodeVarNat bs
+      let (es, rest2) ← decodeListBinary (decodeEntryBytes val.decodeBinaryBytes) len rest1
+      let mp ← jsonMapOfSorted? es
+      pure (mp, rest2)
     | .record fields, bs => fields.decodeRecordBinaryBytes bs
     | .tagged vars, bs => do
       let (idx, rest) ← decodeVarNat bs
       vars.decodeTaggedAtBinary idx rest
+    | .dynamic _, bs => do
+      let (len, rest1) ← decodeVarNat bs
+      if rest1.length < len then
+        .error (.parseError "json" "unexpected end of JsonVal payload")
+      else
+        let (raw, trailing) ← decodeJsonValBinaryAux len (rest1.take len)
+        if trailing.isEmpty then
+          if h : raw.isCanonical = true then
+            pure (⟨raw, h⟩, rest1.drop len)
+          else
+            .error (.parseError "json" "decoded JsonVal is not canonical")
+        else
+          .error (.parseError "json" "unexpected trailing bytes in JsonVal payload")
     | .named _ _ body, bs => body.decodeBinaryBytes bs
 
   /-- Decode a record payload sequentially from the front of `bs`. -/
@@ -454,11 +713,35 @@ mutual
         decodeVarNat_encodeVarNat, bind, Except.bind, pure, Except.pure, hlen]
       rw [decodeListBinary_encodeListBinary elem.encodeBinaryBytes elem.decodeBinaryBytes
         (fun x r ↦ elem.decodeBinaryBytes_encodeBinaryBytes x r) arr.toList rest]
+    | .dict val, mp, rest => by
+      simp only [Schema.encodeBinaryBytes, Schema.decodeBinaryBytes, List.append_assoc,
+        decodeVarNat_encodeVarNat, bind, Except.bind, pure, Except.pure]
+      rw [decodeListBinary_encodeListBinary
+        (fun p : String × val.Denote ↦
+          Scalar.encodeBinaryBytes .string p.1 ++ val.encodeBinaryBytes p.2)
+        (decodeEntryBytes val.decodeBinaryBytes)
+        (fun p r ↦ by
+          simp [decodeEntryBytes, List.append_assoc,
+            Scalar.decodeBinaryBytes_encodeBinaryBytes .string p.1,
+            val.decodeBinaryBytes_encodeBinaryBytes p.2, bind, Except.bind, pure, Except.pure])
+        mp.entries rest]
+      simp
     | .record fields, v, rest => fields.decodeRecordBinaryBytes_encodeRecordBinaryBytes v rest
     | .tagged vars, v, rest => by
       simp only [Schema.encodeBinaryBytes, Schema.decodeBinaryBytes, List.append_assoc,
         decodeVarNat_encodeVarNat, bind, Except.bind]
       exact vars.decodeTaggedAtBinary_taggedPayloadBinary v rest
+    | .dynamic _, v, rest => by
+      simp only [Schema.encodeBinaryBytes, Schema.decodeBinaryBytes, List.append_assoc,
+        decodeVarNat_encodeVarNat, bind, Except.bind, pure, Except.pure]
+      have hnot : ¬(encodeJsonValBinaryBytes v.val ++ rest).length <
+          (encodeJsonValBinaryBytes v.val).length := by
+        rw [List.length_append]; omega
+      rw [ite_eq_right hnot, List.take_left, List.drop_left]
+      have hdec := decodeJsonValBinaryAux_encode v.val (encodeJsonValBinaryBytes v.val).length []
+        (Nat.le_refl _)
+      simp only [List.append_nil] at hdec
+      simp [hdec, v.property]
     | .named _ _ body, v, rest => body.decodeBinaryBytes_encodeBinaryBytes v rest
 
   /-- Prefix round-trip soundness for `Entries.decodeRecordBinaryBytes`. -/
@@ -510,10 +793,34 @@ mutual
       else
         let (xs, rest2) ← decodeListBinary (elem.decodeBinaryBytesBounded limits) len rest1
         pure (xs.toArray, rest2)
+    | .dict val, bs => do
+      let (len, rest1) ← decodeVarNatBounded limits.maxVarintBytes bs
+      if len > limits.maxCollectionLen then
+        .error (.parseError "dict" "dict length exceeds limit")
+      else
+        let (es, rest2) ← decodeListBinary
+          (decodeEntryBytesBounded limits (val.decodeBinaryBytesBounded limits)) len rest1
+        let mp ← jsonMapOfSorted? es
+        pure (mp, rest2)
     | .record fields, bs => fields.decodeRecordBinaryBytesBounded limits bs
     | .tagged vars, bs => do
       let (idx, rest) ← decodeVarNatBounded limits.maxVarintBytes bs
       vars.decodeTaggedAtBinaryBounded limits idx rest
+    | .dynamic _, bs => do
+      let (len, rest1) ← decodeVarNatBounded limits.maxVarintBytes bs
+      if len > limits.maxBytesLen then
+        .error (.parseError "json" "JsonVal payload exceeds limit")
+      else if rest1.length < len then
+        .error (.parseError "json" "unexpected end of JsonVal payload")
+      else
+        let (raw, trailing) ← decodeJsonValBinaryBounded limits limits.maxDepth (rest1.take len)
+        if trailing.isEmpty then
+          if h : raw.isCanonical = true then
+            pure (⟨raw, h⟩, rest1.drop len)
+          else
+            .error (.parseError "json" "decoded JsonVal is not canonical")
+        else
+          .error (.parseError "json" "unexpected trailing bytes in JsonVal payload")
     | .named _ _ body, bs => body.decodeBinaryBytesBounded limits bs
 
   /-- Bounded decoder for record payloads. -/

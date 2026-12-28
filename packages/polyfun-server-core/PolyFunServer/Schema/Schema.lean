@@ -1,6 +1,8 @@
 module
 
 public import PolyFunServer.Schema.Scalar
+public import PolyFunServer.Schema.Map
+public import PolyFunServer.Schema.Recursive
 
 /-!
 # Closed `Type 0` wire schema universe
@@ -35,10 +37,14 @@ mutual
     | option (inner : Schema)
     /-- A variable-length array (`Array elem.Denote`). -/
     | array (elem : Schema)
+    /-- A canonical string-keyed map (`JsonMap val.Denote`). -/
+    | dict (val : Schema)
     /-- A named-field record (JSON object). -/
     | record (fields : Entries)
     /-- A tagged disjoint union (JSON `{"tag": ..., "value": ...}`). -/
     | tagged (variants : Entries)
+    /-- A recursive or dynamic JSON value (`JsonVal`) described by `recSchema`. -/
+    | dynamic (recSchema : RecSchema)
     /-- Transparent named wrapper for reusable component schemas. -/
     | named (name : String) (description : Option String := none) (inner : Schema)
     deriving Repr, DecidableEq
@@ -59,8 +65,10 @@ mutual
     | .scalar s       => s.Denote
     | .option inner   => Option inner.Denote
     | .array elem     => Array elem.Denote
+    | .dict val       => JsonMap val.Denote
     | .record fields  => fields.RecordDenote
     | .tagged vars    => vars.TaggedDenote
+    | .dynamic _      => JsonVal
     | .named _ _ body => body.Denote
 
   /-- Uniform 2-clause structural denotation of record entries into `Type 0`. -/
@@ -84,8 +92,12 @@ mutual
     | .array elem     =>
         haveI := elem.decEq
         inferInstanceAs (DecidableEq (Array elem.Denote))
+    | .dict val       =>
+        haveI := val.decEq
+        inferInstanceAs (DecidableEq (JsonMap val.Denote))
     | .record fields  => fields.recordDecEq
     | .tagged vars    => vars.taggedDecEq
+    | .dynamic _      => inferInstanceAs (DecidableEq JsonVal)
     | .named _ _ body => body.decEq
 
   /-- Computable decidable equality on `es.RecordDenote`. -/
@@ -123,8 +135,10 @@ def Schema.canBeNull : Schema → Bool
   | .scalar _       => false
   | .option _       => true
   | .array _        => false
+  | .dict _         => false
   | .record _       => false
   | .tagged _       => false
+  | .dynamic _      => true
   | .named _ _ body => body.canBeNull
 
 mutual
@@ -135,7 +149,9 @@ mutual
     | .scalar _       => true
     | .option inner   => inner.WF
     | .array elem     => elem.WF
+    | .dict val       => val.WF
     | .record es | .tagged es => decide (es.names.Pairwise (· ≠ ·)) && es.WF
+    | .dynamic _      => true
     | .named _ _ body => body.WF
 
   /-- Decidable well-formedness check for an entry spine. -/
