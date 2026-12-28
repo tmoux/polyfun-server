@@ -26,6 +26,16 @@ path = "../polyfun-server-core"
 name = "polyfun-server-api"
 path = "../polyfun-server-api"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
+[[require]]
+name = "plausible"
+git = "https://github.com/leanprover-community/plausible"
+rev = "a8bf4891aaf66ddc65658bd750547a9bf92d24e9"
+
 [[lean_lib]]
 name = "PolyFunServer.Http"
 roots = ["PolyFunServer.Http"]

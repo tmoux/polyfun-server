@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Http
 
 /-!
@@ -9,28 +10,47 @@ extraction (IPv4, IPv6, port stripping, spoofed-header rejection, `maxHops`), pl
 compression hook (multi-header `Accept-Encoding`, duplicate `q=0`, `no-transform`,
 `Content-Length` stripping), structured logging with `X-Request-Id` and exception logging,
 `ServerMetrics`, `withServerConcurrencyCap`, `withBoundedRequestTimeout`, and
-`withRequestTimeout`.
+`withRequestTimeout` using deterministic `IO.Promise` latches instead of sleeps.
 -/
 
 namespace PolyFunServer.HttpTest
 
-open PFunctor PolyFunServer.Api PolyFunServer.Http
+open LSpec PFunctor PolyFunServer.Api PolyFunServer.Http
 
 /-- Assert equality in `IO` tests with a descriptive error message. -/
-private def checkEq {α : Type} [BEq α] [Repr α] (label : String) (actual expected : α) :
-    IO Unit := do
+def checkEq {α : Type} [BEq α] [Repr α] (label : String) (actual expected : α) : IO Unit := do
   if actual != expected then
     throw (IO.userError s!"[{label}] expected {repr expected}, got {repr actual}")
+
+/-- Poll `cond` using a 1ms libuv timer until it holds or `maxPolls` attempts elapse. -/
+def waitUntil (label : String) (cond : IO Bool) (maxPolls : Nat := 2000) : IO Unit := do
+  for _ in [0:maxPolls] do
+    if ← cond then return ()
+    let timer ← Std.Internal.UV.Timer.mk 1 false
+    try
+      let prom ← timer.next
+      let _ ← IO.wait prom.result?
+    finally
+      try timer.stop catch _ => pure ()
+  throw (IO.userError s!"[{label}] condition did not become true within {maxPolls} polls")
+
+private def ioCase (label : String) (act : IO Unit) : Spec :=
+  it label do
+    match ← liftM (m := IO) act.toBaseIO with
+    | .ok () => pure ()
+    | .error err => fail (toString err)
 
 private def testCompressor : ResponseCompressor where
   encoding := "fakezip"
   minBytes := 4
   compress bs := if bs.size ≥ 4 then some (ByteArray.mk #[0xF0, 0x9F]) else none
 
-private def echoHandler : Handler IO (HttpWire HttpBody) :=
+private def makeEchoHandler (slowGate? : Option (IO.Promise Unit) := none) :
+    Handler IO (HttpWire HttpBody) :=
   ⟨fun req ↦ do
     if req.path == ["slow"] then
-      IO.sleep 250
+      if let some gate := slowGate? then
+        let _ ← IO.wait gate.result?
       pure ⟨.ok, [], .raw "text/plain" "slow-done".toUTF8⟩
     else if req.path == ["fail"] then
       throw (IO.userError "boom")
@@ -39,25 +59,18 @@ private def echoHandler : Handler IO (HttpWire HttpBody) :=
       pure ⟨.ok, [("x-frame-options", "SAMEORIGIN"), ("content-length", "22")],
         .raw "text/plain" s!"ip={ip};body=0123456789".toUTF8⟩⟩
 
-private def runCorsTests : IO Unit := do
-  let corsCfg : CorsConfig :=
-    { allowedOrigins := ["https://app.example"]
-      allowCredentials := true
-      allowedMethods := [.get, .post]
-      allowedHeaders := ["content-type", "authorization"]
-      exposedHeaders := ["x-request-id"]
-      maxAgeSeconds := some 600 }
-  let corsCalls ← IO.mkRef 0
-  let countedEcho : Handler IO (HttpWire HttpBody) :=
-    ⟨fun req ↦ do
-      corsCalls.modify (· + 1)
-      echoHandler req⟩
-  let corsH := (corsMiddleware corsCfg).apply countedEcho
-  let preflightReq : HttpRequest HttpBody :=
-    ⟨.options, ["items"], [],
-      [("origin", "https://app.example"), ("access-control-request-method", "POST")],
-      .empty, none⟩
-  let pfResp ← corsH preflightReq
+private def testCorsCfg : CorsConfig :=
+  { allowedOrigins := ["https://app.example"]
+    allowCredentials := true
+    allowedMethods := [.get, .post]
+    allowedHeaders := ["content-type", "authorization"]
+    exposedHeaders := ["x-request-id"]
+    maxAgeSeconds := some 600 }
+
+private def verifyCorsPreflight (corsH : Handler IO (HttpWire HttpBody))
+    (corsCalls : IO.Ref Nat) : IO Unit := do
+  let pfResp ← corsH ⟨.options, ["items"], [],
+    [("origin", "https://app.example"), ("access-control-request-method", "POST")], .empty, none⟩
   checkEq "CORS preflight status" pfResp.status.toCode 204
   checkEq "CORS preflight ACAO" (lookupHeader pfResp.headers "access-control-allow-origin")
     (some "https://app.example")
@@ -66,32 +79,32 @@ private def runCorsTests : IO Unit := do
   checkEq "CORS preflight max-age"
     (lookupHeader pfResp.headers "access-control-max-age") (some "600")
   checkEq "CORS preflight short-circuits handler" (← corsCalls.get) 0
-  let badPfResp ← corsH
-    ⟨.options, ["items"], [],
-      [("origin", "https://evil.example"), ("access-control-request-method", "POST")],
-      .empty, none⟩
+  let varyExpected := some "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+  let badPfResp ← corsH ⟨.options, ["items"], [],
+    [("origin", "https://evil.example"), ("access-control-request-method", "POST")], .empty, none⟩
   checkEq "CORS disallowed preflight status" badPfResp.status.toCode 403
-  checkEq "CORS disallowed preflight Vary" (lookupHeader badPfResp.headers "vary")
-    (some "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
-  let dupOriginResp ← corsH
-    ⟨.options, ["items"], [],
-      [("origin", "https://app.example"), ("origin", "https://evil.example"),
-       ("access-control-request-method", "POST")],
-      .empty, none⟩
+  checkEq "CORS disallowed preflight Vary" (lookupHeader badPfResp.headers "vary") varyExpected
+  let dupOriginResp ← corsH ⟨.options, ["items"], [],
+    [("origin", "https://app.example"), ("origin", "https://evil.example"),
+     ("access-control-request-method", "POST")], .empty, none⟩
   checkEq "CORS duplicate Origin preflight rejected" dupOriginResp.status.toCode 403
-  let badMethodResp ← corsH
-    ⟨.options, ["items"], [],
-      [("origin", "https://app.example"), ("access-control-request-method", "DELETE")],
-      .empty, none⟩
+  let badMethodResp ← corsH ⟨.options, ["items"], [],
+    [("origin", "https://app.example"), ("access-control-request-method", "DELETE")],
+    .empty, none⟩
   checkEq "CORS disallowed method preflight rejected" badMethodResp.status.toCode 403
-  checkEq "CORS disallowed preflight Vary" (lookupHeader badMethodResp.headers "vary")
-    (some "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
-  let dupMethodResp ← corsH
-    ⟨.options, ["items"], [],
-      [("origin", "https://app.example"), ("access-control-request-method", "GET"),
-       ("access-control-request-method", "DELETE")],
-      .empty, none⟩
+  checkEq "CORS disallowed method Vary" (lookupHeader badMethodResp.headers "vary") varyExpected
+  let dupMethodResp ← corsH ⟨.options, ["items"], [],
+    [("origin", "https://app.example"), ("access-control-request-method", "GET"),
+     ("access-control-request-method", "DELETE")], .empty, none⟩
   checkEq "CORS duplicate method preflight rejected" dupMethodResp.status.toCode 403
+
+private def verifyCorsNormal : IO Unit := do
+  let echoH := makeEchoHandler
+  let corsCalls ← IO.mkRef 0
+  let countedEcho : Handler IO (HttpWire HttpBody) :=
+    ⟨fun req ↦ do corsCalls.modify (· + 1); echoH req⟩
+  let corsH := (corsMiddleware testCorsCfg).apply countedEcho
+  verifyCorsPreflight corsH corsCalls
   let starCredCfg : CorsConfig := { allowedOrigins := ["*"], allowCredentials := true }
   checkEq "CORS wildcard + credentials rejected (named origin)"
     (starCredCfg.resolveOrigin "https://any.example") none
@@ -107,10 +120,11 @@ private def runCorsTests : IO Unit := do
   checkEq "CORS missing Origin still emits Vary" (lookupHeader noOrigResp.headers "vary")
     (some "Origin")
 
-private def runSecurityAndProxyTests : IO Unit := do
+private def verifySecurityAndProxy : IO Unit := do
+  let echoH := makeEchoHandler
   let secH := (securityHeadersMiddleware
     { hsts := some "max-age=31536000", contentSecurityPolicy := some "default-src 'none'" }).apply
-    echoHandler
+    echoH
   let secResp ← secH ⟨.get, [], [], [], .empty, none⟩
   checkEq "nosniff added" (lookupHeader secResp.headers "x-content-type-options") (some "nosniff")
   checkEq "existing x-frame-options preserved" (lookupHeader secResp.headers "x-frame-options")
@@ -123,19 +137,16 @@ private def runSecurityAndProxyTests : IO Unit := do
     (some "max-age=31536000")
   let proxyCfg : TrustedProxyConfig :=
     { trustedProxies := ["10.0.0.1", "10.0.0.2", "2001:0DB8::0001"] }
-  let proxyH := (trustedProxyMiddleware proxyCfg).apply echoHandler
+  let proxyH := (trustedProxyMiddleware proxyCfg).apply echoH
   let trustedReq : HttpRequest HttpBody :=
     ⟨.get, [], [],
       [("x-forwarded-for", "9.9.9.9, 203.0.113.7:51234, [2001:db8::1]:8080"),
-       ("x-forwarded-for", "10.0.0.2:443")],
-      .empty, some "10.0.0.1:44321"⟩
-  let trustedResp ← proxyH trustedReq
-  checkEq "trusted proxy selects rightmost untrusted IP" trustedResp.body
+       ("x-forwarded-for", "10.0.0.2:443")], .empty, some "10.0.0.1:44321"⟩
+  checkEq "trusted proxy selects rightmost untrusted IP" (← proxyH trustedReq).body
     (.raw "text/plain" "ip=203.0.113.7;body=0123456789".toUTF8)
   let untrustedReq : HttpRequest HttpBody :=
     ⟨.get, [], [], [("x-forwarded-for", "1.2.3.4")], .empty, some "198.51.100.5:12345"⟩
-  let untrustedResp ← proxyH untrustedReq
-  checkEq "untrusted peer ignores XFF" untrustedResp.body
+  checkEq "untrusted peer ignores XFF" (← proxyH untrustedReq).body
     (.raw "text/plain" "ip=198.51.100.5;body=0123456789".toUTF8)
   checkEq "stripAddressPort rejects malformed suffixes" (stripAddressPort "[::1]junk") none
   checkEq "stripAddressPort rejects non-digit port" (stripAddressPort "127.0.0.1:abc") none
@@ -145,8 +156,9 @@ private def runSecurityAndProxyTests : IO Unit := do
   checkEq "stripAddressPort canonicalizes IPv6" (stripAddressPort "[2001:0DB8::0001]:443")
     (some "2001:db8::1")
 
-private def runCompressionTests : IO Unit := do
-  let compH := (compressionMiddleware testCompressor).apply echoHandler
+private def verifyCompression : IO Unit := do
+  let echoH := makeEchoHandler
+  let compH := (compressionMiddleware testCompressor).apply echoH
   let compResp ← compH
     ⟨.get, [], [], [("accept-encoding", "gzip"), ("accept-encoding", "fakezip;q=0.5")],
       .empty, none⟩
@@ -155,8 +167,7 @@ private def runCompressionTests : IO Unit := do
   checkEq "compressed vary" (lookupHeader compResp.headers "vary") (some "Accept-Encoding")
   checkEq "compressed strips Content-Length" (lookupHeader compResp.headers "content-length") none
   checkEq "compressed body" compResp.body (.raw "text/plain" (ByteArray.mk #[0xF0, 0x9F]))
-  let headCompResp ← compH
-    ⟨.head, [], [], [("accept-encoding", "fakezip")], .empty, none⟩
+  let headCompResp ← compH ⟨.head, [], [], [("accept-encoding", "fakezip")], .empty, none⟩
   checkEq "HEAD skips compression" (lookupHeader headCompResp.headers "content-encoding") none
   let etagResp := compressResponse testCompressor true
     ⟨.ok, [("etag", "\"abc\"")], .raw "text/plain" "0123456789".toUTF8⟩
@@ -176,14 +187,14 @@ private def runCompressionTests : IO Unit := do
   checkEq "malformed explicit q blocks wildcard fallback"
     (acceptsEncoding ["fakezip;q=bad, *;q=1"] "fakezip") false
   let noTransResp := compressResponse testCompressor true
-    ⟨.ok, [("cache-control", "public, no-transform")],
-      .raw "text/plain" "0123456789".toUTF8⟩
+    ⟨.ok, [("cache-control", "public, no-transform")], .raw "text/plain" "0123456789".toUTF8⟩
   checkEq "no-transform skips compression" (lookupHeader noTransResp.headers "content-encoding")
     none
 
-private def runLoggingAndMetricsTests : IO Unit := do
+private def verifyLoggingAndMetrics : IO Unit := do
+  let echoH := makeEchoHandler
   let logs ← IO.mkRef ([] : List RequestLogEvent)
-  let logH ← withRequestLogging echoHandler fun ev ↦ logs.modify (ev :: ·)
+  let logH ← withRequestLogging echoH fun ev ↦ logs.modify (ev :: ·)
   let lr1 ← logH ⟨.get, ["a"], [], [("x-request-id", "trace-42")], .empty, some "127.0.0.1:99"⟩
   checkEq "valid X-Request-Id echoed" (lookupHeader lr1.headers "x-request-id") (some "trace-42")
   let lr2 ← logH ⟨.get, ["b"], [], [("x-request-id", "bad id\r\n")], .empty, none⟩
@@ -199,7 +210,7 @@ private def runLoggingAndMetricsTests : IO Unit := do
   checkEq "withRequestLogTrace preserves status" trResp.status.toCode 200
   checkEq "withRequestLogTrace emits 1 event" trLog.length 1
   let metrics ← ServerMetrics.new
-  let metH := withMetrics metrics echoHandler
+  let metH := withMetrics metrics echoH
   let _ ← metH ⟨.get, [], [], [], .empty, none⟩
   let _ ← try let _ ← metH ⟨.get, ["fail"], [], [], .empty, none⟩; pure () catch _ => pure ()
   let snap ← metrics.snapshot
@@ -208,7 +219,7 @@ private def runLoggingAndMetricsTests : IO Unit := do
   checkEq "metrics status5xx" snap.status5xx 1
   checkEq "metrics inFlight" snap.inFlight 0
 
-private def runAdmissionAndTimeoutTests : IO Unit := do
+private def verifyAdmissionCap : IO Unit := do
   let entered ← IO.Promise.new (α := Unit)
   let release ← IO.Promise.new (α := Unit)
   let gatedH : Handler IO (HttpWire HttpBody) :=
@@ -218,47 +229,56 @@ private def runAdmissionAndTimeoutTests : IO Unit := do
       pure ⟨.ok, [], .empty⟩⟩
   let capH ← withServerConcurrencyCap 1 2 gatedH
   let t1 ← IO.asTask (capH ⟨.get, [], [], [], .empty, none⟩)
-  let _ ← IO.wait entered.result?
-  let busyResp ← capH ⟨.get, [], [], [], .empty, none⟩
-  checkEq "concurrency cap 503" busyResp.status.toCode 503
-  checkEq "concurrency cap Retry-After" (lookupHeader busyResp.headers "retry-after") (some "2")
+  try
+    let _ ← IO.wait entered.result?
+    let busyResp ← capH ⟨.get, [], [], [], .empty, none⟩
+    checkEq "concurrency cap 503" busyResp.status.toCode 503
+    checkEq "concurrency cap Retry-After" (lookupHeader busyResp.headers "retry-after") (some "2")
+  catch err =>
+    release.resolve ()
+    let _ ← IO.wait t1
+    throw err
   release.resolve ()
   match ← IO.wait t1 with
   | .ok resp => checkEq "first request completed" resp.status.toCode 200
   | .error e => throw e
+
+private def verifyTimeouts : IO Unit := do
   let zeroCalls ← IO.mkRef 0
   let zeroH : Handler IO (HttpWire HttpBody) :=
-    ⟨fun _ ↦ do
-      zeroCalls.modify (· + 1)
-      pure ⟨.ok, [], .empty⟩⟩
+    ⟨fun _ ↦ do zeroCalls.modify (· + 1); pure ⟨.ok, [], .empty⟩⟩
   let zeroToResp ← (withRequestTimeout 0 zeroH) ⟨.get, [], [], [], .empty, none⟩
   checkEq "timeoutMs=0 returns 504" zeroToResp.status.toCode 504
   checkEq "timeoutMs=0 does not invoke handler" (← zeroCalls.get) 0
   let bigToResp ← (withRequestTimeout (2 ^ 32) zeroH) ⟨.get, [], [], [], .empty, none⟩
   checkEq "timeoutMs=2^32 does not wrap to 0ms" bigToResp.status.toCode 200
-  let toH := withRequestTimeout 40 echoHandler
+  let gate1 ← IO.Promise.new (α := Unit)
+  let toH := withRequestTimeout 40 (makeEchoHandler (some gate1))
   checkEq "fast request 200" (← toH ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
-  checkEq "slow request 504" (← toH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
-  let boundedH ← withBoundedRequestTimeout 1 40 3 echoHandler
-  checkEq "bounded slow request 504"
-    (← boundedH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
-  checkEq "timed-out thread still holds concurrency slot (503)"
-    (← boundedH ⟨.get, [], [], [], .empty, none⟩).status.toCode 503
-  IO.sleep 260
-  checkEq "slot released after timed-out handler finishes"
-    (← boundedH ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
+  try checkEq "slow request 504" (← toH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
+  finally gate1.resolve ()
+  let gate2 ← IO.Promise.new (α := Unit)
+  let boundedH ← withBoundedRequestTimeout 1 40 3 (makeEchoHandler (some gate2))
+  try
+    checkEq "bounded slow request 504"
+      (← boundedH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
+    checkEq "timed-out thread still holds concurrency slot (503)"
+      (← boundedH ⟨.get, [], [], [], .empty, none⟩).status.toCode 503
+  finally gate2.resolve ()
+  waitUntil "timed-out slot released" do
+    pure ((← boundedH ⟨.get, [], [], [], .empty, none⟩).status.toCode == 200)
 
-private def runLiveMiddlewareTest : IO Unit := do
+private def verifyLiveMiddleware : IO Unit := do
+  let echoH := makeEchoHandler
   let corsCfg : CorsConfig := { allowedOrigins := ["https://app.example"] }
   let liveHandler :=
-    (securityHeadersMiddleware {}).apply ((corsMiddleware corsCfg).apply echoHandler)
+    (securityHeadersMiddleware {}).apply ((corsMiddleware corsCfg).apply echoH)
   withServer ServerConfig.loopbackEphemeral liveHandler fun srv ↦ do
     let some localAddr := srv.localAddr
       | throw (IO.userError "expected bound localAddr")
-    let cCfg := ClientConfig.loopback localAddr.port
     let liveReq : HttpRequest HttpBody :=
       ⟨.get, [], [], [("origin", "https://app.example")], .empty, none⟩
-    match ← sendHttpRequest cCfg liveReq with
+    match ← sendHttpRequest (ClientConfig.loopback localAddr.port) liveReq with
     | .ok r =>
       checkEq "live middleware 200" r.status.toCode 200
       checkEq "live CORS header" (lookupHeader r.headers "access-control-allow-origin")
@@ -267,14 +287,15 @@ private def runLiveMiddlewareTest : IO Unit := do
         (some "nosniff")
     | .error e => throw (IO.userError s!"live middleware error: {e}")
 
-/-- Run all middleware and observability tests. -/
-def runMiddlewareTests : IO Unit := do
-  runCorsTests
-  runSecurityAndProxyTests
-  runCompressionTests
-  runLoggingAndMetricsTests
-  runAdmissionAndTimeoutTests
-  runLiveMiddlewareTest
-  IO.println "PolyFunServer.Http middleware & observability tests passed!"
+/-- `LSpec` test suite for HTTP middleware and observability. -/
+def middlewareSpec : Spec :=
+  describe "Middleware and Observability" do
+    ioCase "handles CORS preflight, credential safety, and Vary" verifyCorsNormal
+    ioCase "applies security headers and trusted-proxy IP extraction" verifySecurityAndProxy
+    ioCase "compresses eligible responses and respects q=0 and no-transform" verifyCompression
+    ioCase "records structured logs, trace logs, and metrics" verifyLoggingAndMetrics
+    ioCase "enforces server concurrency cap with 503 and Retry-After" verifyAdmissionCap
+    ioCase "enforces request timeouts and releases bounded slots cleanly" verifyTimeouts
+    ioCase "composes CORS and security headers over live TCP" verifyLiveMiddleware
 
 end PolyFunServer.HttpTest

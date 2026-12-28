@@ -40,6 +40,16 @@ name = "biscuit"
 git = "https://github.com/tmoux/biscuit-lean"
 rev = "745d254fda1fb65e52b7a13f36a6338598adac2e"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
+[[require]]
+name = "plausible"
+git = "https://github.com/leanprover-community/plausible"
+rev = "a8bf4891aaf66ddc65658bd750547a9bf92d24e9"
+
 [[lean_lib]]
 name = "PolyFunServer.Biscuit"
 roots = ["PolyFunServer.Biscuit"]
@@ -53,6 +63,10 @@ globs = [
 name = "PolyFunServer.Biscuit.Http"
 roots = ["PolyFunServer.Biscuit.Http"]
 globs = ["PolyFunServer.Biscuit.Http"]
+
+[[lean_lib]]
+name = "PolyFunServer.BiscuitTest"
+globs = ["PolyFunServer.BiscuitTest.+"]
 
 [[lean_exe]]
 name = "biscuit_adapter_test"

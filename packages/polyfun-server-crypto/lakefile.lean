@@ -52,6 +52,10 @@ package «polyfun-server-crypto» where
 
 require «polyfun-server-schema» from "../polyfun-server-schema"
 require «polyfun-server-seal» from "../polyfun-server-seal"
+require LSpec from git
+  "https://github.com/argumentcomputer/LSpec" @ "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+require plausible from git
+  "https://github.com/leanprover-community/plausible" @ "a8bf4891aaf66ddc65658bd750547a9bf92d24e9"
 
 target polyfun_crypto_ffi.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "polyfun_crypto.o"
@@ -70,6 +74,9 @@ extern_lib libpolyfun_crypto pkg := do
 lean_lib «PolyFunServer.Crypto» where
   roots := #[`PolyFunServer.Crypto]
   globs := #[.one `PolyFunServer.Crypto, .submodules `PolyFunServer.Crypto]
+
+lean_lib «PolyFunServer.CryptoTest» where
+  globs := #[.submodules `PolyFunServer.CryptoTest]
 
 lean_exe «crypto_test» where
   root := `PolyFunServer.CryptoTest.Main

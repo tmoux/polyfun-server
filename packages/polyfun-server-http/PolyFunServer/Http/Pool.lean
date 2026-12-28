@@ -32,6 +32,8 @@ structure PoolConfig where
   maxInFlight : Option Nat := none
   /-- Optional timeout in milliseconds while waiting for an in-flight slot (`none` = wait). -/
   acquireTimeoutMs : Option Nat := some 5000
+  /-- Monotonic millisecond clock for idle expiration (defaults to `IO.monoMsNow`). -/
+  clockMs : IO Nat := IO.monoMsNow
 
 private structure PooledConn (t : Type) where
   conn : t
@@ -76,6 +78,10 @@ def new {t : Type} (config : PoolConfig)
     (dial : Option Nat → Async (Except TransportError t)) : IO (TransportPool t) := do
   let st ← Std.Mutex.new ({} : PoolState t)
   pure ⟨config, dial, st⟩
+
+/-- Current number of callers waiting for an in-flight pool slot. -/
+def waiterCount {t : Type} (pool : TransportPool t) : IO Nat :=
+  pool.state.atomically do pure (← get).waiters.size
 
 /-- Close all idle connections in the pool, mark it closed, and wake blocked slot waiters. -/
 def close {t : Type} [Std.Http.Transport t] (pool : TransportPool t) : IO Unit := do
@@ -179,12 +185,12 @@ private def partitionIdle {t : Type} (entries : Array (PooledConn t)) (now timeo
 
 /-- Pop the freshest non-expired idle connection, returning expired ones to close outside lock. -/
 private def acquireIdle {t : Type} (pool : TransportPool t) :
-    IO (Option t × Array (PooledConn t) × Bool) :=
+    IO (Option t × Array (PooledConn t) × Bool) := do
+  let now ← pool.config.clockMs
   pool.state.atomically do
     let st ← get
     if st.closed then pure (none, #[], true)
     else
-      let now ← liftM IO.monoMsNow
       let (fresh, expired) := partitionIdle st.idle now pool.config.idleTimeoutMs
       match fresh.back? with
       | none =>
@@ -197,11 +203,11 @@ private def acquireIdle {t : Type} (pool : TransportPool t) :
 /-- Evict expired idle sockets before checking `maxIdle`, then retain `conn` if space remains. -/
 private def releaseSocket {t : Type} [Std.Http.Transport t] (pool : TransportPool t) (conn : t) :
     IO Unit := do
+  let now ← try pool.config.clockMs catch err => closeQuiet conn; throw err
   let (keep, expired) ← pool.state.atomically do
     let st ← get
     if st.closed then pure (false, #[])
     else
-      let now ← liftM IO.monoMsNow
       let (fresh, expired) := partitionIdle st.idle now pool.config.idleTimeoutMs
       if fresh.size ≥ pool.config.maxIdle then
         set { st with idle := fresh }
@@ -298,6 +304,9 @@ def new (config : PoolConfig) : IO HttpPool :=
 /-- Bracket an `IO` computation with a TCP `HttpPool`, closing all pooled sockets on exit. -/
 def withPool {α : Type} (config : PoolConfig) (f : HttpPool → IO α) : IO α :=
   TransportPool.withPool config (fun t ↦ connectTarget config.client t) f
+
+/-- Current number of callers waiting for an in-flight pool slot. -/
+def waiterCount (pool : HttpPool) : IO Nat := TransportPool.waiterCount pool
 
 /-- Close all idle sockets in `pool`, mark it closed, and wake blocked waiters. -/
 def close (pool : HttpPool) : IO Unit := TransportPool.close pool

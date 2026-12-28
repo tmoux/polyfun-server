@@ -35,6 +35,8 @@ require «polyfun-server-schema» from "../polyfun-server-schema"
 require «polyfun-server-core» from "../polyfun-server-core"
 require «polyfun-server-api» from "../polyfun-server-api"
 require «polyfun-server-http» from "../polyfun-server-http"
+require LSpec from git
+  "https://github.com/argumentcomputer/LSpec" @ "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
 
 target polyfun_tls_ffi.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "polyfun_tls.o"
