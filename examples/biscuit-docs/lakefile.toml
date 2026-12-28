@@ -1,0 +1,75 @@
+name = "biscuit-docs"
+defaultTargets = ["BiscuitDocs", "docshare_server", "docshare_cli"]
+packagesDir = "../../.lake/packages"
+buildDir = "../../.lake/build"
+testDriver = "biscuit_docs_test"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["BiscuitDocs"]
+moreLinkArgs = ["-lsodium", "-lcrypto"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "polyfun-server-core"
+path = "../../packages/polyfun-server-core"
+
+[[require]]
+name = "polyfun-server-seal"
+path = "../../packages/polyfun-server-seal"
+
+[[require]]
+name = "polyfun-server-api"
+path = "../../packages/polyfun-server-api"
+
+[[require]]
+name = "polyfun-server-http"
+path = "../../packages/polyfun-server-http"
+
+[[require]]
+name = "polyfun-server-auth"
+path = "../../packages/polyfun-server-auth"
+
+[[require]]
+name = "polyfun-server-throttle"
+path = "../../packages/polyfun-server-throttle"
+
+[[require]]
+name = "polyfun-server-biscuit"
+path = "../../packages/polyfun-server-biscuit"
+
+[[require]]
+name = "leansqlite"
+git = "https://github.com/leanprover/leansqlite"
+rev = "v4.37.0"
+
+[[lean_lib]]
+name = "BiscuitDocs"
+roots = ["BiscuitDocs"]
+globs = [
+  "BiscuitDocs",
+  "BiscuitDocs.Model",
+  "BiscuitDocs.Keys",
+  "BiscuitDocs.Api",
+  "BiscuitDocs.Proofs",
+  "BiscuitDocs.Store",
+  "BiscuitDocs.Server",
+  "BiscuitDocs.Client",
+]
+
+[[lean_exe]]
+name = "docshare_server"
+root = "BiscuitDocs.ServerMain"
+
+[[lean_exe]]
+name = "docshare_cli"
+root = "BiscuitDocs.CliMain"
+
+[[lean_exe]]
+name = "biscuit_docs_test"
+root = "BiscuitDocsTest.Main"

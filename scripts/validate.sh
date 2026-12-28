@@ -103,4 +103,20 @@ echo "==> Building, testing, and linting examples (polyfun-server-examples)"
   lake lint
 )
 
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsodium libcrypto; then
+  echo "==> Building, testing, and linting examples/biscuit-docs"
+  (
+    cd "$REPO_ROOT/examples/biscuit-docs"
+    lake build
+    lake test
+    lake lint
+  )
+elif command -v nix >/dev/null 2>&1; then
+  echo "==> Building, testing, and linting examples/biscuit-docs (via nix develop)"
+  nix develop "$REPO_ROOT" --command bash -c \
+    'cd "$1/examples/biscuit-docs" && lake build && lake test && lake lint' _ "$REPO_ROOT"
+else
+  echo "WARNING: skipping examples/biscuit-docs (neither libsodium/libcrypto nor nix found)." >&2
+fi
+
 echo "==> All checks passed."

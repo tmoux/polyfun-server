@@ -16,6 +16,7 @@ polyfun-server-core
 ├── polyfun-server-tls           (depends on core, api, http + OpenSSL)
 ├── polyfun-server-biscuit       (depends on core, seal, auth + biscuit-lean + libsodium/libcrypto)
 └── examples/                    (depends on core, seal, api, http, auth, throttle + leansqlite)
+    └── biscuit-docs/            (also depends on polyfun-server-biscuit + libsodium/libcrypto)
 ```
 
 ## Packages
@@ -168,6 +169,19 @@ polyfun-server-core
     state-tracked `SessionHandle` client over `HttpPool`, kernel-verified
     protocol proofs (`PasswordManager.Proofs`), CLI client, and live TCP + SQLite
     integration tests (including zero-downtime key rotation and pruning).
+- `examples/biscuit-docs/` (`biscuit-docs` — `BiscuitDocs`, `docshare_server`,
+  `docshare_cli`, `biscuit_docs_test`):
+  - Complete zero-trust document workspace demonstrating **Eclipse Biscuit**
+    tokens end-to-end: root-signed Ed25519 Biscuit sessions (`BiscuitKeyRing`
+    with `rootKeyId` rotation and pruning), offline client-side Datalog
+    attenuation (read-only, single-document, time-bounded, custom checks) and
+    sealing using only the public key fetched from `GET /auth/public-keys`,
+    delegated `.spawn` child tokens with immediate cascading revocation on
+    `.borrow` calls, a split-key public-key-only verifier microservice
+    (`--verifier-only`, proven `docsVerifierApi_allBorrow`), compiled
+    prefix-trie routing, ownership-refined `OwnedDoc` / `OwnedDocList`,
+    persistent SQLite storage (`leansqlite`), and live TCP integration tests.
+    See [examples/biscuit-docs/README.md](examples/biscuit-docs/README.md).
 
 ## Security & Trust Boundaries
 
