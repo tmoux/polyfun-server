@@ -14,6 +14,7 @@ namespace PolyFunServer.SchemaTest.CodecRoundtrip
 
 open Lean
 open PolyFunServer.Schema
+open scoped PolyFunServer.Schema.ExceptSchema
 
 private def expectOk {α : Type} [BEq α] : Except DecodeError α → α → Bool
   | .ok a, b    => a == b

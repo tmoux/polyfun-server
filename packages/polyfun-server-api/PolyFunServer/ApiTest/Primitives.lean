@@ -12,7 +12,7 @@ Exercises:
   kernel-verified `decodeFormUrlEncoded_encodeFormUrlEncoded`).
 * `MultipartBody` (`MultipartForm` empty, single, multi-part binary + filenames + content-type,
   boundary collision avoidance, quoted boundary extraction, malformed errors).
-* `parseAccept`, `negotiateMediaType`, `JsonOrText`, and `CustomResponse`.
+* `parseAccept`, `negotiateMediaType`, and `JsonOrText`.
 * End-to-end `api_lawful`, `WellFormedAt`, and `httpClient_apply_httpServer` round-trips.
 -/
 
@@ -141,12 +141,9 @@ abbrev uploadEp : Endpoint :=
 abbrev negotiateEp : Endpoint :=
   "ping" :> Header "accept" String :> Get (JsonOrText Ping)
 
-abbrev customEp : Endpoint :=
-  "custom" :> Capture "code" Nat :> Get CustomResponse
-
 abbrev primitivesApi : ApiSpec :=
   filesEp :<|> typedIdsEp :<|> multiQueryHdrEp :<|> cookieEp :<|> formEp :<|>
-    negotiateEp :<|> customEp
+    negotiateEp
 
 theorem primitivesApi_lawful : primitivesApi.Lawful := by api_lawful
 
@@ -178,10 +175,7 @@ def primitivesHandlers : primitivesApi.ServerT Id :=
   (fun accept? ↦
     match negotiateMediaType accept? ["application/json", "text/plain"] with
     | some "text/plain" => .text "pong"
-    | _ => .json ⟨"pong"⟩) :<|>
-  (fun code ↦
-    if code == 202 then ⟨.accepted, [("x-custom", "yes")], .raw "text/plain" "queued".toUTF8⟩
-    else ⟨.ok, [], .empty⟩)
+    | _ => .json ⟨"pong"⟩)
 
 def primitivesHttp : Handler Id (HttpWire HttpBody) :=
   (httpServer primitivesApi).apply primitivesHandlers.toPFunctorHandler
@@ -208,17 +202,13 @@ def primitivesClient : primitivesApi.ClientT Id ClientError :=
   | .ok p => p.text == "alice bob"
   | .error _ => false
 #guard
-  match primitivesClient.right.right.right.right.right.left (some "text/plain") with
+  match primitivesClient.right.right.right.right.right (some "text/plain") with
   | .ok (.text "pong") => true
   | _ => false
 #guard
-  match primitivesClient.right.right.right.right.right.left none with
+  match primitivesClient.right.right.right.right.right none with
   | .ok (.json ⟨"pong"⟩) => true
   | _ => false
-#guard
-  match primitivesClient.right.right.right.right.right.right 202 with
-  | .ok r => r.status.toCode == 202 && lookupHeader r.headers "x-custom" == some "yes"
-  | .error _ => false
 
 -- Multipart endpoint runtime test.
 def uploadHttp : Handler Id (HttpWire HttpBody) :=
@@ -322,5 +312,30 @@ theorem primitives_roundtrip (req : primitivesApi.toPFunctor.A) :
   let longUnderscores := String.ofList (List.replicate 100 '_')
   let form : MultipartForm := ⟨[{ name := "blob", body := longUnderscores.toUTF8 }]⟩
   (pickMultipartBoundary form).length ≤ 70
+
+-- Multipart filenames with `%` and escaped quotes/backslashes round-trip literally.
+#guard
+  let form : MultipartForm :=
+    ⟨[ { name := "file1", filename := some "50%_off.pdf", body := "pdf".toUTF8 }
+     , { name := "file2", filename := some "a\"b\\c.txt", body := "txt".toUTF8 } ]⟩
+  let (ct, body) := encodeMultipart form
+  match decodeMultipart ct body with
+  | .ok decoded => decoded == form
+  | .error _ => false
+
+-- `parseCookiePair?` rejects names containing internal whitespace or non-`tchar` bytes.
+#guard (parseCookiePair? "bad name=1").isNone
+#guard (parseCookiePair? "good-name=1") == some ("good-name", "1")
+example : LawfulHasAtom CookieName := inferInstance
+example : LawfulHasSchema CookieName := inferInstance
+
+-- `unquoteHttpString?` and `extractMultipartBoundary` reject unterminated/unescaped quotes.
+#guard (unquoteHttpString? "\"a\\\"").isNone
+#guard (unquoteHttpString? "\"\\\"").isNone
+#guard unquoteHttpString? "\"\\\"\"" == some "\""
+#guard (unquoteHttpString? "\"a\"b\"").isNone
+#guard unquoteHttpString? "\"a\\\"b\"" == some "a\"b"
+#guard unquoteHttpString? "plain" == some "plain"
+#guard (extractMultipartBoundary "multipart/form-data; boundary=\"a\\\"").isNone
 
 end PolyFunServer.ApiTest.Primitives

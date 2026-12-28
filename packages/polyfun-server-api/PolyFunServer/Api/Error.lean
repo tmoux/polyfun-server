@@ -8,8 +8,8 @@ public import PolyFunServer.Schema
 
 Supports both error handling styles:
 
-* **Typed fallible endpoints (`Except E α`)**: `HttpErrorCodec E` maps domain errors
-  to non-success HTTP status codes plus canonical JSON payloads (`LawfulHttpErrorCodec`).
+* **Typed fallible endpoints (`Except E α`)**: `ErrorStatus E` pairs with `[HasSchema E]` to map
+  domain errors to statically proven non-success HTTP status codes plus canonical JSON payloads.
 * **Ad-hoc handler errors (`ExceptT HttpError m`)**: `HttpError` carries status,
   machine-readable code, message, and optional extra headers.
 * **Routing and client errors**: `RouteError` (404 / 405 + `Allow` / 400) and
@@ -82,17 +82,13 @@ def toHttpResponse (e : HttpError) : HttpResponse HttpBody where
 
 end HttpError
 
-/-- Typeclass mapping a typed domain error `E` to an HTTP status and JSON schema. -/
-class HttpErrorCodec (E : Type) extends HasSchema E where
-  /-- HTTP status code emitted when this error is returned. -/
+/-- Typeclass mapping a typed domain error `E` to a non-2xx HTTP status code. -/
+class ErrorStatus (E : Type) where
+  /-- Non-success HTTP status code emitted when this error is returned. -/
   toStatus : E → Std.Http.Status
-
-/-- Lawfulness witness ensuring a typed domain error codec is lossless and never collides
-with 2xx success statuses. -/
-class LawfulHttpErrorCodec (E : Type) [inst : HttpErrorCodec E] : Prop
-    extends LawfulHasSchema E where
   /-- Every error value maps to a non-2xx HTTP status. -/
-  status_nonSuccess : ∀ e : E, isSuccessStatus (inst.toStatus e) = false
+  status_nonSuccess : ∀ e : E, isSuccessStatus (toStatus e) = false := by
+    intro e; cases e <;> rfl
 
 /-- Outcome of routing a request that did not match an active endpoint. -/
 inductive RouteError : Type where

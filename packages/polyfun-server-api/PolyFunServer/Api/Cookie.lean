@@ -1,14 +1,16 @@
 module
 
+public import Std.Http.Internal.Char
 public import PolyFunServer.Api.Error
+public import PolyFunServer.Schema.Soundness
 
 /-!
 # HTTP cookies (`Cookie` and `Set-Cookie`)
 
-Defines RFC 6265 cookie types (`SameSite`, `CookieAttrs`, `SetCookie`), strict cookie-name
-validation, `Cookie` header parsing and lookup across multiple `Cookie` header lines,
-`Set-Cookie` encoding/decoding with percent-encoded values (reusing `PolyFunServer.Schema`'s
-verified `UrlCodec`), and kernel-verified lookup round-trip lemmas.
+Defines RFC 6265 cookie types (`SameSite`, `CookieAttrs`, `SetCookie`), RFC 9110 `tchar`-validated
+cookie names (`CookieName`), `Cookie` header parsing and lookup across multiple `Cookie` header
+lines, `Set-Cookie` encoding/decoding with percent-encoded values (reusing
+`PolyFunServer.Schema.UrlCodec`), and kernel-verified lookup round-trip lemmas.
 -/
 
 @[expose] public section
@@ -75,17 +77,14 @@ structure SetCookie where
   attrs : CookieAttrs := {}
   deriving DecidableEq, BEq, Repr
 
-/-- Character allowed in HTTP cookie names (RFC 9110 `tchar`). -/
-def isCookieNameChar (c : Char) : Bool :=
-  let n := c.toNat
-  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122) ||
-    c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
-    c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
-    c == '`' || c == '|' || c == '~'
-
 /-- Validate a cookie name: non-empty and consisting solely of RFC 9110 `tchar` characters. -/
 def validCookieName (name : String) : Bool :=
-  !name.isEmpty && name.toList.all isCookieNameChar
+  !name.isEmpty && name.toList.all Std.Http.Internal.Char.tchar
+
+/-- Validated non-empty RFC 9110 `tchar` cookie name. Synthesizes lawful `HasAtom` and
+`HasSchema` instances automatically via the generic subtype instances. -/
+abbrev CookieName : Type :=
+  { s : String // validCookieName s = true }
 
 /-- Validate a `Set-Cookie` attribute value (`Path` or `Domain`): free of `;`, CR, LF, and CTLs. -/
 def validCookieAttrValue (s : String) : Bool :=
@@ -104,19 +103,36 @@ def sanitizeCookieAttrValue (s : String) : String :=
 def splitFirstChar (sep : Char) : List Char → Option (List Char × List Char)
   | [] => none
   | c :: cs =>
-    if c == sep then
-      some ([], cs)
-    else
-      (splitFirstChar sep cs).map fun (l, r) ↦ (c :: l, r)
+    if c == sep then some ([], cs)
+    else (splitFirstChar sep cs).map fun (l, r) ↦ (c :: l, r)
 
-/-- Parse a single `name=value` cookie pair, trimming surrounding ASCII whitespace. -/
+/-- Splitting `xs ++ sep :: ys` at the first `sep` yields `(xs, ys)` when `sep ∉ xs`. -/
+theorem splitFirstChar_append_sep (sep : Char) :
+    ∀ (xs ys : List Char), sep ∉ xs → splitFirstChar sep (xs ++ sep :: ys) = some (xs, ys)
+  | [], _, _ => by simp [splitFirstChar]
+  | c :: cs, ys, h => by
+    simp only [List.mem_cons, not_or] at h
+    have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
+    simp [splitFirstChar, hne, splitFirstChar_append_sep sep cs ys h.2]
+
+/-- Splitting `xs` on `sep` returns `none` when `sep ∉ xs`. -/
+theorem splitFirstChar_eq_none_of_not_mem (sep : Char) :
+    ∀ (xs : List Char), sep ∉ xs → splitFirstChar sep xs = none
+  | [], _ => rfl
+  | c :: cs, h => by
+    simp only [List.mem_cons, not_or] at h
+    have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
+    simp [splitFirstChar, hne, splitFirstChar_eq_none_of_not_mem sep cs h.2]
+
+/-- Parse a single `name=value` cookie pair, trimming surrounding ASCII whitespace and enforcing
+`validCookieName name`. -/
 def parseCookiePair? (raw : String) : Option (String × String) :=
   match splitFirstChar '=' (trimAsciiWs raw).toList with
   | none => none
   | some (k, v) =>
     let name := trimAsciiWs (String.ofList k)
-    if name.isEmpty then none
-    else some (name, trimAsciiWs (String.ofList v))
+    if validCookieName name then some (name, trimAsciiWs (String.ofList v))
+    else none
 
 /-- Parse a `Cookie` request header into `(name, rawValue)` pairs. -/
 def parseCookieHeader (raw : String) : List (String × String) :=
@@ -159,9 +175,8 @@ def SetCookie.encodeHeader? (sc : SetCookie) : Except DecodeError String := do
 /-- Parse a single `Set-Cookie` attribute segment into `attrs`. -/
 def parseCookieAttr (attrs : CookieAttrs) (rawSeg : String) :
     Except DecodeError CookieAttrs :=
-  let seg := rawSeg.trimAscii.toString
-  if seg.isEmpty then
-    .ok attrs
+  let seg := trimAsciiWs rawSeg
+  if seg.isEmpty then .ok attrs
   else
     match splitFirstChar '=' seg.toList with
     | none =>
@@ -170,15 +185,12 @@ def parseCookieAttr (attrs : CookieAttrs) (rawSeg : String) :
       | "secure" => .ok { attrs with secure := true }
       | _ => .ok attrs
     | some (k, v) =>
-      let key := asciiToLower (String.ofList k).trimAscii.toString
-      let val := (String.ofList v).trimAscii.toString
+      let key := asciiToLower (trimAsciiWs (String.ofList k))
+      let val := trimAsciiWs (String.ofList v)
       match key with
       | "path" => .ok { attrs with path := some val }
       | "domain" => .ok { attrs with domain := some val }
-      | "max-age" =>
-        match parseStrictInt val with
-        | .ok n => .ok { attrs with maxAge := some n }
-        | .error e => .error e
+      | "max-age" => (parseStrictInt val).map fun n ↦ { attrs with maxAge := some n }
       | "samesite" =>
         match SameSite.ofAttrString? val with
         | some ss => .ok { attrs with sameSite := some ss }
@@ -194,100 +206,94 @@ def SetCookie.decodeHeader (raw : String) : Except DecodeError SetCookie :=
     | none => .error (.parseError "Set-Cookie name=value" (String.ofList headChars))
     | some (name, encVal) => do
       let val ← percentDecode encVal
-      let initAttrs : CookieAttrs := { path := none, httpOnly := false, secure := false,
-                                       sameSite := none }
+      let initAttrs : CookieAttrs :=
+        { path := none, httpOnly := false, secure := false, sameSite := none }
       let attrs ← attrSegs.foldlM (init := initAttrs) fun acc seg ↦
         parseCookieAttr acc (String.ofList seg)
       pure { name := name, value := val, attrs := attrs }
 
+/-- Parse only the leading `name=value` pair from a `Set-Cookie` header value, ignoring
+trailing cookie attributes and percent-decoding the value. -/
+def SetCookie.decodeNameValue (raw : String) : Except DecodeError (String × String) :=
+  let headChars := match splitFirstChar ';' raw.toList with
+    | some (h, _) => h
+    | none => raw.toList
+  match parseCookiePair? (String.ofList headChars) with
+  | none => .error (.parseError "Set-Cookie name=value" (String.ofList headChars))
+  | some (name, encVal) => (percentDecode encVal).map (name, ·)
+
+/-- Extract and remove the first `Set-Cookie` header whose decoded cookie name equals `name`,
+tolerating reordering of `Set-Cookie` headers for distinct cookie names. -/
+def extractMatchingSetCookie (headers : List (String × String)) (name : String) :
+    Option (String × List (String × String)) :=
+  go headers []
+where
+  /-- Tail-recursive scan stopping at the first matching `Set-Cookie` header. -/
+  go : List (String × String) → List (String × String) →
+      Option (String × List (String × String))
+    | [], _ => none
+    | (k, v) :: rest, acc =>
+      if normalizeHeaderName k == "set-cookie" then
+        match SetCookie.decodeNameValue v with
+        | .ok (scName, scVal) =>
+          if scName == name then some (scVal, acc.reverse ++ rest)
+          else go rest ((k, v) :: acc)
+        | .error _ => go rest ((k, v) :: acc)
+      else go rest ((k, v) :: acc)
+
 /-! ## Proof helpers for percent-encoded delimiters -/
-
-/-- True if character `c` cannot appear anywhere in `percentEncodeBytes` output. -/
-private theorem not_mem_percentEncodeBytes_of_forbidden (c : Char)
-    (hPct : c ≠ '%')
-    (hNoHex : ∀ n < 16, hexDigit n ≠ c)
-    (hNoUnres : ∀ b : UInt8, isUnreserved b = true → Char.ofNat b.toNat ≠ c) :
-    ∀ bs : List UInt8, c ∉ percentEncodeBytes bs
-  | [] => by simp [percentEncodeBytes]
-  | b :: bs => by
-    have ih := not_mem_percentEncodeBytes_of_forbidden c hPct hNoHex hNoUnres bs
-    simp only [percentEncodeBytes]
-    by_cases hu : isUnreserved b = true
-    · simp only [hu, ↓reduceIte, List.mem_cons, not_or]
-      exact ⟨(hNoUnres b hu).symm, ih⟩
-    · have huf : isUnreserved b = false := Bool.eq_false_iff.mpr hu
-      simp only [huf, Bool.false_eq_true, ↓reduceIte, List.mem_cons, not_or]
-      exact ⟨hPct,
-        (hNoHex _ (Nat.div_lt_of_lt_mul (show b.toNat < 256 from b.toFin.isLt))).symm,
-        (hNoHex _ (Nat.mod_lt b.toNat (by omega))).symm, ih⟩
-
-/-- Prove any ASCII character `c` outside unreserved/hex/`%` never occurs in `percentEncode s`. -/
-theorem not_mem_percentEncode_toList_of_code (c : Char)
-    (hLt : c.toNat < 128)
-    (hPct : c ≠ '%')
-    (hNoHex : ∀ n : Fin 16, hexDigit n.val ≠ c)
-    (hNoUnres : isUnreserved (UInt8.ofNat c.toNat) = false) (s : String) :
-    c ∉ (percentEncode s).toList := by
-  have hmem : ∀ b : UInt8, isUnreserved b = true → Char.ofNat b.toNat ≠ c := by
-    intro b hb heq
-    have hlt : b.toNat < 128 := (isUnreserved_spec b hb).1
-    have hnat : b.toNat = c.toNat := by
-      have := congrArg Char.toNat heq
-      have hvalid : b.toNat.isValidChar := Or.inl (by omega)
-      simpa [Char.ofNat, hvalid] using this
-    have hbeq : b = UInt8.ofNat c.toNat := by
-      apply UInt8.eq_of_toBitVec_eq
-      apply BitVec.eq_of_toNat_eq
-      simp [UInt8.toNat_ofNat', hnat, Nat.mod_eq_of_lt (show c.toNat < 256 by omega)]
-    rw [hbeq, hNoUnres] at hb
-    cases hb
-  simpa [percentEncode] using
-    not_mem_percentEncodeBytes_of_forbidden c hPct
-      (fun n hn ↦ hNoHex ⟨n, hn⟩) hmem s.toUTF8.data.toList
 
 private theorem char_not_mem_percentEncode (c : Char)
     (h : decide (c.toNat < 128) && decide (c ≠ '%') &&
-      ((List.finRange 16).all fun n ↦ hexDigit n.val != c) &&
-      !isUnreserved (UInt8.ofNat c.toNat)) (s : String) :
+      !(c.isDigit || ('A' ≤ c && c ≤ 'F')) && !isUnreserved (UInt8.ofNat c.toNat)) (s : String) :
     c ∉ (percentEncode s).toList := by
-  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, bne_iff_ne,
-    Bool.not_eq_true'] at h
-  exact not_mem_percentEncode_toList_of_code c h.1.1.1 h.1.1.2
-    (fun n ↦ h.1.2 n (List.mem_finRange n)) h.2 s
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
+  have hnotUnres : ∀ b : UInt8, isUnreserved b = true → Char.ofNat b.toNat ≠ c := by
+    intro b hb heq
+    have hlt : b.toNat < 128 := (isUnreserved_spec b hb).1
+    have hnat : b.toNat = c.toNat := by
+      have hvalid : b.toNat.isValidChar := Or.inl (by omega)
+      simpa [Char.ofNat, hvalid] using congrArg Char.toNat heq
+    have hbeq : b = UInt8.ofNat c.toNat := by
+      apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+      simp [UInt8.toNat_ofNat', hnat, Nat.mod_eq_of_lt (show c.toNat < 256 by omega)]
+    rw [hbeq, h.2] at hb; cases hb
+  simpa [percentEncode] using
+    char_not_mem_percentEncodeBytes c h.1.1.2 h.1.2 hnotUnres s.toUTF8.data.toList
 
+/-- `'='` never occurs in `percentEncode s`. -/
 theorem eq_not_mem_percentEncode (s : String) : '=' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode '=' (by decide) s
 
+/-- `';'` never occurs in `percentEncode s`. -/
 theorem semi_not_mem_percentEncode (s : String) : ';' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode ';' (by decide) s
 
+/-- `'&'` never occurs in `percentEncode s`. -/
 theorem amp_not_mem_percentEncode (s : String) : '&' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode '&' (by decide) s
 
+/-- `'+'` never occurs in `percentEncode s`. -/
 theorem plus_not_mem_percentEncode (s : String) : '+' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode '+' (by decide) s
 
+/-- `' '` never occurs in `percentEncode s`. -/
 theorem space_not_mem_percentEncode (s : String) : ' ' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode ' ' (by decide) s
 
+/-- `'\t'` never occurs in `percentEncode s`. -/
 theorem tab_not_mem_percentEncode (s : String) : '\t' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode '\t' (by decide) s
 
+/-- `'\r'` never occurs in `percentEncode s`. -/
 theorem cr_not_mem_percentEncode (s : String) : '\r' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode '\r' (by decide) s
 
+/-- `'\n'` never occurs in `percentEncode s`. -/
 theorem lf_not_mem_percentEncode (s : String) : '\n' ∉ (percentEncode s).toList :=
   char_not_mem_percentEncode '\n' (by decide) s
 
 /-! ## `Cookie` header parsing and lookup soundness -/
-
-private theorem splitFirstChar_append_sep (sep : Char) :
-    ∀ (xs ys : List Char), sep ∉ xs → splitFirstChar sep (xs ++ sep :: ys) = some (xs, ys)
-  | [], ys, _ => by simp [splitFirstChar]
-  | c :: cs, ys, h => by
-    simp only [List.mem_cons, not_or] at h
-    have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
-    simp [splitFirstChar, hne, splitFirstChar_append_sep sep cs ys h.2]
 
 private theorem trimAsciiWs_eq_self (s : String)
     (h : ∀ c ∈ s.toList, isAsciiWs c = false) : trimAsciiWs s = s := by
@@ -299,15 +305,12 @@ private theorem trimAsciiWs_eq_self (s : String)
   have h2 : s.toList.reverse.dropWhile isAsciiWs = s.toList.reverse := by
     cases hr : s.toList.reverse with
     | nil => rfl
-    | cons c cs =>
-      have hm : c ∈ s.toList := List.mem_reverse.mp (by simp [hr])
-      simp [List.dropWhile, h c hm]
+    | cons c cs => simp [List.dropWhile, h c (List.mem_reverse.mp (by simp [hr]))]
   simp [h1, h2]
 
 private theorem no_ws_percentEncode (s : String) :
     ∀ c ∈ (percentEncode s).toList, isAsciiWs c = false := by
-  intro c hc
-  by_contra h
+  intro c hc; by_contra h
   have hws : isAsciiWs c = true := Bool.eq_true_of_not_eq_false h
   simp only [isAsciiWs, Bool.or_eq_true, beq_iff_eq] at hws
   rcases hws with ((rfl | rfl) | rfl) | rfl
@@ -316,216 +319,116 @@ private theorem no_ws_percentEncode (s : String) :
   · exact cr_not_mem_percentEncode s hc
   · exact lf_not_mem_percentEncode s hc
 
-private theorem splitOnChar_of_not_mem (sep : Char) (xs : List Char) (h : sep ∉ xs) :
-    splitOnChar sep xs = [xs] := by
-  suffices ∀ cur acc, sep ∉ xs → splitOnCharAux sep xs cur acc = acc.reverse ++ [cur.reverse ++ xs]
-    by simpa [splitOnChar] using this [] [] h
-  intro cur acc
-  induction xs generalizing cur acc with
-  | nil => intro _; simp [splitOnCharAux, List.reverse_cons]
-  | cons c cs ih =>
-    intro hne
-    simp only [List.mem_cons, not_or] at hne
-    have hbc : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm hne.1)
-    rw [splitOnCharAux]
-    simp only [hbc, Bool.false_eq_true, ↓reduceIte]
-    rw [ih hne.2 (c :: cur) acc hne.2]
-    simp only [List.reverse_cons, List.append_assoc, List.singleton_append]
-
 private theorem validCookieName_props {name : String} (h : validCookieName name = true) :
-    name.isEmpty = false ∧ ∀ c ∈ name.toList,
-      c ≠ '=' ∧ c ≠ ';' ∧ c ≠ ' ' ∧ c ≠ '\t' ∧ c ≠ '\r' ∧ c ≠ '\n' := by
-  simp only [validCookieName, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at h
-  refine ⟨h.1, fun c hc ↦ ?_⟩
+    ∀ c ∈ name.toList, c ≠ '=' ∧ c ≠ ';' ∧ c ≠ ' ' ∧ c ≠ '\t' ∧ c ≠ '\r' ∧ c ≠ '\n' := by
+  simp only [validCookieName, Bool.and_eq_true, List.all_eq_true] at h
+  intro c hc
   have hch := h.2 c hc
-  have hne : ∀ x : Char, isCookieNameChar x = false → c ≠ x := by
-    intro x hx heq; subst heq; simp [hx] at hch
+  have hne : ∀ x : Char, Std.Http.Internal.Char.tchar x = false → c ≠ x :=
+    fun x hx heq ↦ by subst heq; simp [hx] at hch
   exact ⟨hne '=' (by decide), hne ';' (by decide), hne ' ' (by decide),
     hne '\t' (by decide), hne '\r' (by decide), hne '\n' (by decide)⟩
 
 private theorem no_ws_validCookieName {name : String} (hn : validCookieName name = true) :
-    ∀ c ∈ name.toList, isAsciiWs c = false := by
-  intro c hc
-  obtain ⟨_, _, hsp, htb, hcr, hlf⟩ := (validCookieName_props hn).2 c hc
+    ∀ c ∈ name.toList, isAsciiWs c = false := fun c hc ↦ by
+  obtain ⟨_, _, hsp, htb, hcr, hlf⟩ := validCookieName_props hn c hc
   simp [isAsciiWs, hsp, htb, hcr, hlf]
 
 private theorem no_semi_in_cookie_line {name val : String} (hn : validCookieName name = true) :
     ';' ∉ (name ++ "=" ++ percentEncode val).toList := by
   simp only [String.toList_append, List.mem_append, not_or]
-  refine ⟨⟨fun hm ↦ ((validCookieName_props hn).2 ';' hm).2.1 rfl, by decide⟩,
+  exact ⟨⟨fun hm ↦ (validCookieName_props hn ';' hm).2.1 rfl, by decide⟩,
     semi_not_mem_percentEncode val⟩
+
+private theorem parseCookiePair?_cookie_line {name val : String}
+    (hn : validCookieName name = true) :
+    parseCookiePair? (name ++ "=" ++ percentEncode val) = some (name, percentEncode val) := by
+  have hlineWs : ∀ c ∈ (name ++ "=" ++ percentEncode val).toList, isAsciiWs c = false := by
+    intro c hc; simp only [String.toList_append, List.mem_append] at hc
+    rcases hc with (hm | hm) | hm
+    · exact no_ws_validCookieName hn c hm
+    · have : c = '=' := by simpa using hm
+      subst this; decide
+    · exact no_ws_percentEncode val c hm
+  have hlist : (name ++ "=" ++ percentEncode val).toList =
+      name.toList ++ '=' :: (percentEncode val).toList := by
+    simp [String.toList_append, List.append_assoc]
+  unfold parseCookiePair?
+  rw [trimAsciiWs_eq_self _ hlineWs, hlist,
+    splitFirstChar_append_sep '=' name.toList (percentEncode val).toList
+      (fun hm ↦ (validCookieName_props hn '=' hm).1 rfl)]
+  simp [String.ofList_toList, trimAsciiWs_eq_self _ (no_ws_validCookieName hn),
+    trimAsciiWs_eq_self _ (no_ws_percentEncode val), hn]
 
 /-- Parsing a single formatted `name=percentEncode(val)` cookie header recovers `[(name, enc)]`. -/
 theorem parseCookieHeader_single {name val : String} (hn : validCookieName name = true) :
     parseCookieHeader (name ++ "=" ++ percentEncode val) = [(name, percentEncode val)] := by
   unfold parseCookieHeader
   rw [splitOnChar_of_not_mem ';' _ (no_semi_in_cookie_line hn)]
-  simp only [List.filterMap_cons, List.filterMap_nil, parseCookiePair?, String.ofList_toList]
-  have hlineWs : ∀ c ∈ (name ++ "=" ++ percentEncode val).toList, isAsciiWs c = false := by
-    intro c hc
-    simp only [String.toList_append, List.mem_append] at hc
-    rcases hc with (hm | hm) | hm
-    · exact no_ws_validCookieName hn c hm
-    · have : c = '=' := by simpa using hm
-      subst this; decide
-    · exact no_ws_percentEncode val c hm
-  rw [trimAsciiWs_eq_self _ hlineWs]
-  have hlist : (name ++ "=" ++ percentEncode val).toList =
-      name.toList ++ '=' :: (percentEncode val).toList := by
-    simp [String.toList_append, List.append_assoc]
-  rw [hlist, splitFirstChar_append_sep '=' name.toList (percentEncode val).toList
-    (fun hm ↦ ((validCookieName_props hn).2 '=' hm).1 rfl)]
-  simp [String.ofList_toList, trimAsciiWs_eq_self _ (no_ws_validCookieName hn),
-    trimAsciiWs_eq_self _ (no_ws_percentEncode val), (validCookieName_props hn).1]
+  simp only [List.filterMap_cons, List.filterMap_nil,
+    String.ofList_toList, parseCookiePair?_cookie_line hn]
 
+private theorem norm_cookie : normalizeHeaderName "cookie" = "cookie" := by decide
+
+/-- Looking up `name` at the head of a formatted `cookie` header returns its encoded value. -/
 theorem lookupCookie_cons_cookie_self {name val : String} (hn : validCookieName name = true)
     (rest : List (String × String)) :
     lookupCookie (("cookie", name ++ "=" ++ percentEncode val) :: rest) name =
       some (percentEncode val) := by
-  have hhdr : lookupHeaderAll (("cookie", name ++ "=" ++ percentEncode val) :: rest) "cookie" =
-      (name ++ "=" ++ percentEncode val) :: lookupHeaderAll rest "cookie" := by
-    exact lookupHeaderAll_cons_self "cookie" _ rest
-  simp [lookupCookie, hhdr, parseCookieHeader_single hn]
+  have h := lookupHeaderAll_cons_self "cookie" (name ++ "=" ++ percentEncode val) rest
+  rw [norm_cookie] at h
+  simp [lookupCookie, h, parseCookieHeader_single hn]
 
+/-- Looking up `name` skips a leading `cookie` header with a different valid cookie name. -/
 theorem lookupCookie_cons_cookie_of_ne {k name val : String} (hk : validCookieName k = true)
     (hne : k ≠ name) (rest : List (String × String)) :
     lookupCookie (("cookie", k ++ "=" ++ percentEncode val) :: rest) name =
       lookupCookie rest name := by
-  have hhdr : lookupHeaderAll (("cookie", k ++ "=" ++ percentEncode val) :: rest) "cookie" =
-      (k ++ "=" ++ percentEncode val) :: lookupHeaderAll rest "cookie" := by
-    exact lookupHeaderAll_cons_self "cookie" _ rest
-  simp [lookupCookie, hhdr, parseCookieHeader_single hk, beq_eq_false_iff_ne.mpr hne]
+  have h := lookupHeaderAll_cons_self "cookie" (k ++ "=" ++ percentEncode val) rest
+  rw [norm_cookie] at h
+  simp [lookupCookie, h, parseCookieHeader_single hk, beq_eq_false_iff_ne.mpr hne]
 
-/-- Parse only the leading `name=value` pair from a `Set-Cookie` header value, ignoring
-trailing cookie attributes and percent-decoding the value. -/
-def SetCookie.decodeNameValue (raw : String) : Except DecodeError (String × String) :=
-  match splitOnChar ';' raw.toList with
-  | [] => .error (.parseError "Set-Cookie" raw)
-  | headChars :: _ =>
-    match parseCookiePair? (String.ofList headChars) with
-    | none => .error (.parseError "Set-Cookie name=value" (String.ofList headChars))
-    | some (name, encVal) => do
-      let val ← percentDecode encVal
-      pure (name, val)
-
-/-- Extract and remove the first `Set-Cookie` header whose decoded cookie name equals `name`,
-tolerating reordering of `Set-Cookie` headers for distinct cookie names. -/
-def extractMatchingSetCookie (headers : List (String × String)) (name : String) :
-    Option (String × List (String × String)) :=
-  match headers with
-  | [] => none
-  | (k, v) :: rest =>
-    if normalizeHeaderName k == "set-cookie" then
-      match SetCookie.decodeNameValue v with
-      | .ok (scName, scVal) =>
-        if scName == name then some (scVal, rest)
-        else (extractMatchingSetCookie rest name).map fun (found, tail) ↦
-          (found, (k, v) :: tail)
-      | .error _ =>
-        (extractMatchingSetCookie rest name).map fun (found, tail) ↦
-          (found, (k, v) :: tail)
-    else
-      (extractMatchingSetCookie rest name).map fun (found, tail) ↦
-        (found, (k, v) :: tail)
-
-/-- Decoding just the `name=value` pair from a `Set-Cookie` header emitted by
-`SetCookie.encodeHeader` recovers `(sc.name, sc.value)` for any valid cookie name, regardless
-of attributes. -/
+/-- Decoding the leading `name=value` pair from `SetCookie.encodeHeader` recovers `(name, value)`
+for any valid cookie name, regardless of attributes. -/
 theorem SetCookie.decodeNameValue_encodeHeader {sc : SetCookie}
     (hn : validCookieName sc.name = true) :
     SetCookie.decodeNameValue sc.encodeHeader = .ok (sc.name, sc.value) := by
-  unfold SetCookie.decodeNameValue
-  have hhead : ∃ rest, sc.encodeHeader.toList =
-      (sc.name ++ "=" ++ percentEncode sc.value).toList ++ rest ∧
-      (match rest with | [] => True | c :: _ => c = ';') := by
+  have hhead : (match splitFirstChar ';' sc.encodeHeader.toList with
+      | some (h, _) => h | none => sc.encodeHeader.toList) =
+      (sc.name ++ "=" ++ percentEncode sc.value).toList := by
+    have hnoSemi := no_semi_in_cookie_line (val := sc.value) hn
     unfold SetCookie.encodeHeader
-    let tailSegs : List String := sc.attrs.toAttrSegs
-    let base := sc.name ++ "=" ++ percentEncode sc.value
-    change ∃ rest, (String.intercalate "; " (base :: tailSegs)).toList = _ ∧ _
-    cases tailSegs with
-    | nil => exact ⟨[], by simp [base, String.toList_append], trivial⟩
-    | cons t ts =>
-      refine ⟨';' :: (' ' :: (String.intercalate "; " (t :: ts)).toList), ?_, rfl⟩
-      rw [String.toList_intercalate]
-      simp [base, List.intercalate, String.toList_append, List.append_assoc]
-  obtain ⟨rest, hlist, hrest⟩ := hhead
-  have hnoSemi := no_semi_in_cookie_line (val := sc.value) hn
-  have hsplit : (splitOnChar ';' sc.encodeHeader.toList).head? =
-      some (sc.name ++ "=" ++ percentEncode sc.value).toList := by
-    rw [hlist]
-    cases rest with
+    cases hts : sc.attrs.toAttrSegs with
     | nil =>
-      rw [List.append_nil, splitOnChar_of_not_mem ';' _ hnoSemi]
-      rfl
-    | cons c cs =>
-      subst hrest
-      have hsep : ∀ (xs ys cur : List Char) (acc : List (List Char)), ';' ∉ xs →
-          splitOnCharAux ';' (xs ++ ';' :: ys) cur acc =
-            splitOnCharAux ';' ys [] ((cur.reverse ++ xs) :: acc) := by
-        intro xs ys cur acc hx
-        induction xs generalizing cur acc with
-        | nil => simp [splitOnCharAux]
-        | cons x xs' ih =>
-          simp only [List.mem_cons, not_or] at hx
-          rw [List.cons_append, splitOnCharAux]
-          simp only [beq_eq_false_iff_ne.mpr (Ne.symm hx.1), Bool.false_eq_true, ↓reduceIte]
-          rw [ih (x :: cur) acc hx.2]
-          simp [List.reverse_cons, List.append_assoc]
-      have hheadAux : ∀ (zs cur : List Char) (acc : List (List Char)),
-          acc ≠ [] → (splitOnCharAux ';' zs cur acc).head? = acc.reverse.head? := by
-        intro zs
-        induction zs with
-        | nil =>
-          intro cur acc hne
-          cases hr : acc.reverse with
-          | nil => exact absurd (List.reverse_eq_nil_iff.mp hr) hne
-          | cons hd tl => simp [splitOnCharAux, hr]
-        | cons z zs' ih =>
-          intro cur acc hne
-          by_cases hz : z = ';'
-          · subst hz
-            simp only [splitOnCharAux, beq_self_eq_true, ↓reduceIte]
-            rw [ih [] (cur.reverse :: acc) (by simp)]
-            cases hr : acc.reverse with
-            | nil => exact absurd (List.reverse_eq_nil_iff.mp hr) hne
-            | cons hd tl => simp [List.reverse_cons, hr]
-          · simp only [splitOnCharAux, beq_eq_false_iff_ne.mpr hz, Bool.false_eq_true, ↓reduceIte]
-            exact ih (z :: cur) acc hne
-      unfold splitOnChar
-      rw [hsep _ cs [] [] hnoSemi, hheadAux cs [] _ (by simp)]
-      simp
-  cases hsp : splitOnChar ';' sc.encodeHeader.toList with
-  | nil => simp [hsp] at hsplit
-  | cons hd _ =>
-    simp only [hsp, List.head?_cons, Option.some.injEq] at hsplit
-    subst hsplit
-    have hparse := parseCookieHeader_single (val := sc.value) hn
-    unfold parseCookieHeader at hparse
-    rw [splitOnChar_of_not_mem ';' _ hnoSemi] at hparse
-    simp only [List.filterMap_cons, List.filterMap_nil, String.ofList_toList] at hparse
-    cases hp : parseCookiePair? (sc.name ++ "=" ++ percentEncode sc.value) with
-    | none => simp [hp] at hparse
-    | some pair =>
-      simp only [hp] at hparse
-      have hpeq : pair = (sc.name, percentEncode sc.value) := by
-        simpa using hparse
-      subst hpeq
-      dsimp only
-      rw [String.ofList_toList, hp]
-      simp [percentDecode_percentEncode, bind, Except.bind, pure, Except.pure]
+      have hlist : (String.intercalate "; " [sc.name ++ "=" ++ percentEncode sc.value]).toList =
+          (sc.name ++ "=" ++ percentEncode sc.value).toList := by
+        rw [String.toList_intercalate]; simp [List.intercalate]
+      rw [hlist, splitFirstChar_eq_none_of_not_mem ';' _ hnoSemi]
+    | cons t ts =>
+      have hlist : (String.intercalate "; "
+          ((sc.name ++ "=" ++ percentEncode sc.value) :: t :: ts)).toList =
+          (sc.name ++ "=" ++ percentEncode sc.value).toList ++
+            ';' :: (' ' :: (String.intercalate "; " (t :: ts)).toList) := by
+        rw [String.toList_intercalate]; simp [List.intercalate, List.append_assoc]
+      rw [hlist, splitFirstChar_append_sep ';' _ _ hnoSemi]
+  simp only [SetCookie.decodeNameValue, hhead, String.ofList_toList,
+    parseCookiePair?_cookie_line hn, percentDecode_percentEncode, Except.map]
 
+/-- Extracting a matching `Set-Cookie` header at the head recovers the decoded value and tail. -/
 @[simp] theorem extractMatchingSetCookie_cons_self {sc : SetCookie}
     (hn : validCookieName sc.name = true) (rest : List (String × String)) :
     extractMatchingSetCookie (("set-cookie", sc.encodeHeader) :: rest) sc.name =
       some (sc.value, rest) := by
   have hnorm : normalizeHeaderName "set-cookie" = "set-cookie" := by decide
-  simp [extractMatchingSetCookie, hnorm, SetCookie.decodeNameValue_encodeHeader hn]
+  simp [extractMatchingSetCookie, extractMatchingSetCookie.go, hnorm,
+    SetCookie.decodeNameValue_encodeHeader hn]
 
+/-- Looking up a cookie skips any non-`cookie` header. -/
 theorem lookupCookie_cons_nonCookie {k name : String} (v : String)
     (rest : List (String × String)) (hne : normalizeHeaderName k ≠ "cookie") :
     lookupCookie ((k, v) :: rest) name = lookupCookie rest name := by
   have hne' : normalizeHeaderName k ≠ normalizeHeaderName "cookie" := by
-    simpa [show normalizeHeaderName "cookie" = "cookie" by decide] using hne
+    simpa [norm_cookie] using hne
   simp [lookupCookie, lookupHeaderAll_cons_of_ne v rest hne']
 
 end PolyFunServer.Api

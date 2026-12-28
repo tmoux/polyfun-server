@@ -152,13 +152,14 @@ declare -A root_map=(
   [polyfun-server-schema]="PolyFunServer.Schema"
   [polyfun-server-core]="PolyFunServer.Core"
   [polyfun-server-seal]="PolyFunServer.Seal"
-  [polyfun-server-api]="PolyFunServer.Api"
+  [polyfun-server-api]="PolyFunServer.Api PolyFunServer.Api.Introspect"
   [polyfun-server-http]="PolyFunServer.Http"
   [polyfun-server-auth]="PolyFunServer.Auth"
   [polyfun-server-throttle]="PolyFunServer.Throttle"
 )
 for pkg in "${pure_pkgs[@]}"; do
-  check_axioms "$REPO_ROOT/packages/$pkg" "$pkg" "${root_map[$pkg]}"
+  # shellcheck disable=SC2086
+  check_axioms "$REPO_ROOT/packages/$pkg" "$pkg" ${root_map[$pkg]}
 done
 
 if ! command -v cc >/dev/null 2>&1; then

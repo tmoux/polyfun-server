@@ -12,7 +12,7 @@ Defines:
 * Request/response DTOs with derived kernel-verified `HasSchema` and `LawfulHasSchema` instances.
 * Ownership-refined dependent response types (`OwnedEntry`, `OwnedEntries`, `OwnedExport`)
   enforcing tenant isolation at the type level (automatically bridged to the wire via `WireRep`).
-* `VaultError` with a `LawfulHttpErrorCodec` mapping domain errors to non-2xx HTTP statuses.
+* `VaultError` with an `ErrorStatus` instance mapping domain errors to non-2xx HTTP statuses.
 -/
 
 @[expose] public section
@@ -172,7 +172,7 @@ inductive VaultError where
 
 namespace VaultError
 
-instance : HttpErrorCodec VaultError where
+instance : ErrorStatus VaultError where
   toStatus
     | .userExists => .conflict
     | .invalidCredentials => .unauthorized
@@ -180,11 +180,6 @@ instance : HttpErrorCodec VaultError where
     | .notFound => .notFound
     | .versionConflict => .conflict
     | .invalidInput _ => .badRequest
-
-instance : LawfulHttpErrorCodec VaultError where
-  status_nonSuccess
-    | .userExists | .invalidCredentials | .invalidMfa | .notFound
-    | .versionConflict | .invalidInput _ => rfl
 
 end VaultError
 

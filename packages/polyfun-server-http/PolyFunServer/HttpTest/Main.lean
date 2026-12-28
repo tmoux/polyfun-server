@@ -38,7 +38,7 @@ instance : HasSchema NoteErr :=
     (fun | .notFound => "not_found")
     (fun | "not_found" => .ok .notFound | s => .error (.parseError "NoteErr" s))
 
-instance : HttpErrorCodec NoteErr where
+instance : ErrorStatus NoteErr where
   toStatus | .notFound => .notFound
 
 /-- `GET /` root health endpoint. -/

@@ -11,8 +11,9 @@ Provides pure, RFC-compliant codecs and lookup helpers for:
   verified `percentEncode` / `percentDecode`, with a kernel-verified round-trip theorem
   `decodeFormUrlEncoded_encodeFormUrlEncoded`.
 * `MultipartPart` / `MultipartForm` (`multipart/form-data`), with automatic collision-free
-  boundary selection (`pickMultipartBoundary`), boundary extraction (`extractMultipartBoundary`),
-  encoding, and decoding.
+  boundary selection (`pickMultipartBoundary`), quote-aware boundary extraction
+  (`extractMultipartBoundary`), HTTP quoted-string escaping (`escapeHttpQuotedString` /
+  `unquoteHttpString`), encoding, and decoding.
 -/
 
 @[expose] public section
@@ -63,9 +64,7 @@ def encodeFormUrlEncoded (form : UrlEncodedForm) : ByteArray :=
 /-- Decode a single `k=v` form entry (`k` without `'='` is treated as `k=""`). -/
 def decodeFormEntry (raw : List Char) : Except DecodeError (String × String) :=
   match splitFirstChar '=' raw with
-  | none => do
-    let k ← percentDecode (plusToSpace (String.ofList raw))
-    pure (k, "")
+  | none => (percentDecode (plusToSpace (String.ofList raw))).map (·, "")
   | some (kc, vc) => do
     let k ← percentDecode (plusToSpace (String.ofList kc))
     let v ← percentDecode (plusToSpace (String.ofList vc))
@@ -73,87 +72,22 @@ def decodeFormEntry (raw : List Char) : Except DecodeError (String × String) :=
 
 /-- Decode `application/x-www-form-urlencoded` bytes into a `UrlEncodedForm`. -/
 def decodeFormUrlEncoded (bytes : ByteArray) : Except DecodeError UrlEncodedForm :=
-  if bytes.isEmpty then
-    .ok ⟨[]⟩
-  else
-    match String.fromUTF8? bytes with
-    | none => .error (.parseError "UTF-8 form body" "invalid UTF-8")
-    | some text =>
-      if text.isEmpty then
-        .ok ⟨[]⟩
-      else
-        ((splitOnChar '&' text.toList).mapM decodeFormEntry).map UrlEncodedForm.mk
+  match String.fromUTF8? bytes with
+  | none => .error (.parseError "UTF-8 form body" "invalid UTF-8")
+  | some text =>
+    if text.isEmpty then .ok ⟨[]⟩
+    else ((splitOnChar '&' text.toList).mapM decodeFormEntry).map UrlEncodedForm.mk
 
 /-! ### Round-trip proof for `UrlEncodedForm` -/
 
 private theorem plusToSpace_of_not_mem (s : String) (h : '+' ∉ s.toList) :
     plusToSpace s = s := by
-  unfold plusToSpace
-  have hmap : ∀ cs : List Char, '+' ∉ cs → cs.map (fun c ↦ if c == '+' then ' ' else c) = cs := by
-    intro cs
-    induction cs with
-    | nil => intro _; rfl
-    | cons c rest ih =>
-      intro hn
-      simp only [List.mem_cons, not_or] at hn
-      have hne : c ≠ '+' := Ne.symm hn.1
-      rw [List.map_cons, show (c == '+') = false from beq_eq_false_iff_ne.mpr hne,
-        ih hn.2]
-      rfl
-  rw [hmap s.toList h, String.ofList_toList]
-
-private theorem splitFirstChar_append_eq (xs ys : List Char) (h : '=' ∉ xs) :
-    splitFirstChar '=' (xs ++ '=' :: ys) = some (xs, ys) := by
-  induction xs with
-  | nil => simp [splitFirstChar]
-  | cons c cs ih =>
-    simp only [List.mem_cons, not_or] at h
-    simp [splitFirstChar, beq_eq_false_iff_ne.mpr (Ne.symm h.1), ih h.2]
-
-private theorem splitOnCharAux_app_sep (sep : Char) :
-    ∀ (xs ys cur : List Char) (acc : List (List Char)), sep ∉ xs →
-      splitOnCharAux sep (xs ++ sep :: ys) cur acc =
-        splitOnCharAux sep ys [] ((cur.reverse ++ xs) :: acc)
-  | [], _, _, _, _ => by simp [splitOnCharAux]
-  | c :: cs, ys, cur, acc, hx => by
-    simp only [List.mem_cons, not_or] at hx
-    rw [List.cons_append, splitOnCharAux]
-    simp only [beq_eq_false_iff_ne.mpr (Ne.symm hx.1), Bool.false_eq_true, ↓reduceIte]
-    rw [splitOnCharAux_app_sep sep cs ys (c :: cur) acc hx.2]
-    simp [List.reverse_cons, List.append_assoc]
-
-private theorem splitOnCharAux_no_sep (sep : Char) :
-    ∀ (xs cur : List Char) (acc : List (List Char)), sep ∉ xs →
-      splitOnCharAux sep xs cur acc = acc.reverse ++ [cur.reverse ++ xs]
-  | [], _, _, _ => by simp [splitOnCharAux, List.reverse_cons]
-  | c :: cs, cur, acc, hx => by
-    simp only [List.mem_cons, not_or] at hx
-    rw [splitOnCharAux]
-    simp only [beq_eq_false_iff_ne.mpr (Ne.symm hx.1), Bool.false_eq_true, ↓reduceIte]
-    rw [splitOnCharAux_no_sep sep cs (c :: cur) acc hx.2]
-    simp [List.reverse_cons, List.append_assoc]
-
-private theorem splitOnChar_intercalate_eq (sep : Char)
-    (xss : List (List Char)) (hne : xss ≠ []) (h : ∀ xs ∈ xss, sep ∉ xs) :
-    splitOnChar sep (List.intercalate [sep] xss) = xss := by
-  suffices ∀ (zs : List (List Char)) (acc : List (List Char)),
-      zs ≠ [] → (∀ xs ∈ zs, sep ∉ xs) →
-      splitOnCharAux sep (List.intercalate [sep] zs) [] acc = acc.reverse ++ zs by
-    simpa [splitOnChar] using this xss [] hne h
-  intro zs
-  induction zs with
-  | nil => intro _ hn _; exact absurd rfl hn
-  | cons xs rest ih =>
-    intro acc _ hmem
-    cases rest with
-    | nil =>
-      simpa [List.intercalate] using splitOnCharAux_no_sep sep xs [] acc (hmem xs (by simp))
-    | cons y ys =>
-      have hcat : List.intercalate [sep] (xs :: y :: ys) =
-          xs ++ sep :: List.intercalate [sep] (y :: ys) := by simp [List.intercalate]
-      rw [hcat, splitOnCharAux_app_sep sep xs _ [] acc (hmem xs (by simp))]
-      have hrest : ∀ zs ∈ y :: ys, sep ∉ zs := fun zs hz ↦ hmem zs (by simp [hz])
-      simpa [List.reverse_cons, List.append_assoc] using ih (xs :: acc) (by simp) hrest
+  have hmap : s.toList.map (fun c ↦ if c == '+' then ' ' else c) = s.toList := by
+    simpa using List.map_congr_left (f := fun c ↦ if c == '+' then ' ' else c) (g := id)
+      (l := s.toList) fun c hc ↦ by
+        have hne : c ≠ '+' := fun heq ↦ h (heq ▸ hc)
+        simp [hne]
+  simp only [plusToSpace, hmap, String.ofList_toList]
 
 private theorem decodeFormEntry_encode (k v : String) :
     decodeFormEntry (percentEncode k ++ "=" ++ percentEncode v).toList = .ok (k, v) := by
@@ -161,7 +95,7 @@ private theorem decodeFormEntry_encode (k v : String) :
       (percentEncode k).toList ++ '=' :: (percentEncode v).toList := by
     simp [String.toList_append, List.append_assoc]
   unfold decodeFormEntry
-  rw [hlist, splitFirstChar_append_eq _ _ (eq_not_mem_percentEncode k)]
+  rw [hlist, splitFirstChar_append_sep '=' _ _ (eq_not_mem_percentEncode k)]
   simp only [String.ofList_toList, plusToSpace_of_not_mem _ (plus_not_mem_percentEncode k),
     plusToSpace_of_not_mem _ (plus_not_mem_percentEncode v), percentDecode_percentEncode,
     bind, Except.bind, pure, Except.pure]
@@ -173,64 +107,36 @@ theorem decodeFormUrlEncoded_encodeFormUrlEncoded (form : UrlEncodedForm) :
   cases fields with
   | nil => rfl
   | cons hd tl =>
-    let fs := hd :: tl
-    let pairs := fs.map fun (k, v) ↦ percentEncode k ++ "=" ++ percentEncode v
-    let enc := String.intercalate "&" pairs
-    have hneList : enc.toList ≠ [] := by
-      have hlen : 0 < enc.toList.length := by
-        simp [enc, pairs, fs, String.toList_intercalate, String.toList_append]
-        omega
-      intro h; simp [h] at hlen
-    have hneEmpty : enc ≠ "" := fun he ↦ hneList (by simp [he])
-    have hnonempty : enc.isEmpty = false := by
-      cases h : enc.isEmpty with
-      | false => rfl
-      | true => exact absurd (String.isEmpty_iff.mp h) hneEmpty
-    have hdec : String.fromUTF8? enc.toUTF8 = some enc := by
-      simp only [String.toUTF8_eq_toByteArray, String.fromUTF8?, enc.isValidUTF8, ↓reduceDIte]
-      exact congrArg some (by simp)
-    have hbytesNonEmpty : enc.toUTF8.isEmpty = false := by
-      cases h : enc.toUTF8.isEmpty with
+    let pairs := (hd :: tl).map fun (k, v) ↦ percentEncode k ++ "=" ++ percentEncode v
+    have hnonempty : (String.intercalate "&" pairs).isEmpty = false := by
+      cases h : (String.intercalate "&" pairs).isEmpty with
       | false => rfl
       | true =>
-        have hsz : enc.toUTF8.size = 0 := beq_iff_eq.mp (by simpa [ByteArray.isEmpty] using h)
-        have hba : enc.toUTF8 = ByteArray.empty := by
-          cases hb : enc.toUTF8 with
-          | mk arr =>
-            have : arr.size = 0 := by
-              rw [hb] at hsz; exact hsz
-            have ha : arr = #[] := Array.eq_empty_of_size_eq_zero this
-            rw [ha]; rfl
-        rw [hba] at hdec
-        have : enc = "" := by
-          change some "" = some enc at hdec
-          exact (Option.some.inj hdec).symm
-        exact absurd this hneEmpty
-    unfold decodeFormUrlEncoded encodeFormUrlEncoded
-    change (if enc.toUTF8.isEmpty then _ else _) = _
-    rw [hbytesNonEmpty]
-    dsimp only
-    rw [hdec]
-    dsimp only
-    rw [hnonempty]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    have hlist : enc.toList = List.intercalate ['&'] (pairs.map String.toList) := by
-      simp [enc, String.toList_intercalate]
-    rw [hlist, splitOnChar_intercalate_eq '&' _ (by simp [pairs, fs])]
-    · have hmap : (pairs.map String.toList).mapM decodeFormEntry = .ok fs := by
-        clear hneList hneEmpty hnonempty hbytesNonEmpty hlist hdec enc
-        dsimp only [pairs]
-        induction fs with
-        | nil => rfl
-        | cons p rest ih =>
-          simp only [List.map_cons, List.mapM_cons, decodeFormEntry_encode p.1 p.2,
-            ih, bind, Except.bind, pure, Except.pure]
-      simp [hmap, Except.map, fs]
-    · intro xs hxs
-      simp only [pairs, List.mem_map] at hxs
+        have hlen := congrArg (fun s ↦ s.toList.length) (String.isEmpty_iff.mp h)
+        simp [pairs, String.toList_intercalate, String.toList_append] at hlen
+    have hlist : (String.intercalate "&" pairs).toList =
+        List.intercalate ['&'] (pairs.map String.toList) := by
+      simp [String.toList_intercalate]
+    have hnoAmp : ∀ xs ∈ pairs.map String.toList, '&' ∉ xs := by
+      intro xs hxs; simp only [pairs, List.mem_map] at hxs
       rcases hxs with ⟨_, ⟨⟨k, v⟩, _, rfl⟩, rfl⟩
       simp only [String.toList_append, List.mem_append, not_or]
       exact ⟨⟨amp_not_mem_percentEncode k, by decide⟩, amp_not_mem_percentEncode v⟩
+    have hmap : ∀ (fs : List (String × String)),
+        (fs.map fun (k, v) ↦ (percentEncode k ++ "=" ++ percentEncode v).toList).mapM
+          decodeFormEntry = .ok fs := fun fs ↦ by
+      induction fs with
+      | nil => rfl
+      | cons p rest ih =>
+        simp only [List.map_cons, List.mapM_cons, decodeFormEntry_encode p.1 p.2, ih,
+          bind, Except.bind, pure, Except.pure]
+    have hnePairs : pairs.map String.toList ≠ [] := by simp [pairs]
+    dsimp only [pairs] at hnonempty hlist hnoAmp hnePairs
+    simp only [encodeFormUrlEncoded, decodeFormUrlEncoded, String.toUTF8_eq_toByteArray,
+      fromUTF8?_toByteArray]
+    rw [hnonempty, hlist, splitOnChar_intercalate '&' _ hnePairs hnoAmp]
+    simp only [Bool.false_eq_true, ↓reduceIte, List.map_map, Function.comp_def, hmap (hd :: tl),
+      Except.map]
 
 /-! ## Multipart form-data (`multipart/form-data`) -/
 
@@ -274,6 +180,33 @@ end MultipartForm
 def validMultipartHeaderValue (s : String) : Bool :=
   s.toList.all fun c ↦ c != '\r' && c != '\n' && c != '\x00'
 
+/-- Escape a string for inclusion inside an HTTP double-quoted parameter value, stripping CR, LF,
+and NUL bytes and backslash-escaping `\` and `"`. -/
+def escapeHttpQuotedString (s : String) : String :=
+  String.ofList <| s.toList.flatMap fun
+    | '\r' | '\n' | '\x00' => []
+    | '\\' => ['\\', '\\']
+    | '"' => ['\\', '"']
+    | c => [c]
+
+/-- Parse an HTTP quoted-string parameter value left-to-right, unescaping `\c` → `c` and
+requiring an unescaped closing `"` at the end of input. Returns `none` for malformed quoted
+strings (such as unterminated `"a\"` or unescaped interior quotes); unquoted values are returned
+as `some raw`. -/
+def unquoteHttpString? (raw : String) : Option String :=
+  match raw.toList with
+  | '"' :: rest => go rest false []
+  | _ => some raw
+where
+  /-- Tail-recursive left-to-right unescaper requiring an unescaped closing `"` at end of input. -/
+  go : List Char → Bool → List Char → Option String
+    | [], _, _ => none
+    | c :: cs, true, acc => go cs false (c :: acc)
+    | '\\' :: cs, false, acc => go cs true acc
+    | ['"'], false, acc => some (String.ofList acc.reverse)
+    | '"' :: _ :: _, false, _ => none
+    | c :: cs, false, acc => go cs false (c :: acc)
+
 /-- Split a string on `;` while ignoring `;` inside double-quoted segments (honoring `\"`). -/
 def splitOnSemiQuoted (s : String) : List String :=
   go s.toList false false [] []
@@ -284,14 +217,9 @@ where
     | c :: cs, true, true, cur, acc => go cs true false (c :: cur) acc
     | '\\' :: cs, true, false, cur, acc => go cs true true ('\\' :: cur) acc
     | '"' :: cs, inQ, false, cur, acc => go cs (!inQ) false ('"' :: cur) acc
-    | ';' :: cs, false, false, cur, acc => go cs false false [] (String.ofList cur.reverse :: acc)
+    | ';' :: cs, false, false, cur, acc =>
+      go cs false false [] (String.ofList cur.reverse :: acc)
     | c :: cs, inQ, esc, cur, acc => go cs inQ esc (c :: cur) acc
-
-/-- Strip one matching pair of surrounding double quotes from a parameter value. -/
-def unquoteParamValue (raw : String) : String :=
-  if raw.startsWith "\"" && raw.endsWith "\"" && raw.length ≥ 2 then
-    String.ofList ((raw.toList.drop 1).dropLast)
-  else raw
 
 /-- Extract the `boundary` parameter from a `multipart/form-data` `Content-Type` header using
 quote-aware `;` splitting. -/
@@ -299,18 +227,16 @@ def extractMultipartBoundary (contentType : String) : Option String :=
   match splitOnSemiQuoted contentType with
   | [] => none
   | essence :: params =>
-    if asciiToLower (trimAsciiWs essence) != "multipart/form-data" then
-      none
+    if asciiToLower (trimAsciiWs essence) != "multipart/form-data" then none
     else
       params.findSome? fun seg ↦
         match splitFirstChar '=' (trimAsciiWs seg).toList with
         | none => none
         | some (k, v) =>
-          if asciiToLower (trimAsciiWs (String.ofList k)) != "boundary" then
-            none
+          if asciiToLower (trimAsciiWs (String.ofList k)) != "boundary" then none
           else
-            let unquoted := unquoteParamValue (trimAsciiWs (String.ofList v))
-            if unquoted.isEmpty || unquoted.length > 70 then none else some unquoted
+            (unquoteHttpString? (trimAsciiWs (String.ofList v))).filter
+              fun u ↦ !u.isEmpty && u.length ≤ 70
 
 /-- Compare `needle` against the slice of `haystack` starting at `start` without allocating. -/
 def bytesEqualAt (haystack needle : ByteArray) (start : Nat) : Bool :=
@@ -320,8 +246,7 @@ where
   /-- Tail-recursive zero-allocation byte comparison loop. -/
   go (j : Nat) (hBound : start + needle.size ≤ haystack.size) : Bool :=
     if hj : j < needle.size then
-      if haystack.get! (start + j) == needle.get! j then
-        go (j + 1) hBound
+      if haystack[start + j]'(by omega) == needle[j]'hj then go (j + 1) hBound
       else false
     else true
   termination_by needle.size - j
@@ -335,12 +260,9 @@ def findBytesAt (haystack needle : ByteArray) (pos : Nat) : Option Nat :=
 where
   /-- Tail-recursive byte search loop. -/
   go (hPos : 0 < needle.size) (i : Nat) : Option Nat :=
-    if h : i + needle.size > haystack.size then
-      none
-    else if bytesEqualAt haystack needle i then
-      some i
-    else
-      go hPos (i + 1)
+    if h : i + needle.size > haystack.size then none
+    else if bytesEqualAt haystack needle i then some i
+    else go hPos (i + 1)
   termination_by haystack.size - i
   decreasing_by omega
 
@@ -366,8 +288,7 @@ private theorem findBytesAt_ge (haystack needle : ByteArray) (pos idx : Nat)
 /-- Total byte-sequence splitter handling empty separators cleanly. -/
 def splitBytes (haystack sep : ByteArray) (pos : Nat)
     (acc : List ByteArray) : List ByteArray :=
-  if sep.size = 0 then
-    (haystack.extract pos haystack.size :: acc).reverse
+  if sep.size = 0 then (haystack.extract pos haystack.size :: acc).reverse
   else
     match _hfind : findBytesAt haystack sep pos with
     | none => (haystack.extract pos haystack.size :: acc).reverse
@@ -390,12 +311,12 @@ def boundaryFree (form : MultipartForm) (candidate : String) : Bool :=
   let needle := ("--" ++ candidate).toUTF8
   form.parts.all fun p ↦
     !bytesContain p.body needle &&
-    !bytesContain (percentEncode p.name).toUTF8 needle &&
-    (p.filename.all fun f ↦ !bytesContain (percentEncode f).toUTF8 needle) &&
+    !bytesContain (escapeHttpQuotedString p.name).toUTF8 needle &&
+    (p.filename.all fun f ↦ !bytesContain (escapeHttpQuotedString f).toUTF8 needle) &&
     (p.contentType.all fun c ↦ !bytesContain c.toUTF8 needle)
 
 /-- Pick a short RFC 2046-compliant boundary (always ≤ 70 chars) absent from all part payloads
-and metadata. Scans deterministic candidates first before falling back to a bounded prefix. -/
+and metadata. Scans deterministic candidates before falling back to a bounded prefix. -/
 def pickMultipartBoundary (form : MultipartForm) : String :=
   go 0
 where
@@ -408,10 +329,9 @@ where
   termination_by 1024 - n
   decreasing_by omega
 
-/-- Encode a `MultipartForm` into `(contentTypeHeader, bodyBytes)`. Part names and filenames
-are percent-encoded inside double quotes so arbitrary characters are transported losslessly,
-and CR/LF/NUL bytes are stripped from per-part `Content-Type` values to prevent header
-injection. -/
+/-- Encode a `MultipartForm` into `(contentTypeHeader, bodyBytes)`. Part names and filenames are
+escaped as HTTP quoted strings (stripping CR/LF/NUL and escaping `\` and `"`), and CR/LF/NUL bytes
+are stripped from per-part `Content-Type` headers to prevent header injection. -/
 def encodeMultipart (form : MultipartForm) : String × ByteArray :=
   let boundary := pickMultipartBoundary form
   let ct := "multipart/form-data; boundary=" ++ boundary
@@ -420,9 +340,9 @@ def encodeMultipart (form : MultipartForm) : String × ByteArray :=
   let sep := "\r\n\r\n".toUTF8
   let body := form.parts.foldl (init := ByteArray.empty) fun acc p ↦
     let disp :=
-      "Content-Disposition: form-data; name=\"" ++ percentEncode p.name ++ "\"" ++
+      "Content-Disposition: form-data; name=\"" ++ escapeHttpQuotedString p.name ++ "\"" ++
       match p.filename with
-      | some f => "; filename=\"" ++ percentEncode f ++ "\""
+      | some f => "; filename=\"" ++ escapeHttpQuotedString f ++ "\""
       | none => ""
     let hdr :=
       match p.contentType with
@@ -439,13 +359,11 @@ def parseQuotedParam? (seg key : String) : Option String :=
   match splitFirstChar '=' (trimAsciiWs seg).toList with
   | none => none
   | some (k, v) =>
-    if asciiToLower (trimAsciiWs (String.ofList k)) != key then
-      none
-    else
-      some (unquoteParamValue (trimAsciiWs (String.ofList v)))
+    if asciiToLower (trimAsciiWs (String.ofList k)) != key then none
+    else unquoteHttpString? (trimAsciiWs (String.ofList v))
 
-/-- Parse a single raw multipart section (`headers\r\n\r\nbody`). Uses `percentDecode` on
-`Content-Disposition` `name` and `filename` values to match `encodeMultipart` losslessly. -/
+/-- Parse a single raw multipart section (`headers\r\n\r\nbody`). Unquotes `Content-Disposition`
+`name` and `filename` values using `unquoteHttpString?` (preserving literal `%` sequences). -/
 def parseMultipartSection (raw : ByteArray) : Except DecodeError MultipartPart := do
   let sep := "\r\n\r\n".toUTF8
   let some idx := findBytesAt raw sep 0
@@ -454,11 +372,10 @@ def parseMultipartSection (raw : ByteArray) : Except DecodeError MultipartPart :
   let body := raw.extract (idx + sep.size) raw.size
   let some hdrText := String.fromUTF8? hdrBytes
     | .error (.parseError "UTF-8 multipart headers" "invalid UTF-8")
-  let lines := hdrText.splitOn "\r\n"
   let mut name? : Option String := none
   let mut filename? : Option String := none
   let mut ct? : Option String := none
-  for line in lines do
+  for line in hdrText.splitOn "\r\n" do
     match splitFirstChar ':' line.toList with
     | none => pure ()
     | some (k, v) =>
@@ -466,10 +383,8 @@ def parseMultipartSection (raw : ByteArray) : Except DecodeError MultipartPart :
       let hv := trimAsciiWs (String.ofList v)
       if hk == "content-disposition" then
         for param in splitOnSemiQuoted hv do
-          if let some n := parseQuotedParam? param "name" then
-            name? := some (← percentDecode n)
-          else if let some f := parseQuotedParam? param "filename" then
-            filename? := some (← percentDecode f)
+          if let some n := parseQuotedParam? param "name" then name? := some n
+          else if let some f := parseQuotedParam? param "filename" then filename? := some f
       else if hk == "content-type" then
         if !validMultipartHeaderValue hv then
           .error (.invalidValue "invalid Content-Type header in multipart part")
@@ -483,32 +398,25 @@ def parseMultipartSections (dashDash crlf : ByteArray) :
     List ByteArray → List MultipartPart → Except DecodeError (List MultipartPart)
   | [], _ => .error (.parseError "multipart body" "missing closing boundary")
   | sec :: more, acc => do
-    if sec.size ≥ 2 && bytesEqualAt sec dashDash 0 then
-      pure acc.reverse
+    if sec.size ≥ 2 && bytesEqualAt sec dashDash 0 then pure acc.reverse
+    else if sec.size < 4 || !bytesEqualAt sec crlf 0 ||
+        !bytesEqualAt sec crlf (sec.size - 2) then
+      .error (.parseError "multipart framing" "part missing CRLF boundary framing")
     else
-      if sec.size < 4 || !bytesEqualAt sec crlf 0 ||
-          !bytesEqualAt sec crlf (sec.size - 2) then
-        .error (.parseError "multipart framing" "part missing CRLF boundary framing")
-      else
-        let trimmed := sec.extract 2 (sec.size - 2)
-        let part ← parseMultipartSection trimmed
-        parseMultipartSections dashDash crlf more (part :: acc)
+      let part ← parseMultipartSection (sec.extract 2 (sec.size - 2))
+      parseMultipartSections dashDash crlf more (part :: acc)
 
 /-- Decode a `multipart/form-data` body given its `Content-Type` header. Requires a closing
-`--<boundary>--` delimiter, ignores any epilogue after it, and enforces CRLF framing around
-each non-closing part section. -/
+`--<boundary>--` delimiter, ignores any epilogue after it, and enforces CRLF framing around each
+non-closing part section. -/
 def decodeMultipart (contentType : String) (bytes : ByteArray) :
     Except DecodeError MultipartForm := do
   let some boundary := extractMultipartBoundary contentType
     | .error (.parseError "multipart/form-data boundary" contentType)
-  let delim := ("--" ++ boundary).toUTF8
-  let crlf := "\r\n".toUTF8
-  let dashDash := "--".toUTF8
-  let sections := splitBytes bytes delim 0 []
+  let sections := splitBytes bytes ("--" ++ boundary).toUTF8 0 []
   match sections with
   | [] | [_] => .error (.parseError "multipart body" "missing opening boundary")
   | _preamble :: rest =>
-    let parts ← parseMultipartSections dashDash crlf rest []
-    pure ⟨parts⟩
+    (parseMultipartSections "--".toUTF8 "\r\n".toUTF8 rest []).map MultipartForm.mk
 
 end PolyFunServer.Api

@@ -15,7 +15,7 @@ API introspection. `LawfulHttpResponseCodec` certifies lossless round-tripping.
 * `Unit` at `.noContent` (204 No Content, empty body).
 * `PlainText` at any status (`text/plain; charset=utf-8`).
 * Any `[HasSchema α]` at any status (low-priority default JSON codec).
-* `Except E α` at any `SuccessStatus` with `[HttpErrorCodec E]` and
+* `Except E α` at any `SuccessStatus` with `[HasSchema E]`, `[ErrorStatus E]`, and
   `[HttpResponseCodec status α]` (2xx decodes `.ok`, non-2xx decodes `.error`).
 * `WithHeader name α resp` attaching a typed response header on top of any response codec.
 -/
@@ -40,8 +40,6 @@ inductive ResponseSchema : Type where
   | withSetCookie (name : String) (atom : Scalar) (inner : ResponseSchema)
   /-- Negotiated response returning either JSON or plain text. -/
   | negotiated (jsonSchema : Schema)
-  /-- Dynamic status/header/body response. -/
-  | custom
   /-- Fallible response returning either a typed error schema (non-2xx) or `okSchema` (2xx). -/
   | fallible (errSchema : Schema) (okSchema : ResponseSchema)
   deriving Repr
@@ -157,12 +155,12 @@ instance (priority := low) instLawfulHttpResponseCodecJson (status : Std.Http.St
 
 /-- Fallible response codec for `Except E α`; lawful whenever `SuccessStatus status` holds. -/
 instance (priority := high) instHttpResponseCodecExcept (status : Std.Http.Status)
-    (E α : Type)
-    [ie : HttpErrorCodec E] [ia : HttpResponseCodec status α] :
+    (E α : Type) [ie : HasSchema E] [es : ErrorStatus E]
+    [ia : HttpResponseCodec status α] :
     HttpResponseCodec status (Except E α) where
   encodeResp
     | .ok a => ia.encodeResp a
-    | .error e => ⟨ie.toStatus e, [], .json (HasSchema.encodeJson e)⟩
+    | .error e => ⟨es.toStatus e, [], .json (HasSchema.encodeJson e)⟩
   decodeResp resp :=
     if isSuccessStatus resp.status then
       (ia.decodeResp resp).map .ok
@@ -170,10 +168,10 @@ instance (priority := high) instHttpResponseCodecExcept (status : Std.Http.Statu
       match resp.body with
       | .json j => do
         let e ← HasSchema.decodeJson (α := E) j
-        if statusCodeEq resp.status (ie.toStatus e) then
+        if statusCodeEq resp.status (es.toStatus e) then
           pure (.error e)
         else
-          .error (.parseError s!"status {(ie.toStatus e).toCode}" s!"{resp.status.toCode}")
+          .error (.parseError s!"status {(es.toStatus e).toCode}" s!"{resp.status.toCode}")
       | _ => .error (.parseError "json error body" "non-json")
   describe := .fallible ie.schema ia.describe
 
@@ -195,7 +193,7 @@ instance (priority := low) (status : Std.Http.Status) (α : Type) [HasSchema α]
 
 instance (priority := high) instLawfulHttpResponseCodecExcept (status : Std.Http.Status)
     [hs : SuccessStatus status] (E α : Type)
-    [ie : HttpErrorCodec E] [le : LawfulHttpErrorCodec E]
+    [ie : HasSchema E] [LawfulHasSchema E] [es : ErrorStatus E]
     [ia : HttpResponseCodec status α] [la : LawfulHttpResponseCodec status α]
     [ps : PreservesStatus status α] :
     LawfulHttpResponseCodec status (Except E α) where
@@ -204,7 +202,7 @@ instance (priority := high) instLawfulHttpResponseCodecExcept (status : Std.Http
       simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp, ps.status_eq,
         hs.isSuccess, la.decode_encode, Except.map]
     | .error e => by
-      simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp, le.status_nonSuccess,
+      simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp, es.status_nonSuccess,
         LawfulHasSchema.decodeJson_encodeJson, bind, Except.bind, pure, Except.pure]
 
 /-- Response codec attaching a typed header `name` on top of an inner `HttpResponseCodec`. -/
@@ -277,27 +275,6 @@ instance instPreservesStatusWithSetCookie (status : Std.Http.Status)
     [ir : HttpResponseCodec status resp] [ps : PreservesStatus status resp] :
     PreservesStatus status (WithSetCookie name α attrs resp) where
   status_eq w := ps.status_eq w.body
-
-/-- Dynamic response carrying arbitrary HTTP status, headers, and body. Does intentionally not
-implement `PreservesStatus`, preventing accidental nesting inside `Except E CustomResponse`. -/
-structure CustomResponse where
-  /-- HTTP status code to emit. -/
-  status : Std.Http.Status
-  /-- Response headers. -/
-  headers : List (String × String) := []
-  /-- Response body payload. -/
-  body : HttpBody := .empty
-  deriving Repr
-
-/-- Pass-through response codec for `CustomResponse` (mounted at `.ok` by convention). -/
-instance instHttpResponseCodecCustomResponse : HttpResponseCodec .ok CustomResponse where
-  encodeResp c := ⟨c.status, c.headers, c.body⟩
-  decodeResp resp := .ok ⟨resp.status, resp.headers, resp.body⟩
-  describe := .custom
-
-instance instLawfulHttpResponseCodecCustomResponse :
-    LawfulHttpResponseCodec .ok CustomResponse where
-  decode_encode _ := rfl
 
 instance instLawfulHttpResponseCodecWithHeader (status : Std.Http.Status)
     (name : String) (α : Type) [ia : HasAtom α] [LawfulHasAtom α] (resp : Type)

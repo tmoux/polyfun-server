@@ -37,13 +37,19 @@ inductive ItemErr where
   | conflict
   deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
-instance : HttpErrorCodec ItemErr where
+instance : ErrorStatus ItemErr where
   toStatus
     | .notFound => .notFound
     | .conflict => .conflict
 
-instance : LawfulHttpErrorCodec ItemErr where
-  status_nonSuccess e := by cases e <;> rfl
+private inductive MissingStatusErr where
+  | oops
+  deriving HasSchema
+
+/-- error: failed to synthesize
+  HttpResponseCodec Std.Http.Status.ok (Except MissingStatusErr String) -/
+#guard_msgs (substring := true) in
+#synth HttpResponseCodec .ok (Except MissingStatusErr String)
 
 /-! ## Stateless API specification -/
 

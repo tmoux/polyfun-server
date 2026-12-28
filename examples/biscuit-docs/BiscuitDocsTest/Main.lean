@@ -1,4 +1,5 @@
 import BiscuitDocs
+import PolyFunServer.Api.Introspect
 
 /-!
 # End-to-end live TCP + SQLite + Ed25519 Biscuit tests for BiscuitDocs

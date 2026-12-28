@@ -36,11 +36,8 @@ inductive ItemErr where
   | missing
   deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
-instance : HttpErrorCodec ItemErr where
+instance : ErrorStatus ItemErr where
   toStatus | .missing => .notFound
-
-instance : LawfulHttpErrorCodec ItemErr where
-  status_nonSuccess | .missing => rfl
 
 /-- `POST /login` in `anon` transitions (`.consume`) into `active user`. -/
 abbrev loginEp : Endpoint SessionState :=

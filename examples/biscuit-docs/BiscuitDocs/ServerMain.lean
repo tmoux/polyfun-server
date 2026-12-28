@@ -1,4 +1,5 @@
 import BiscuitDocs
+import PolyFunServer.Api.Introspect
 
 /-!
 # `docshare_server` executable

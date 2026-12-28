@@ -88,16 +88,13 @@ inductive DocError where
   | versionConflict (currentVersion : Nat)
   deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
-instance : HttpErrorCodec DocError where
+instance : ErrorStatus DocError where
   toStatus
     | .invalidInput _ => .badRequest
     | .userExists => .conflict
     | .invalidCredentials => .unauthorized
     | .notFound => .notFound
     | .versionConflict _ => .conflict
-
-instance : LawfulHttpErrorCodec DocError where
-  status_nonSuccess e := by cases e <;> rfl
 
 /-! ## Wire request and response records -/
 

@@ -4,7 +4,7 @@ packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
 testDriver = "PolyFunServer.ApiTest"
 lintDriver = "batteries/runLinter"
-lintDriverArgs = ["PolyFunServer.Api"]
+lintDriverArgs = ["PolyFunServer.Api", "PolyFunServer.Api.Introspect"]
 
 [leanOptions]
 pp.unicode.fun = true

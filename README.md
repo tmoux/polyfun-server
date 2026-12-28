@@ -79,7 +79,7 @@ polyfun-server-core
 - `packages/polyfun-server-api` (`PolyFunServer.Api`):
   - Pure typed HTTP wire model (`HttpBody`, `HttpRequest`, `HttpResponse`,
     `HttpWire`) over `Std.Http.Method` and `Std.Http.Status`, typed response &
-    error codecs (`HttpErrorCodec`, `LawfulHttpErrorCodec`, `HttpResponseCodec`,
+    error codecs (`ErrorStatus`, `HttpResponseCodec`,
     `LawfulHttpResponseCodec`, `WireRep`, `LawfulWireRep`, `WithHeader`,
     `PlainText`, `HttpError`, `RouteError.unauthorized` / `.forbidden`),
     modular first-class combinator DSL (`Guard`, `Request`, `Endpoint`, `Spec`,
@@ -96,9 +96,10 @@ polyfun-server-core
     `api_lawful` / `api_borrow_stays` tactics (with `@[api_spec_simp]` and
     parameterized `deriving ApiGroup`), HTTP primitives (cookies, forms,
     multipart uploads, content negotiation, catch-all paths, multi-value query
-    and header parameters), static introspection (`ApiSpec.formatRouteTable`,
-    Draft 2020-12 JSON Schema export with `.dict`/`$defs`/`$ref`, service
-    manifest, collision-free DOT/Mermaid state-graph export), compiled
+    and header parameters), opt-in static introspection
+    (`PolyFunServer.Api.Introspect`: `ApiSpec.formatRouteTable`, Draft 2020-12
+    JSON Schema export with `.dict`/`$defs`/`$ref` and `JsonEncodingOptions`,
+    service manifest, collision-free DOT/Mermaid state-graph export), compiled
     prefix-trie router (`TrieRouter`, `httpServerFast`, `httpServerFastExcept`)
     proven equivalent to linear routing, and split soundness modules
     (`Soundness.Parts`, `Soundness.Route`, `Soundness.Middleware`).

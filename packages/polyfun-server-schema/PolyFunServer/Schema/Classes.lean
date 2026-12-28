@@ -364,7 +364,13 @@ instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β]
     | .inl a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]
     | .inr b => by simp [HasSchema.ofWire, HasSchema.toWire, lb.ofWire_toWire, Except.map]
 
-instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α] : HasSchema (Except ε α) where
+namespace ExceptSchema
+
+/-- Opt-in `HasSchema` instance for `Except ε α`. Scoped so that `Except E α` HTTP endpoints
+cannot silently fall back to `200 OK` JSON when `ErrorStatus E` is missing; do not
+`open scoped PolyFunServer.Schema.ExceptSchema` in modules declaring HTTP endpoints. -/
+scoped instance instHasSchemaExcept {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α] :
+    HasSchema (Except ε α) where
   schema := .tagged (.cons "error" none ie.schema (.cons "ok" none ia.schema .nil))
   toWire
     | .error e => .inl (ie.toWire e)
@@ -374,13 +380,15 @@ instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α] : HasSchema (Exc
     | .inr (.inl wa) => (ia.ofWire wa).map .ok
     | .inr (.inr x)  => nomatch x
 
-instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α]
+scoped instance instLawfulHasSchemaExcept {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α]
     [le : LawfulHasSchema ε] [la : LawfulHasSchema α] : LawfulHasSchema (Except ε α) where
   wf := by
     simp [HasSchema.schema, Schema.WF, Schema.WFFor, Entries.WFFor, Entries.names, le.wf, la.wf]
   ofWire_toWire
     | .error e => by simp [HasSchema.ofWire, HasSchema.toWire, le.ofWire_toWire, Except.map]
     | .ok a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]
+
+end ExceptSchema
 
 /-- Generic `HasSchema` instance for decidable subtype refinements. -/
 instance (priority := default + 1) {α : Type} [HasSchema α]

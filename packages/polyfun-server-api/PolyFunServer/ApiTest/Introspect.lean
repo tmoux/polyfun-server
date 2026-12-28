@@ -1,4 +1,5 @@
 import PolyFunServer.Api
+import PolyFunServer.Api.Introspect
 
 /-!
 # Tests for `PolyFunServer.Api.Introspect`
@@ -114,7 +115,7 @@ private def sampleUnionSchema : Schema :=
   containsSubstr txt "\"const\":\"err\"" &&
   containsSubstr txt "\"description\":\"Success\""
 
--- All 8 `ResponseSchema` constructors export expected fields.
+-- All 7 `ResponseSchema` constructors export expected fields.
 #guard
   (ResponseSchema.toJsonSchema .empty).getObjValAs? String "kind" == .ok "empty" &&
   (ResponseSchema.toJsonSchema (.json (.scalar .string))).getObjValAs? String "contentType" ==
@@ -127,7 +128,6 @@ private def sampleUnionSchema : Schema :=
     "cookie" == .ok "sid" &&
   containsSubstr (ResponseSchema.toJsonSchema (.negotiated (.scalar .bool))).compress
     "\"variants\"" &&
-  (ResponseSchema.toJsonSchema .custom).getObjValAs? String "kind" == .ok "custom" &&
   containsSubstr
     (ResponseSchema.toJsonSchema (.fallible (.scalar .string) (.json (.scalar .nat)))).compress
     "\"error\""
@@ -284,5 +284,78 @@ private abbrev demoApi : ApiSpec Phase :=
   let txt := (RecSchema.toJsonSchema (.recDef "a/b~c %#" [("a/b~c %#", .any)])).compress
   containsSubstr txt "\"$ref\":\"#/$defs/a~1b~0c%20%25%23\"" &&
   containsSubstr txt "\"$id\":\"urn:polyfun:rec:a~1b~0c%20%25%23\""
+
+-- `JsonEncodingOptions`: `.external`, `.internal`, `.adjacent`, and `.wrapped`.
+private def internalUnionSchema : Schema :=
+  .tagged <|
+    .cons "ping" (some "Empty variant") (.record .nil) <|
+    .cons "user" none (.record (.cons "id" none (.scalar .nat) .nil)) <|
+    .nil
+
+#guard internalUnionSchema.WFFor { tagStyle := .internal "kind" } == true
+
+#guard
+  let txt := (Schema.toJsonSchema sampleUnionSchema { tagStyle := .external }).compress
+  containsSubstr txt "\"oneOf\"" &&
+  containsSubstr txt "\"properties\":{\"ok\":" &&
+  containsSubstr txt "\"required\":[\"ok\"]" &&
+  containsSubstr txt "\"properties\":{\"err\":" &&
+  containsSubstr txt "\"required\":[\"err\"]" &&
+  containsSubstr txt "\"description\":\"Success\""
+
+#guard
+  let txt := (Schema.toJsonSchema internalUnionSchema { tagStyle := .internal "kind" }).compress
+  containsSubstr txt "\"kind\":{\"const\":\"ping\"}" &&
+  containsSubstr txt "\"required\":[\"kind\"]" &&
+  containsSubstr txt "\"description\":\"Empty variant\"" &&
+  containsSubstr txt "\"kind\":{\"const\":\"user\"}" &&
+  containsSubstr txt "\"id\":{" &&
+  containsSubstr txt "\"required\":[\"kind\",\"id\"]"
+
+#guard
+  let txt := (Schema.toJsonSchema sampleUnionSchema { tagStyle := .internal "kind" }).compress
+  containsSubstr txt "\"kind\":{\"const\":\"ok\"}" &&
+  containsSubstr txt "\"value\":" &&
+  containsSubstr txt "\"required\":[\"kind\",\"value\"]"
+
+#guard
+  let txt :=
+    (Schema.toJsonSchema sampleUnionSchema { tagStyle := .adjacent "type" "data" }).compress
+  containsSubstr txt "\"type\":{\"const\":\"ok\"}" &&
+  containsSubstr txt "\"data\":" &&
+  containsSubstr txt "\"required\":[\"type\",\"data\"]" &&
+  containsSubstr txt "\"description\":\"Success\""
+
+#guard
+  let txt :=
+    (Schema.toJsonSchema (.option (.scalar .string)) { optionStyle := .wrapped }).compress
+  containsSubstr txt "\"anyOf\"" &&
+  containsSubstr txt "\"some\"" &&
+  containsSubstr txt "\"additionalProperties\":false"
+
+-- `.named` wrapping `.record` under `.internal`, plus non-default `opts` propagation.
+private def namedInternalUnion : Schema :=
+  .tagged <|
+    .cons "user" (some "Outer desc")
+      (.named "User" (some "Inner desc") (.record (.cons "id" none (.scalar .nat) .nil)))
+      .nil
+
+#guard namedInternalUnion.WFFor { tagStyle := .internal "kind" } == true
+#guard
+  let txt := (Schema.toJsonSchema namedInternalUnion { tagStyle := .internal "kind" }).compress
+  containsSubstr txt "\"title\":\"User\"" &&
+  containsSubstr txt "\"additionalProperties\":false" &&
+  containsSubstr txt "\"kind\":{\"const\":\"user\"}" &&
+  containsSubstr txt "\"required\":[\"kind\",\"id\"]" &&
+  containsSubstr txt "\"description\":\"Outer desc\""
+
+#guard
+  let opts : JsonEncodingOptions := { tagStyle := .external }
+  let rsTxt := (ResponseSchema.toJsonSchema (.json sampleUnionSchema) opts).compress
+  let sumApi : ApiSpec Unit := ApiSpec.endpoint ("u" :> ReqBody (Sum String Int) :> Post PlainText)
+  let mTxt := (sumApi.toJsonManifest "demo" "1.0.0" opts).compress
+  containsSubstr rsTxt "\"properties\":{\"ok\":" &&
+  containsSubstr mTxt "\"properties\":{\"inl\":" &&
+  containsSubstr mTxt "\"required\":[\"inl\"]"
 
 end PolyFunServer.ApiTest.Introspect

@@ -5,12 +5,14 @@ public import PolyFunServer.Api.Compile
 /-!
 # Static API introspection, JSON Schema export, and state-graph rendering
 
-Provides machine- and human-readable exports derived directly from `ApiSpec`, `Endpoint`,
-`RoutePart`, `ResponseSchema`, and `PolyFunServer.Schema`:
+Opt-in module (excluded from the `PolyFunServer.Api` umbrella) providing machine- and
+human-readable exports derived directly from `ApiSpec`, `Endpoint`, `RoutePart`,
+`ResponseSchema`, and `PolyFunServer.Schema`:
 
 * Route-table pretty-printing (`EndpointDoc.formatRow`, `ApiSpec.formatRouteTable`).
 * Draft 2020-12 JSON Schema export (`Scalar.toJsonSchema`, `Scalar.toTextJsonSchema`,
-  `Schema.toJsonSchema`, `ResponseSchema.toJsonSchema`).
+  `RecSchema.toJsonSchema`, `Schema.toJsonSchema`, `ResponseSchema.toJsonSchema`) parameterized
+  by `JsonEncodingOptions` (defaulting to `{}`).
 * Full service manifest JSON export (`Endpoint.toJsonManifest`, `ApiSpec.toJsonManifest`).
 * State-machine graph exporters (`StateTransitionEdge`, `ApiSpec.activeRoutesFrom`,
   `formatDotGraph`, `formatMermaidGraph`) with collision-free synthetic IDs and escaping.
@@ -40,6 +42,71 @@ def singleLine (s : String) : String :=
     | '\n' => [' ']
     | c => [c]
 
+/-- Construct a JSON Schema array descriptor. -/
+def mkArraySchema (elem : Json) : Json :=
+  Json.mkObj [("type", Json.str "array"), ("items", elem)]
+
+/-- Construct a JSON Schema string-keyed dictionary descriptor. -/
+def mkDictSchema (val : Json) : Json :=
+  Json.mkObj [("type", Json.str "object"), ("additionalProperties", val)]
+
+/-- Construct a closed JSON Schema object descriptor with required properties. -/
+def mkObjectSchema (props : List (String × Json)) (req : List String) : Json :=
+  Json.mkObj
+    [ ("type", Json.str "object")
+    , ("properties", Json.mkObj props)
+    , ("required", Json.arr (req.map Json.str).toArray)
+    , ("additionalProperties", Json.bool false) ]
+
+/-- Construct a nullable JSON Schema `anyOf: [{"type": "null"}, branch]`. -/
+def mkNullableSchema (branch : Json) : Json :=
+  Json.mkObj [("anyOf", Json.arr #[Json.mkObj [("type", Json.str "null")], branch])]
+
+/-- Attach an optional `"description"` field to a JSON Schema object. -/
+def withDesc (desc? : Option String) (base : Json) : Json :=
+  match desc?, base with
+  | some d, .obj kvs => Json.mkObj (kvs.toList ++ [("description", Json.str d)])
+  | _, _ => base
+
+/-- Construct an adjacently tagged union branch `{tagField: {"const": tag}, valField: schema}`. -/
+def mkAdjacentTaggedBranch (tagField valField tag : String) (valSchema : Json)
+    (desc? : Option String := none) : Json :=
+  withDesc desc? <| mkObjectSchema
+    [(tagField, Json.mkObj [("const", Json.str tag)]), (valField, valSchema)]
+    [tagField, valField]
+
+/-- Construct an externally tagged union branch `{tag: schema}`. -/
+def mkExternalTaggedBranch (tag : String) (valSchema : Json)
+    (desc? : Option String := none) : Json :=
+  withDesc desc? <| mkObjectSchema [(tag, valSchema)] [tag]
+
+/-- Construct an internally tagged union branch matching `Entries.encodeTaggedWith` for `.internal`.
+Record variants merge `tagField` into their object schema; all other variants fall back to
+`{tagField: {"const": tag}, "value": rawSchema}`. -/
+def mkInternalTaggedBranch (tagField tag : String) (inner : Schema) (rawSchema : Json)
+    (desc? : Option String := none) : Json :=
+  let tagEntry := (tagField, Json.mkObj [("const", Json.str tag)])
+  match inner.unwrapNamed, rawSchema with
+  | .record _, .obj kvs =>
+    match kvs.get? "properties", kvs.get? "required" with
+    | some (.obj props), some (.arr req) =>
+      let mergedProps := Json.mkObj (props.toList ++ [tagEntry])
+      let mergedReq := Json.arr (#[Json.str tagField] ++ req)
+      let rest := kvs.toList.filter fun p : String × Json ↦
+        p.1 != "properties" && p.1 != "required"
+      withDesc desc? <|
+        Json.mkObj (rest ++ [("properties", mergedProps), ("required", mergedReq)])
+    | _, _ => mkAdjacentTaggedBranch tagField "value" tag rawSchema desc?
+  | _, _ => mkAdjacentTaggedBranch tagField "value" tag rawSchema desc?
+
+/-- Build a single tagged-union `oneOf` branch honoring `tagStyle`. -/
+def mkTaggedBranch (tagStyle : TagStyle) (tag : String) (inner : Schema) (rawSchema : Json)
+    (desc? : Option String := none) : Json :=
+  match tagStyle with
+  | .adjacent tf vf => mkAdjacentTaggedBranch tf vf tag rawSchema desc?
+  | .external => mkExternalTaggedBranch tag rawSchema desc?
+  | .internal tf => mkInternalTaggedBranch tf tag inner rawSchema desc?
+
 end IntrospectInternal
 
 /-! ## Route-table pretty-printing -/
@@ -47,19 +114,16 @@ end IntrospectInternal
 /-- Render a single `EndpointDoc` as an aligned route-table row. -/
 def EndpointDoc.formatRow (doc : EndpointDoc) (methodWidth : Nat := 7)
     (pathWidth : Nat := 32) : String :=
-  let base :=
-    let m := IntrospectInternal.padRight (IntrospectInternal.httpMethodUpper doc.method) methodWidth
-    s!"{m} " ++
-    s!"{IntrospectInternal.padRight doc.path pathWidth} {doc.status.toCode}"
+  let m := IntrospectInternal.padRight (IntrospectInternal.httpMethodUpper doc.method) methodWidth
+  let base := s!"{m} {IntrospectInternal.padRight doc.path pathWidth} {doc.status.toCode}"
   let extras :=
-    let q := if doc.queryParams.isEmpty then []
-      else [s!"query=[{String.intercalate "," doc.queryParams}]"]
-    let h := if doc.headers.isEmpty then []
-      else [s!"headers=[{String.intercalate "," doc.headers}]"]
-    let c := if doc.cookies.isEmpty then []
-      else [s!"cookies=[{String.intercalate "," doc.cookies}]"]
-    let b := if doc.hasBody then ["body"] else []
-    q ++ h ++ c ++ b
+    (if doc.queryParams.isEmpty then []
+      else [s!"query=[{String.intercalate "," doc.queryParams}]"]) ++
+    (if doc.headers.isEmpty then []
+      else [s!"headers=[{String.intercalate "," doc.headers}]"]) ++
+    (if doc.cookies.isEmpty then []
+      else [s!"cookies=[{String.intercalate "," doc.cookies}]"]) ++
+    (if doc.hasBody then ["body"] else [])
   let metaPart := if extras.isEmpty then "" else "  " ++ String.intercalate " " extras
   let sumPart := match doc.summary with
     | none => ""
@@ -74,8 +138,7 @@ def ApiSpec.formatRouteTable {S_in S_out : Type} (api : ApiSpec S_in S_out) : St
   let pW := docs.foldl (init := 4) fun acc d ↦ max acc d.path.length
   let header :=
     s!"{IntrospectInternal.padRight "METHOD" mW} {IntrospectInternal.padRight "PATH" pW} STATUS"
-  let rows := docs.map (·.formatRow mW pW)
-  String.intercalate "\n" (header :: rows)
+  String.intercalate "\n" (header :: docs.map (·.formatRow mW pW))
 
 /-! ## JSON Schema (Draft 2020-12) export -/
 
@@ -101,8 +164,6 @@ def Scalar.toTextJsonSchema : Scalar → Json
 /-- Escape a single RFC 6901 JSON Pointer reference token and percent-encode URI-fragment
 reserved characters so `$ref` / `$id` strings remain valid inside Draft 2020-12 URIs. -/
 def escapeJsonPointerUri (s : String) : String :=
-  let hexDigit (n : Nat) : Char :=
-    if n < 10 then Char.ofNat ('0'.toNat + n) else Char.ofNat ('A'.toNat + (n - 10))
   let pct (b : UInt8) : String :=
     String.ofList ['%', hexDigit (b.toNat / 16), hexDigit (b.toNat % 16)]
   let escChar (c : Char) : String :=
@@ -115,50 +176,27 @@ def escapeJsonPointerUri (s : String) : String :=
     | _ =>
       if c.toNat < 0x20 || c.toNat == 0x7f || c.toNat > 0x7f then
         String.join (c.toString.toUTF8.data.toList.map pct)
-      else
-        c.toString
+      else c.toString
   String.join (s.toList.map escChar)
 
 mutual
   /-- Export a `PolyFunServer.Schema.RecSchema` to Draft 2020-12 JSON Schema, rendering
   `.any` as `true`, `.ref name` as `{"$ref": "#/$defs/<escaped>"}`, and `.recDef root defs`
-  with a self-contained `$id: "urn:polyfun:rec:<escaped>"` and local `$defs` table so
-  embedded recursive schemas resolve locally.
-
-  Preconditions: assumes `RecSchema.WF` (distinct record fields, distinct tagged union tags,
-  distinct `$defs` names, and all `.ref` targets in scope); distinct embedded `.recDef` blocks
-  in the same document should use distinct `root` names to avoid `$id` collisions.
-  Note: `.option inner` emits bare `anyOf: [null, inner]` without wrapping nullable inner types
-  in `{"some": ...}` (unlike `Schema.toJsonSchema`), matching custom `HasSchema.ofRecPrism`
-  encodings. -/
+  with a self-contained `$id: "urn:polyfun:rec:<escaped>"` (assumed unique per document) and
+  local `$defs` table. Assumes `RecSchema.WF`; `.option` emits bare `anyOf: [null, inner]`
+  without wrapping nullable inner types in `{"some": ...}`. -/
   def RecSchema.toJsonSchema : RecSchema → Json
     | .any => Json.bool true
     | .scalar s => Scalar.toJsonSchema s
-    | .option inner =>
-      Json.mkObj
-        [ ("anyOf", Json.arr #[Json.mkObj [("type", Json.str "null")],
-            RecSchema.toJsonSchema inner]) ]
-    | .array elem =>
-      Json.mkObj
-        [ ("type", Json.str "array")
-        , ("items", RecSchema.toJsonSchema elem) ]
-    | .dict val =>
-      Json.mkObj
-        [ ("type", Json.str "object")
-        , ("additionalProperties", RecSchema.toJsonSchema val) ]
+    | .option inner => IntrospectInternal.mkNullableSchema (RecSchema.toJsonSchema inner)
+    | .array elem => IntrospectInternal.mkArraySchema (RecSchema.toJsonSchema elem)
+    | .dict val => IntrospectInternal.mkDictSchema (RecSchema.toJsonSchema val)
     | .record fields =>
       let (props, req) := RecSchema.toRecordProps fields
-      Json.mkObj
-        [ ("type", Json.str "object")
-        , ("properties", Json.mkObj props)
-        , ("required", Json.arr (req.map Json.str).toArray)
-        , ("additionalProperties", Json.bool false) ]
+      IntrospectInternal.mkObjectSchema props req
     | .tagged [] => Json.bool false
-    | .tagged vars =>
-      Json.mkObj
-        [ ("oneOf", Json.arr (RecSchema.toTaggedBranches vars).toArray) ]
-    | .ref name =>
-      Json.mkObj [("$ref", Json.str s!"#/$defs/{escapeJsonPointerUri name}")]
+    | .tagged vars => Json.mkObj [("oneOf", Json.arr (RecSchema.toTaggedBranches vars).toArray)]
+    | .ref name => Json.mkObj [("$ref", Json.str s!"#/$defs/{escapeJsonPointerUri name}")]
     | .recDef root defs =>
       let esc := escapeJsonPointerUri root
       Json.mkObj
@@ -177,14 +215,8 @@ mutual
   def RecSchema.toTaggedBranches : List (String × RecSchema) → List Json
     | [] => []
     | (tag, schema) :: rest =>
-      let branch := Json.mkObj
-        [ ("type", Json.str "object")
-        , ("properties", Json.mkObj
-            [ ("tag", Json.mkObj [("const", Json.str tag)])
-            , ("value", RecSchema.toJsonSchema schema) ])
-        , ("required", Json.arr #[Json.str "tag", Json.str "value"])
-        , ("additionalProperties", Json.bool false) ]
-      branch :: RecSchema.toTaggedBranches rest
+      IntrospectInternal.mkAdjacentTaggedBranch "tag" "value" tag (RecSchema.toJsonSchema schema) ::
+        RecSchema.toTaggedBranches rest
 
   /-- Convert a `$defs` table into JSON object entries. -/
   def RecSchema.toDefsMap : List (String × RecSchema) → List (String × Json)
@@ -194,96 +226,70 @@ mutual
 end
 
 mutual
-  /-- Export a `PolyFunServer.Schema.Schema` to Draft 2020-12 JSON Schema, matching the exact
-  canonical encoding rules of `JsonCodec` (encode-exact: records, wrapped `some`, and tagged
-  unions emit `additionalProperties: false`; `JsonCodec.decodeJson` ignores extra unknown keys).
-  Uninhabited `.tagged .nil` exports as `false`. Assumes `Schema.WF` for distinct field/tag
-  names. -/
-  def Schema.toJsonSchema : Schema → Json
-    | .scalar s => Scalar.toJsonSchema s
+  /-- Export a `PolyFunServer.Schema.Schema` to Draft 2020-12 JSON Schema, matching the wire
+  encoding rules of `JsonCodec` under `opts` (default `{}`). Uninhabited `.tagged .nil` exports
+  as `false`. Assumes `Schema.WFFor opts` for distinct field/tag names. Note:
+  `additionalProperties: false` is encode-exact (`decodeJsonWith` ignores unknown keys on
+  `.record`, wrapped `.option`, `.adjacent`, and `.internal`, while `.external` rejects them). -/
+  def Schema.toJsonSchema (s : Schema) (opts : JsonEncodingOptions := {}) : Json :=
+    match s with
+    | .scalar sc => Scalar.toJsonSchema sc
     | .option inner =>
+      let innerJs := Schema.toJsonSchema inner opts
       let someBranch :=
-        if inner.canBeNull then
-          Json.mkObj
-            [ ("type", Json.str "object")
-            , ("properties", Json.mkObj [("some", Schema.toJsonSchema inner)])
-            , ("required", Json.arr #[Json.str "some"])
-            , ("additionalProperties", Json.bool false) ]
-        else
-          Schema.toJsonSchema inner
-      Json.mkObj
-        [ ("anyOf", Json.arr #[Json.mkObj [("type", Json.str "null")], someBranch]) ]
-    | .array elem =>
-      Json.mkObj
-        [ ("type", Json.str "array")
-        , ("items", Schema.toJsonSchema elem) ]
-    | .dict val =>
-      Json.mkObj
-        [ ("type", Json.str "object")
-        , ("additionalProperties", Schema.toJsonSchema val) ]
+        if opts.optionStyle.wraps inner then
+          IntrospectInternal.mkObjectSchema [("some", innerJs)] ["some"]
+        else innerJs
+      IntrospectInternal.mkNullableSchema someBranch
+    | .array elem => IntrospectInternal.mkArraySchema (Schema.toJsonSchema elem opts)
+    | .dict val => IntrospectInternal.mkDictSchema (Schema.toJsonSchema val opts)
     | .record fields =>
-      let (props, req) := Entries.toRecordProps fields
-      Json.mkObj
-        [ ("type", Json.str "object")
-        , ("properties", Json.mkObj props)
-        , ("required", Json.arr (req.map Json.str).toArray)
-        , ("additionalProperties", Json.bool false) ]
+      let (props, req) := Entries.toRecordProps fields opts
+      IntrospectInternal.mkObjectSchema props req
     | .tagged .nil => Json.bool false
     | .tagged vars =>
-      Json.mkObj
-        [ ("oneOf", Json.arr (Entries.toTaggedBranches vars).toArray) ]
+      Json.mkObj [("oneOf", Json.arr (Entries.toTaggedBranches vars opts).toArray)]
     | .dynamic recSchema => RecSchema.toJsonSchema recSchema
     | .named name doc? inner =>
-      let base := match Schema.toJsonSchema inner with
+      let base := match Schema.toJsonSchema inner opts with
         | .obj kvs => kvs.toList
         | other => [("allOf", Json.arr #[other])]
-      let descField := match doc? with
-        | none => []
-        | some d => [("description", Json.str d)]
-      -- Append outer `title`/`description` last so they override any inner `.named` metadata.
+      let descField := doc?.toList.map fun d ↦ ("description", Json.str d)
       Json.mkObj (base ++ [("title", Json.str name)] ++ descField)
 
   /-- Collect `(fieldName, jsonSchema)` pairs and required field names for a record spine. -/
-  def Entries.toRecordProps : Entries → List (String × Json) × List String
+  def Entries.toRecordProps (es : Entries) (opts : JsonEncodingOptions := {}) :
+      List (String × Json) × List String :=
+    match es with
     | .nil => ([], [])
     | .cons name doc? schema rest =>
-      let rawSchema := Schema.toJsonSchema schema
+      let rawSchema := Schema.toJsonSchema schema opts
       let propSchema := match doc?, rawSchema with
-        | some d, .obj kvs =>
-          -- Append field description last so it overrides any inner `.named` type description.
-          Json.mkObj (kvs.toList ++ [("description", Json.str d)])
-        | some d, _ =>
-          Json.mkObj [("allOf", Json.arr #[rawSchema]), ("description", Json.str d)]
+        | some d, .obj kvs => Json.mkObj (kvs.toList ++ [("description", Json.str d)])
+        | some d, _ => Json.mkObj [("allOf", Json.arr #[rawSchema]), ("description", Json.str d)]
         | none, _ => rawSchema
-      let (tailProps, tailReq) := Entries.toRecordProps rest
+      let (tailProps, tailReq) := Entries.toRecordProps rest opts
       ((name, propSchema) :: tailProps, name :: tailReq)
 
-  /-- Collect JSON Schema `oneOf` branches for a tagged-union spine. -/
-  def Entries.toTaggedBranches : Entries → List Json
+  /-- Collect JSON Schema `oneOf` branches for a tagged-union spine honoring `opts.tagStyle`. -/
+  def Entries.toTaggedBranches (es : Entries) (opts : JsonEncodingOptions := {}) : List Json :=
+    match es with
     | .nil => []
     | .cons tag doc? schema rest =>
-      let descField := match doc? with
-        | none => []
-        | some d => [("description", Json.str d)]
-      let branch := Json.mkObj
-        ([ ("type", Json.str "object")
-         , ("properties", Json.mkObj
-             [ ("tag", Json.mkObj [("const", Json.str tag)])
-             , ("value", Schema.toJsonSchema schema) ])
-         , ("required", Json.arr #[Json.str "tag", Json.str "value"])
-         , ("additionalProperties", Json.bool false) ] ++ descField)
-      branch :: Entries.toTaggedBranches rest
+      IntrospectInternal.mkTaggedBranch opts.tagStyle tag schema
+        (Schema.toJsonSchema schema opts) doc? ::
+        Entries.toTaggedBranches rest opts
 end
 
-/-- Export a `ResponseSchema` descriptor to a structured JSON object. -/
-def ResponseSchema.toJsonSchema : ResponseSchema → Json
-  | .empty =>
-    Json.mkObj [("kind", Json.str "empty")]
+/-- Export a `ResponseSchema` descriptor to a structured JSON object under `opts`. -/
+def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOptions := {}) : Json :=
+  match rs with
+  | .empty => Json.mkObj [("kind", Json.str "empty")]
   | .json s =>
     Json.mkObj
       [ ("kind", Json.str "json")
       , ("contentType", Json.str "application/json")
-      , ("schema", Schema.toJsonSchema s) ]
+      , ("schema", Schema.toJsonSchema s opts) ]
   | .plainText =>
     Json.mkObj
       [ ("kind", Json.str "plainText")
@@ -294,37 +300,42 @@ def ResponseSchema.toJsonSchema : ResponseSchema → Json
       [ ("kind", Json.str "withHeader")
       , ("header", Json.str name)
       , ("schema", Scalar.toTextJsonSchema atom)
-      , ("inner", ResponseSchema.toJsonSchema inner) ]
+      , ("inner", ResponseSchema.toJsonSchema inner opts) ]
   | .withSetCookie name atom inner =>
     Json.mkObj
       [ ("kind", Json.str "withSetCookie")
       , ("cookie", Json.str name)
       , ("schema", Scalar.toTextJsonSchema atom)
-      , ("inner", ResponseSchema.toJsonSchema inner) ]
+      , ("inner", ResponseSchema.toJsonSchema inner opts) ]
   | .negotiated jsonSchema =>
     Json.mkObj
       [ ("kind", Json.str "negotiated")
       , ("variants", Json.arr
           #[ Json.mkObj
                [ ("contentType", Json.str "application/json")
-               , ("schema", Schema.toJsonSchema jsonSchema) ]
+               , ("schema", Schema.toJsonSchema jsonSchema opts) ]
            , Json.mkObj
                [ ("contentType", Json.str "text/plain; charset=utf-8")
                , ("schema", Scalar.toJsonSchema .string) ] ]) ]
-  | .custom =>
-    Json.mkObj [("kind", Json.str "custom")]
   | .fallible errSchema okSchema =>
     Json.mkObj
       [ ("kind", Json.str "fallible")
-      , ("error", Schema.toJsonSchema errSchema)
-      , ("ok", ResponseSchema.toJsonSchema okSchema) ]
+      , ("error", Schema.toJsonSchema errSchema opts)
+      , ("ok", ResponseSchema.toJsonSchema okSchema opts) ]
 
 /-! ## Service JSON manifest export -/
 
 namespace IntrospectInternal
 
+/-- Build a JSON parameter entry for a path, query, header, or cookie extractor. -/
+def paramEntry (sectionName name : String) (req : Bool) (schema : Json)
+    (extra : List (String × Json) := []) : Option (String × Json) :=
+  some (sectionName, Json.mkObj
+    ([("name", Json.str name), ("required", Json.bool req)] ++ extra ++ [("schema", schema)]))
+
 /-- Convert a single `RoutePart` into its `(manifestSection, jsonSpec)` pair, if any. -/
-def describeRoutePartJson (part : RoutePart) : Option (String × Json) :=
+def describeRoutePartJson (part : RoutePart) (opts : JsonEncodingOptions := {}) :
+    Option (String × Json) :=
   match part with
   | .lit _ => none
   | .capture name _ c =>
@@ -332,53 +343,28 @@ def describeRoutePartJson (part : RoutePart) : Option (String × Json) :=
       [("name", Json.str name), ("schema", Scalar.toTextJsonSchema c.scalar)])
   | .captureAll name _ c =>
     some ("pathCaptures", Json.mkObj
-      [ ("name", Json.str name)
-      , ("catchAll", Json.bool true)
-      , ("schema", Json.mkObj
-          [("type", Json.str "array"), ("items", Scalar.toTextJsonSchema c.scalar)]) ])
-  | .queryParam name _ c =>
-    some ("queryParams", Json.mkObj
-      [ ("name", Json.str name), ("required", Json.bool false)
-      , ("schema", Scalar.toTextJsonSchema c.scalar) ])
+      [ ("name", Json.str name), ("catchAll", Json.bool true)
+      , ("schema", mkArraySchema (Scalar.toTextJsonSchema c.scalar)) ])
+  | .queryParam name _ c => paramEntry "queryParams" name false (Scalar.toTextJsonSchema c.scalar)
   | .queryParamReq name _ c =>
-    some ("queryParams", Json.mkObj
-      [ ("name", Json.str name), ("required", Json.bool true)
-      , ("schema", Scalar.toTextJsonSchema c.scalar) ])
+    paramEntry "queryParams" name true (Scalar.toTextJsonSchema c.scalar)
   | .queryParams name _ c =>
-    some ("queryParams", Json.mkObj
-      [ ("name", Json.str name), ("required", Json.bool false), ("multi", Json.bool true)
-      , ("schema", Json.mkObj
-          [("type", Json.str "array"), ("items", Scalar.toTextJsonSchema c.scalar)]) ])
+    paramEntry "queryParams" name false (mkArraySchema (Scalar.toTextJsonSchema c.scalar))
+      [("multi", Json.bool true)]
   | .queryFlag name =>
-    some ("queryParams", Json.mkObj
-      [ ("name", Json.str name), ("required", Json.bool false), ("flag", Json.bool true)
-      , ("schema", Scalar.toJsonSchema .bool) ])
+    paramEntry "queryParams" name false (Scalar.toJsonSchema .bool) [("flag", Json.bool true)]
   | .header name _ c =>
-    some ("headers", Json.mkObj
-      [ ("name", Json.str (normalizeHeaderName name)), ("required", Json.bool false)
-      , ("schema", Scalar.toTextJsonSchema c.scalar) ])
+    paramEntry "headers" (normalizeHeaderName name) false (Scalar.toTextJsonSchema c.scalar)
   | .headerReq name _ c =>
-    some ("headers", Json.mkObj
-      [ ("name", Json.str (normalizeHeaderName name)), ("required", Json.bool true)
-      , ("schema", Scalar.toTextJsonSchema c.scalar) ])
+    paramEntry "headers" (normalizeHeaderName name) true (Scalar.toTextJsonSchema c.scalar)
   | .headers name _ c =>
-    some ("headers", Json.mkObj
-      [ ("name", Json.str (normalizeHeaderName name)), ("required", Json.bool false)
-      , ("multi", Json.bool true)
-      , ("schema", Json.mkObj
-          [("type", Json.str "array"), ("items", Scalar.toTextJsonSchema c.scalar)]) ])
-  | .cookie name _ c =>
-    some ("cookies", Json.mkObj
-      [ ("name", Json.str name), ("required", Json.bool false)
-      , ("schema", Scalar.toTextJsonSchema c.scalar) ])
-  | .cookieReq name _ c =>
-    some ("cookies", Json.mkObj
-      [ ("name", Json.str name), ("required", Json.bool true)
-      , ("schema", Scalar.toTextJsonSchema c.scalar) ])
+    paramEntry "headers" (normalizeHeaderName name) false
+      (mkArraySchema (Scalar.toTextJsonSchema c.scalar)) [("multi", Json.bool true)]
+  | .cookie name _ c => paramEntry "cookies" name false (Scalar.toTextJsonSchema c.scalar)
+  | .cookieReq name _ c => paramEntry "cookies" name true (Scalar.toTextJsonSchema c.scalar)
   | .jsonBody _ c =>
     some ("requestBody", Json.mkObj
-      [ ("contentType", Json.str "application/json")
-      , ("schema", Schema.toJsonSchema c.schema) ])
+      [("contentType", Json.str "application/json"), ("schema", Schema.toJsonSchema c.schema opts)])
   | .rawBody ct =>
     some ("requestBody", Json.mkObj
       [ ("contentType", Json.str ct)
@@ -394,20 +380,14 @@ def describeRoutePartJson (part : RoutePart) : Option (String × Json) :=
 
 end IntrospectInternal
 
-/-- Export a single `Endpoint` as a JSON manifest entry including path captures, query
-parameters, headers, cookies, request body schema, and response schema. -/
-def Endpoint.toJsonManifest {S_in S_out : Type} (ep : Endpoint S_in S_out) : Json :=
-  let entries := ep.parts.filterMap IntrospectInternal.describeRoutePartJson
+/-- Export a single `Endpoint` as a JSON manifest entry under `opts`. -/
+def Endpoint.toJsonManifest {S_in S_out : Type} (ep : Endpoint S_in S_out)
+    (opts : JsonEncodingOptions := {}) : Json :=
+  let entries := ep.parts.filterMap (IntrospectInternal.describeRoutePartJson · opts)
   let collect (key : String) : Array Json :=
     (entries.filterMap fun (k, v) ↦ if k == key then some v else none).toArray
-  let bodyField :=
-    match (collect "requestBody")[0]? with
-    | none => []
-    | some b => [("requestBody", b)]
-  let sumField :=
-    match ep.summary with
-    | none => []
-    | some s => [("summary", Json.str s)]
+  let bodyField := (collect "requestBody")[0]?.toList.map fun b ↦ ("requestBody", b)
+  let sumField := ep.summary.toList.map fun s ↦ ("summary", Json.str s)
   Json.mkObj
     ([ ("method", Json.str (IntrospectInternal.httpMethodUpper ep.method))
      , ("path", Json.str ep.describe.path)
@@ -416,18 +396,18 @@ def Endpoint.toJsonManifest {S_in S_out : Type} (ep : Endpoint S_in S_out) : Jso
      , ("queryParams", Json.arr (collect "queryParams"))
      , ("headers", Json.arr (collect "headers"))
      , ("cookies", Json.arr (collect "cookies"))
-     , ("response", ResponseSchema.toJsonSchema ep.respCodec.describe) ]
+     , ("response", ResponseSchema.toJsonSchema ep.respCodec.describe opts) ]
      ++ bodyField ++ sumField)
 
 /-- Export a machine-readable JSON service manifest for `api` referencing JSON Schema
 Draft 2020-12. -/
 def ApiSpec.toJsonManifest {S_in S_out : Type} (title version : String)
-    (api : ApiSpec S_in S_out) : Json :=
+    (api : ApiSpec S_in S_out) (opts : JsonEncodingOptions := {}) : Json :=
   Json.mkObj
     [ ("schemaDialect", Json.str "https://json-schema.org/draft/2020-12/schema")
     , ("title", Json.str title)
     , ("version", Json.str version)
-    , ("routes", Json.arr (api.endpoints.map Endpoint.toJsonManifest).toArray) ]
+    , ("routes", Json.arr (api.endpoints.map (Endpoint.toJsonManifest · opts)).toArray) ]
 
 /-! ## State-machine graph exporters -/
 
@@ -472,8 +452,7 @@ def escapeDotString (s : String) : String :=
     | c => [c]
 
 /-- Escape a string for safe inclusion inside a Mermaid `stateDiagram-v2` label or state
-description (preventing `#` entity injection, `%%` directives, `;` statement termination,
-and HTML/SVG characters). -/
+description. -/
 def escapeMermaidLabel (s : String) : String :=
   String.ofList <| s.toList.flatMap fun
     | '#' => "#35;".toList
@@ -493,12 +472,8 @@ namespace IntrospectInternal
 /-- Format the label text for a `StateTransitionEdge`. -/
 def edgeLabelText (e : StateTransitionEdge) : String :=
   let base := s!"{httpMethodUpper e.method} {e.path}"
-  let uPart := match e.usage with
-    | none => ""
-    | some u => s!" [{formatTokenUsage u}]"
-  let lPart := match e.label with
-    | none => ""
-    | some l => s!" ({l})"
+  let uPart := match e.usage with | none => "" | some u => s!" [{formatTokenUsage u}]"
+  let lPart := match e.label with | none => "" | some l => s!" ({l})"
   base ++ uPart ++ lPart
 
 /-- Assign a collision-free synthetic identifier (`s0`, `s1`, ...) to each distinct label. -/
@@ -523,8 +498,7 @@ def formatDotGraph (graphName : String) (edges : List StateTransitionEdge) : Str
     ([s!"digraph \"{escapeDotString graphName}\" \{", "  rankdir=LR;"] ++ lines ++ ["}"])
 
 /-- Render a list of `StateTransitionEdge`s as a Mermaid `stateDiagram-v2` diagram using
-collision-free synthetic state IDs (`s0`, `s1`, ...) so arbitrary labels (including punctuation,
-empty strings, and Mermaid keywords) never collide or break syntax. -/
+collision-free synthetic state IDs (`s0`, `s1`, ...). -/
 def formatMermaidGraph (edges : List StateTransitionEdge) : String :=
   let (revEdges, table) :=
     edges.foldl (init := (([] : List (String × String × String)), ([] : List (String × String))))
