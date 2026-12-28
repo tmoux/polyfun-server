@@ -234,9 +234,9 @@ namespace WithCtx
   Lens.mk Prod.snd fun _ b ↦ b
 
 /-- A server that ignores the context. -/
-abbrev ignoring {m : Type u → Type v} [Functor m] (Ctx : Type uC) {Api : PFunctor.{uA, u}}
+@[simps] def ignoring {m : Type u → Type v} (Ctx : Type uC) {Api : PFunctor.{uA, u}}
     (server : Handler m Api) : Handler m (WithCtx Ctx Api) :=
-  server.comapLens (forget Ctx Api)
+  ⟨fun p ↦ server p.2⟩
 
 /-- Lens supplying a fixed context value to every request of `Api`. -/
 @[simps] def provide {Ctx : Type uC} (Api : PFunctor.{uA, u}) (ctx : Ctx) :

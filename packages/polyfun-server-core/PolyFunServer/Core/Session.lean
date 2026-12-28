@@ -6,8 +6,7 @@ public import PolyFun.IPFunctor.Free.Indexed
 public import PolyFun.IPFunctor.Notation
 public import PolyFun.IPFunctor.Notation.Indexed
 public import PolyFun.IPFunctor.Notation.Deterministic
-public import PolyFun.PFunctor.Handler.Sum
-public import PolyFunServer.Core.Effects
+public import PolyFun.PFunctor.Handler.Free
 public import PolyFunServer.Core.Protocol
 
 /-!
@@ -50,24 +49,36 @@ def mkCurried {S_in : Type uS₁} {S_out : Type uS₂}
     (f : (s : S_in) → (r : spec.Req s) → m (spec.Resp s r)) (s : S_in) (r : spec.Req s) :
     mkCurried f ⟨s, r⟩ = f s r := rfl
 
-/-- Combine two servers over `TransitionSpec.sum`, delegating to
-`PFunctor.Handler.sum` and `IPFunctor.sumSigmaLens`. -/
+/-- Combine two servers over `TransitionSpec.sum`. -/
 def sum {S_in : Type uS₁} {S_out : Type uS₂}
     {P : TransitionSpec.{uS₁, uS₂, uA₁, uB} S_in S_out}
     {Q : TransitionSpec.{uS₁, uS₂, uA₂, uB} S_in S_out}
-    {m : Type uB → Type v} [Functor m]
-    (hP : Server P m) (hQ : Server Q m) : Server (P.sum Q) m :=
-  (PFunctor.Handler.sum hP hQ).comapLens (IPFunctor.sumSigmaLens P.toIPFunctor Q.toIPFunctor)
+    {m : Type uB → Type v}
+    (hP : Server P m) (hQ : Server Q m) : Server (P.sum Q) m where
+  toFun
+    | ⟨s, .inl r⟩ => hP ⟨s, r⟩
+    | ⟨s, .inr r⟩ => hQ ⟨s, r⟩
+
+@[simp] theorem sum_apply_inl {S_in : Type uS₁} {S_out : Type uS₂}
+    {P : TransitionSpec.{uS₁, uS₂, uA₁, uB} S_in S_out}
+    {Q : TransitionSpec.{uS₁, uS₂, uA₂, uB} S_in S_out}
+    {m : Type uB → Type v} (hP : Server P m) (hQ : Server Q m) (s : S_in) (r : P.Req s) :
+    sum hP hQ ⟨s, .inl r⟩ = hP ⟨s, r⟩ := rfl
+
+@[simp] theorem sum_apply_inr {S_in : Type uS₁} {S_out : Type uS₂}
+    {P : TransitionSpec.{uS₁, uS₂, uA₁, uB} S_in S_out}
+    {Q : TransitionSpec.{uS₁, uS₂, uA₂, uB} S_in S_out}
+    {m : Type uB → Type v} (hP : Server P m) (hQ : Server Q m) (s : S_in) (r : Q.Req s) :
+    sum hP hQ ⟨s, .inr r⟩ = hQ ⟨s, r⟩ := rfl
 
 /-- Lift a server over `spec : TransitionSpec S_in S_out` into
-`spec.focus preview update` via `PFunctor.Handler.comapLens` and
-`IPFunctor.focusSigmaLens`. -/
-def focus {S_in : Type uS₁} {S_out : Type uS₂} {P : Type uC} {Q : Type uD}
+`spec.focus preview update`. -/
+@[simps] def focus {S_in : Type uS₁} {S_out : Type uS₂} {P : Type uC} {Q : Type uD}
     {spec : TransitionSpec.{uS₁, uS₂, uA, uB} S_in S_out}
-    {m : Type uB → Type v} [Functor m]
+    {m : Type uB → Type v}
     (preview : P → Option S_in) (update : P → S_out → Q)
-    (h : Server spec m) : Server (spec.focus preview update) m :=
-  h.comapLens (IPFunctor.focusSigmaLens preview update spec.toIPFunctor)
+    (h : Server spec m) : Server (spec.focus preview update) m where
+  toFun x := h ⟨x.2.1.val, x.2.2⟩
 
 /-- Pull back a server along an `IPFunctor.Lens`. -/
 def comapLens {S_in : Type uS₁} {S_out : Type uS₂}
@@ -76,7 +87,7 @@ def comapLens {S_in : Type uS₁} {S_out : Type uS₂}
     {m : Type uB → Type v} [Functor m]
     (l : IPFunctor.Lens P.toIPFunctor Q.toIPFunctor)
     (h : Server Q m) : Server P m :=
-  PFunctor.Handler.comapLens h l.sigmaLens
+  PFunctor.Handler.comapLens h (lensSigmaLens l)
 
 /-- Pull back a server along an `IPFunctor.Reindexing`. -/
 def comapReindexing {S : Type uS₁} {T : Type uS₂}
@@ -85,7 +96,7 @@ def comapReindexing {S : Type uS₁} {T : Type uS₂}
     {f : S → T} {m : Type uB → Type v} [Functor m]
     (r : IPFunctor.Reindexing P.toIPFunctor Q.toIPFunctor f)
     (h : Server Q m) : Server P m :=
-  PFunctor.Handler.comapLens h r.sigmaLens
+  PFunctor.Handler.comapLens h (reindexingSigmaLens r)
 
 /-- Convert a server into a stateful Mealy transition returning the response
 paired with the updated state. -/
@@ -163,6 +174,13 @@ def runSessionIndexed {S : Type uS} {P : Protocol.{uS, uA, u} S} {m : Type u →
     (client : ClientIndexed P s₁ s₂ α) : m α :=
   client.mapM (fun s' r ↦ srv ⟨s', r⟩)
 
+/-- Constructor-spelled unfolding equation for `PFunctor.FreeM.liftM`. -/
+theorem freeM_liftM_liftBind {P : PFunctor.{uA, u}} {m : Type u → Type v} [Pure m] [Bind m]
+    {α : Type u} (interp : (a : P.A) → m (P.B a)) (a : P.A)
+    (cont : P.B a → PFunctor.FreeM P α) :
+    (PFunctor.FreeM.liftBind a cont).liftM interp = interp a >>= fun b ↦ (cont b).liftM interp :=
+  rfl
+
 /-- Interpreting a client through `runSession` agrees with erasing its state
 indices via `IPFunctor.IFreeM.toSigmaFreeM` and folding with `PFunctor.FreeM.liftM`. -/
 theorem runSession_eq_liftM_toSigmaFreeM {S : Type u} {P : Protocol.{u, uA, u} S}
@@ -173,7 +191,7 @@ theorem runSession_eq_liftM_toSigmaFreeM {S : Type u} {P : Protocol.{u, uA, u} S
   | pure s' x => rfl
   | liftBind s' r k ih =>
       simp only [runSession_liftBind,
-        IPFunctor.IFreeM.toSigmaFreeM_liftBind, PFunctor.FreeM.liftM_liftBind]
+        IPFunctor.IFreeM.toSigmaFreeM_liftBind, freeM_liftM_liftBind]
       congr 1; funext resp; exact ih resp
 
 /-- Interpreting a constant-return client through `runSessionVal` agrees with

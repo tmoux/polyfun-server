@@ -133,7 +133,7 @@ def lookupCookie (headers : List (String × String)) (name : String) : Option St
 def CookieAttrs.toAttrSegs (attrs : CookieAttrs) : List String :=
   (attrs.path.map (fun p ↦ "Path=" ++ sanitizeCookieAttrValue p) |>.toList) ++
   (attrs.domain.map (fun d ↦ "Domain=" ++ sanitizeCookieAttrValue d) |>.toList) ++
-  (attrs.maxAge.map (fun a ↦ "Max-Age=" ++ encodeIntText a) |>.toList) ++
+  (attrs.maxAge.map (fun a ↦ "Max-Age=" ++ Int.repr a) |>.toList) ++
   (if attrs.httpOnly then ["HttpOnly"] else []) ++
   (if attrs.secure then ["Secure"] else []) ++
   (attrs.sameSite.map (fun s ↦ "SameSite=" ++ s.toAttrString) |>.toList)

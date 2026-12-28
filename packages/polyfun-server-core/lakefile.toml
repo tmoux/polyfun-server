@@ -1,10 +1,10 @@
 name = "polyfun-server-core"
-defaultTargets = ["PolyFunServer.Core", "PolyFunServer.Schema"]
+defaultTargets = ["PolyFunServer.Core"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
 testDriver = "PolyFunServer.CoreTest"
 lintDriver = "batteries/runLinter"
-lintDriverArgs = ["PolyFunServer.Core", "PolyFunServer.Schema"]
+lintDriverArgs = ["PolyFunServer.Core"]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -23,11 +23,6 @@ rev = "82cc20d97ede5b8b38d4eaf36a9ce34614d511b1"
 name = "PolyFunServer.Core"
 roots = ["PolyFunServer.Core"]
 globs = ["PolyFunServer.Core", "PolyFunServer.Core.+"]
-
-[[lean_lib]]
-name = "PolyFunServer.Schema"
-roots = ["PolyFunServer.Schema"]
-globs = ["PolyFunServer.Schema", "PolyFunServer.Schema.+"]
 
 [[lean_lib]]
 name = "PolyFunServer.CoreTest"

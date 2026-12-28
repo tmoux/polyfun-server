@@ -31,6 +31,7 @@ package «polyfun-server-tls» where
     ⟨`weak.linter.style.longFile, 1500⟩
   ]
 
+require «polyfun-server-schema» from "../polyfun-server-schema"
 require «polyfun-server-core» from "../polyfun-server-core"
 require «polyfun-server-api» from "../polyfun-server-api"
 require «polyfun-server-http» from "../polyfun-server-http"

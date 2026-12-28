@@ -14,7 +14,7 @@ as is. This module adds the protocol-specific pieces:
 
 * `Protocol.withError`: a protocol whose answers may also be errors that leave the state
   unchanged. Its Σ-erased interface is `PFunctor.withExcept` (by `rfl`).
-* `IPFunctor.CommandSubstitution.toMiddleware`: indexed substitutions
+* `CommandSubstitution.toMiddleware`: indexed substitutions
   (`IPFunctor.CommandSubstitution`) are the middleware that respect protocol states *by
   construction*: each leaf of a substituted tree carries a proof that its answer leads to the
   same next state. This bridges them to Σ-level middleware.
@@ -24,8 +24,8 @@ as is. This module adds the protocol-specific pieces:
 
 ## Main statements
 
-* `IPFunctor.CommandSubstitution.toSigmaFreeM_substitute`,
-  `IPFunctor.CommandSubstitution.runSession_toMiddleware`: running a session through the bridged
+* `CommandSubstitution.toSigmaFreeM_substitute`,
+  `CommandSubstitution.runSession_toMiddleware`: running a session through the bridged
   middleware is running the substituted session.
 * `runSession_simulate`, `runSessionVal_simulate`: if a stateful handler answers every request
   at a state satisfying an invariant exactly as a server does (and re-establishes the invariant
@@ -99,40 +99,40 @@ end PolyFunServer.Core
 
 /-! ## Indexed substitutions as middleware -/
 
-namespace IPFunctor.CommandSubstitution
+namespace PolyFunServer.Core.CommandSubstitution
 
-open PFunctor PolyFunServer.Core
+open IPFunctor PFunctor
 
 /-- The Σ-level middleware of an indexed substitution: a request `⟨s, a⟩` runs the erased
 tree assigned to `a` and returns its answer. -/
 @[simps] def toMiddleware {I : Type uI} {P : Endo.{uI, uA₁, u} I} {Q : Endo.{uI, uA₂, u} I}
-    (h : CommandSubstitution P Q) : Middleware P.sigmaPFunctor Q.sigmaPFunctor where
+    (h : IPFunctor.CommandSubstitution P Q) : Middleware P.sigmaPFunctor Q.sigmaPFunctor where
   toFun x := PFunctor.FreeM.map (fun y ↦ y.2.val) (IFreeM.toSigmaFreeM Q (h x.1 x.2))
 
 /-- Bridging a lens substitution yields the one-call middleware of the erased sigma lens. -/
 @[simp] theorem toMiddleware_toSubstitution {I : Type uI}
-    {P : Endo.{uI, uA₁, u} I} {Q : Endo.{uI, uA₂, u} I} (l : Lens P Q) :
-    toMiddleware l.toSubstitution = Handler.ofLens l.sigmaLens :=
+    {P : Endo.{uI, uA₁, u} I} {Q : Endo.{uI, uA₂, u} I} (l : IPFunctor.Lens P Q) :
+    toMiddleware l.toSubstitution = Handler.ofLens (lensSigmaLens l) :=
   rfl
 
 /-- Erasing a substituted tree is interpreting the erased tree through the bridged
 middleware. -/
 theorem toSigmaFreeM_substitute {I : Type u} {P : Endo.{u, uA₁, u} I} {Q : Endo.{u, uA₂, u} I}
-    (h : CommandSubstitution P Q) {X : I → Type u} {s : I} (x : IFreeM P X s) :
+    (h : IPFunctor.CommandSubstitution P Q) {X : I → Type u} {s : I} (x : IFreeM P X s) :
     (IFreeM.toSigmaFreeM P x).liftM (toMiddleware h) =
       IFreeM.toSigmaFreeM Q (x.substitute h) := by
   induction x using IFreeM.inductionOn with
   | pure _ _ => rfl
   | liftBind s a k ih =>
     simp only [IFreeM.toSigmaFreeM_liftBind, IFreeM.substitute_liftBind,
-      IFreeM.toSigmaFreeM_bind, PFunctor.FreeM.liftM_liftBind, toMiddleware_apply]
+      IFreeM.toSigmaFreeM_bind, freeM_liftM_liftBind, toMiddleware_apply]
     rw [← PFunctor.FreeM.bind_eq_bind, PFunctor.FreeM.bind_map]
     congr 1; funext ⟨_, b, rfl⟩
     exact ih b
 
 /-- Running a session through the bridged middleware runs the substituted session. -/
 theorem runSession_toMiddleware {S : Type u} {P : Protocol.{u, uA₁, u} S}
-    {Q : Protocol.{u, uA₂, u} S} (h : CommandSubstitution P.toIPFunctor Q.toIPFunctor)
+    {Q : Protocol.{u, uA₂, u} S} (h : IPFunctor.CommandSubstitution P.toIPFunctor Q.toIPFunctor)
     {m : Type u → Type v} [Monad m] [LawfulMonad m] (srv : Q.Server m)
     {X : S → Type u} {s : S} (client : ClientFamily P X s) :
     runSession (P := P) ((toMiddleware h).apply srv) client =
@@ -140,7 +140,7 @@ theorem runSession_toMiddleware {S : Type u} {P : Protocol.{u, uA₁, u} S}
   rw [runSession_eq_liftM_toSigmaFreeM, runSession_eq_liftM_toSigmaFreeM,
     Middleware.liftM_apply, toSigmaFreeM_substitute]
 
-end IPFunctor.CommandSubstitution
+end PolyFunServer.Core.CommandSubstitution
 
 namespace PolyFunServer.Core
 
@@ -225,7 +225,7 @@ theorem runSession_simulate {S : Type u} {P : Protocol.{u, uA, u} S}
     simp [runSessionExcept, runSession, IPFunctor.IFreeM.mapM]
   | liftBind s r k ih =>
     rw [runSessionExcept, IPFunctor.IFreeM.toSigmaFreeM_liftBind, FreeM.withExcept_liftBind,
-      FreeM.liftM_liftBind, StateT.run_bind, hstep s t r ht]
+      freeM_liftM_liftBind, StateT.run_bind, hstep s t r ht]
     simp only [bind_map_left, map_bind, runSession, IPFunctor.IFreeM.mapM_liftBind]
     exact bind_congr fun b ↦ ih b (hinv s t r b ht)
 
@@ -247,7 +247,7 @@ theorem runSessionVal_simulate {S : Type uS} {P : Protocol.{uS, uA, u} S}
       IPFunctor.FreeM.mapM_pure]
   | liftBind s r k ih =>
     rw [runSessionValExcept, IPFunctor.FreeM.toSigmaFreeM_liftBind, FreeM.withExcept_liftBind,
-      FreeM.liftM_liftBind, StateT.run_bind, hstep s t r ht]
+      freeM_liftM_liftBind, StateT.run_bind, hstep s t r ht]
     simp only [bind_map_left, map_bind, runSessionVal, IPFunctor.FreeM.mapM_liftBind]
     exact bind_congr fun b ↦ ih b (hinv s t r b ht)
 

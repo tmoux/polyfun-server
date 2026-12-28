@@ -1,14 +1,15 @@
 import PolyFunServer.Schema
 
 /-!
-# Tests for `JsonMap`, `JsonVal`/`RecSchema`, and `WireStyle`
+# Tests for `JsonMap`, `JsonVal`/`RecSchema`, and `JsonEncodingOptions`
 
 Covers canonical sorted string maps, `Std.HashMap` round-trips, recursive ADTs via
 `HasSchema.ofRecPrism` / `LawfulHasSchema.ofRecPrism`, binary depth/ordering bounds, and
-configurable JSON wire styles (`.adjacent`, `.external`, `.internal`, `.nullable`, `.wrapped`).
+configurable JSON encoding options (`.adjacent`, `.external`, `.internal`, `.nullable`,
+`.wrapped`).
 -/
 
-namespace PolyFunServer.CoreTest.Schema.MapRecursiveWire
+namespace PolyFunServer.SchemaTest.MapRecursiveWire
 
 open Lean PolyFunServer.Schema
 
@@ -80,13 +81,13 @@ private def Folder.toJsonVal : Folder → JsonVal
 private def Folder.ofJsonValRaw : Nat → JsonValRaw → Except DecodeError Folder
   | 0, _ => .error (.parseError "Folder" "nesting depth exceeded")
   | fuel + 1, .obj fields => do
-    let nameVal ← match JsonMap.listGet? "name" fields with
+    let nameVal ← match fields.lookup "name" with
       | some v => pure v
       | none => .error (.missingField "name")
     let name ← match nameVal with
       | .str s => pure s
       | _ => .error (.parseError "string" "expected folder name")
-    let kidsVal ← match JsonMap.listGet? "children" fields with
+    let kidsVal ← match fields.lookup "children" with
       | some v => pure v
       | none => .error (.missingField "children")
     let kids ← match kidsVal with
@@ -141,12 +142,17 @@ private structure BoundedTree where
   val : JsonVal
   deriving DecidableEq
 
+private def boundedTreeSchema : RecSchema :=
+  .recDef "BoundedTree" [("BoundedTree", .any)]
+
 private local instance : HasSchema BoundedTree :=
-  HasSchema.ofRecPrism (.recDef "BoundedTree" []) BoundedTree.val (fun v ↦ .ok ⟨v⟩)
+  HasSchema.ofRecPrism boundedTreeSchema BoundedTree.val (fun v ↦ .ok ⟨v⟩)
 
 private local instance : LawfulHasSchema BoundedTree :=
-  LawfulHasSchema.ofRecPrism (.recDef "BoundedTree" []) BoundedTree.val (fun v ↦ .ok ⟨v⟩)
+  LawfulHasSchema.ofRecPrism boundedTreeSchema (by decide) BoundedTree.val (fun v ↦ .ok ⟨v⟩)
     (fun _ ↦ rfl)
+
+#guard (Schema.dynamic (.recDef "BoundedTree" [])).WF == false
 
 example (t : BoundedTree) : HasSchema.decodeJson (HasSchema.encodeJson t) = .ok t :=
   LawfulHasSchema.decodeJson_encodeJson t
@@ -154,7 +160,7 @@ example (t : BoundedTree) : HasSchema.decodeJson (HasSchema.encodeJson t) = .ok 
 example (t : BoundedTree) : HasSchema.decodeBinary (HasSchema.encodeBinary t) = .ok t :=
   LawfulHasSchema.decodeBinary_encodeBinary t
 
-/-! ## Configurable JSON `WireStyle` -/
+/-! ## Configurable JSON `JsonEncodingOptions` -/
 
 private structure PointRec where
   x : Int
@@ -325,4 +331,4 @@ private def namedInternalSchema : Schema :=
   (HasSchema.decodeJsonWith optsInt j).toOption == some sNull &&
   (HasSchema.decodeJsonWith optsInt Json.null).toOption == some (none : Option JsonVal)
 
-end PolyFunServer.CoreTest.Schema.MapRecursiveWire
+end PolyFunServer.SchemaTest.MapRecursiveWire

@@ -10,7 +10,6 @@ public import PolyFunServer.Schema.BinaryCodec
 public import PolyFunServer.Schema.Classes
 public import PolyFunServer.Schema.Derive
 public import PolyFunServer.Schema.Soundness
-public import PolyFunServer.Schema.WireStyle
 
 /-!
 # Closed wire schemas and codecs

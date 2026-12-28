@@ -273,7 +273,7 @@ def withApp {P : Protocol.{0, uA, 0} S} (infra : AuthInfra m S Id Time Tok TokEr
 
 /-- Pair `AuthInfra` with a context-ignoring `Protocol.Server` to produce a `ServerInner`
 backend ready for `Auth.compile`. -/
-def withServer [Functor m] {P : Protocol.{0, uA, 0} S} (infra : AuthInfra m S Id Time Tok TokErr)
+def withServer {P : Protocol.{0, uA, 0} S} (infra : AuthInfra m S Id Time Tok TokErr)
     (srv : P.Server m) : Handler m (ServerInner P Id Time Tok TokErr) :=
   infra.withApp (WithCtx.ignoring (Option (TokenClaims S Id Time)) srv)
 

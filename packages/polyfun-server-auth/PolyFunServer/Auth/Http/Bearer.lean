@@ -386,7 +386,7 @@ theorem bearerClient_apply_bearerServer_apply {m : Type → Type v} [Monad m] [L
       simp [bearerClientLens, parseBearerRequest, hNoAuth,
         stripAuthScheme_formatAuthScheme cfg.scheme (tokCodec.toText tok) (hNoLeadSp tok rfl)]
   rw [bearerServerMiddleware_apply, hParse]
-  simp only [bearerClientLens, FreeM.liftM_liftBind, map_eq_pure_bind, bind_assoc]
+  simp only [bearerClientLens, freeM_liftM_liftBind, map_eq_pure_bind, bind_assoc]
   congr 1
   funext r
   cases r <;> simp

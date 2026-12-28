@@ -4,7 +4,7 @@ import PolyFunServer.Schema
 # Round-trip and error-case tests for `PolyFunServer.Schema.BinaryCodec`
 -/
 
-namespace PolyFunServer.CoreTest.Schema.BinaryCodec
+namespace PolyFunServer.SchemaTest.BinaryCodec
 
 open PolyFunServer.Schema
 
@@ -73,15 +73,21 @@ private def sample1 : SampleRec :=
 #guard (Schema.scalar .bool).decodeBinary (ByteArray.mk #[0x02]) matches .error _
 #guard (Schema.option (Schema.scalar .nat)).decodeBinary (ByteArray.mk #[0x02]) matches .error _
 #guard (Schema.scalar .string).decodeBinary
-  (ByteArray.mk (encodeVarNat 1 ++ encodeVarNat 0xD800).toArray) matches .error _
+  (ByteArray.mk (encodeVarNat 3 ++ [0xED, 0xA0, 0x80]).toArray) matches .error _
 #guard (Schema.scalar .string).decodeBinary
-  (ByteArray.mk (encodeVarNat 1 ++ encodeVarNat 0x110000).toArray) matches .error _
+  (ByteArray.mk (encodeVarNat 4 ++ [0xF4, 0x90, 0x80, 0x80]).toArray) matches .error _
 #guard (Schema.scalar .bytes).decodeBinary
   (ByteArray.mk (encodeVarNat 5 ++ [1, 2]).toArray) matches .error _
 #guard HasSchema.decodeBinary (α := SampleSum) (ByteArray.mk #[0x09]) matches .error _
--- Zero-byte element array DoS blocked by `decodeBinaryBounded`
+-- Zero-byte element array DoS and cumulative node amplification blocked by `decodeBinaryBounded`
 #guard (Schema.array (Schema.scalar .unit)).decodeBinaryBounded
   (ByteArray.mk (encodeVarNat 100_000_000).toArray) matches .error _
+#guard (Schema.array (Schema.array (Schema.scalar .unit))).decodeBinaryBounded
+  (Schema.encodeBinary (s := .array (.array (.scalar .unit))) #[#[(), ()], #[(), ()]])
+  { maxCollectionLen := 10, maxTotalNodes := 5 } matches .error _
+#guard (Schema.array (Schema.array (Schema.record .nil))).decodeBinaryBounded
+  (Schema.encodeBinary (s := .array (.array (.record .nil))) #[#[(), ()], #[(), ()]])
+  { maxCollectionLen := 10, maxTotalNodes := 5 } matches .error _
 
 -- Kernel-verified lawfulness & injectivity hold directly
 example (r : SampleRec) : HasSchema.decodeBinary (HasSchema.encodeBinary r) = .ok r :=
@@ -93,4 +99,4 @@ example (s : SampleSum) : HasSchema.decodeBinary (HasSchema.encodeBinary s) = .o
 example (s : Schema) {v₁ v₂ : s.Denote} (h : s.encodeBinary v₁ = s.encodeBinary v₂) : v₁ = v₂ :=
   s.encodeBinary_injective h
 
-end PolyFunServer.CoreTest.Schema.BinaryCodec
+end PolyFunServer.SchemaTest.BinaryCodec

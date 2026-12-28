@@ -15,6 +15,10 @@ weak.linter.style.header = false
 weak.linter.style.longFile = 1500
 
 [[require]]
+name = "polyfun-server-schema"
+path = "../packages/polyfun-server-schema"
+
+[[require]]
 name = "polyfun-server-core"
 path = "../packages/polyfun-server-core"
 

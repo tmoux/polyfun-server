@@ -92,8 +92,7 @@ variable (B : Sealer (TokenClaims S Nat Time) Tok Seed Err) (seed : Nat → Seed
     (r : P.Req s) (st : RefStore) :
     (refBackend srv clock B seed (opApp ctx s r)).run st =
       (·, st) <$> srv ⟨s, r⟩ := by
-  dsimp only [refBackend, opApp, Handler.sum, Handler.Stateful.lift, WithCtx.ignoring,
-    Handler.comapLens, WithCtx.forget]
+  dsimp only [refBackend, opApp, Handler.sum, Handler.Stateful.lift, WithCtx.ignoring]
   simp [StateT.run_lift, bind_pure_comp]
 
 @[simp] theorem refBackend_opNow [LawfulMonad m] (st : RefStore) :

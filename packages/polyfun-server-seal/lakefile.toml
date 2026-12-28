@@ -15,8 +15,8 @@ weak.linter.style.header = false
 weak.linter.style.longFile = 1500
 
 [[require]]
-name = "polyfun-server-core"
-path = "../polyfun-server-core"
+name = "polyfun-server-schema"
+path = "../polyfun-server-schema"
 
 [[lean_lib]]
 name = "PolyFunServer.Seal"

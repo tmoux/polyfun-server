@@ -19,9 +19,10 @@ schemas whose canonical JSON encoding can emit `null` so `JsonCodec` wraps
 `some` values as `{"some": ...}` only when required for round-trip
 injectivity.
 
-`Schema.WF` reuses `Init`'s `List.Pairwise (· ≠ ·)` and captures the exact
-minimal invariant required for lossless JSON round-tripping: unique field names
-within each record and unique tags within each tagged union.
+`Schema.WF` reuses `Init`'s `List.Pairwise (· ≠ ·)` and enforces unique field names
+within each record, unique tags within each tagged union, and `r.WF` on `.dynamic r`.
+`Schema.WFFor opts` additionally checks tag-style constraints (`tf ≠ vf` for `.adjacent`
+and `internalTagVariantOK tf` for `.internal`).
 -/
 
 @[expose] public section
@@ -141,23 +142,86 @@ def Schema.canBeNull : Schema → Bool
   | .dynamic _      => true
   | .named _ _ body => body.canBeNull
 
-mutual
-  /-- Decidable well-formedness check capturing the exact minimal invariant
-  needed for lossless JSON round-tripping: pairwise distinct record field names
-  and pairwise distinct tagged union discriminators. -/
-  def Schema.WF : Schema → Bool
-    | .scalar _       => true
-    | .option inner   => inner.WF
-    | .array elem     => elem.WF
-    | .dict val       => val.WF
-    | .record es | .tagged es => decide (es.names.Pairwise (· ≠ ·)) && es.WF
-    | .dynamic _      => true
-    | .named _ _ body => body.WF
+/-- Tagged-union JSON representation style. -/
+inductive TagStyle : Type where
+  /-- Adjacent tag and payload fields: `{tagField: "<tag>", valueField: <payload>}`. -/
+  | adjacent (tagField : String := "tag") (valueField : String := "value")
+  /-- Externally tagged single-key object: `{"<tag>": <payload>}`. -/
+  | external
+  /-- Internally tagged record object: `{tagField: "<tag>", ...<record fields>}`. -/
+  | internal (tagField : String := "type")
+  deriving DecidableEq, Repr
 
-  /-- Decidable well-formedness check for an entry spine. -/
-  def Entries.WF : Entries → Bool
-    | .nil          => true
-    | .cons _ _ f r => f.WF && r.WF
+/-- `Option` JSON representation style. -/
+inductive OptionStyle : Type where
+  /-- Bare values when `inner.canBeNull = false`; `{"some": ...}` otherwise. -/
+  | nullable
+  /-- Always wrap `some v` as `{"some": v}` and encode `none` as `null`. -/
+  | wrapped
+  deriving DecidableEq, Repr
+
+/-- Options controlling JSON wire formatting in `encodeJsonWith` / `decodeJsonWith`. -/
+structure JsonEncodingOptions where
+  /-- Tagged-union layout. -/
+  tagStyle : TagStyle := .adjacent
+  /-- Option layout. -/
+  optionStyle : OptionStyle := .nullable
+  deriving DecidableEq, Repr
+
+instance : Inhabited JsonEncodingOptions := ⟨{}⟩
+
+/-- Whether `.option inner` wraps `some` as `{"some": ...}` under `optStyle`. -/
+def OptionStyle.wraps (optStyle : OptionStyle) (inner : Schema) : Bool :=
+  match optStyle with
+  | .nullable => inner.canBeNull
+  | .wrapped => true
+
+/-- Unwrap transparent `.named` wrappers to inspect the underlying schema constructor. -/
+def Schema.unwrapNamed : Schema → Schema
+  | .named _ _ body => body.unwrapNamed
+  | s => s
+
+/-- Check that a tagged-union variant schema is compatible with `.internal tagField`
+(its unwrapped body is a `.record` that does not already define `tagField`). -/
+def Schema.internalTagVariantOK (tagField : String) (s : Schema) : Bool :=
+  match s.unwrapNamed with
+  | .record fs => !fs.names.contains tagField
+  | _ => false
+
+mutual
+  /-- Well-formedness condition guaranteeing lossless round-tripping under `opts`
+  (including `r.WF` on `.dynamic r`). -/
+  def Schema.WFFor (opts : JsonEncodingOptions) : Schema → Bool
+    | .scalar _ => true
+    | .option inner => inner.WFFor opts
+    | .array elem => elem.WFFor opts
+    | .dict val => val.WFFor opts
+    | .record es => decide (es.names.Pairwise (· ≠ ·)) && es.WFFor opts
+    | .tagged es =>
+      let tagOK :=
+        match opts.tagStyle with
+        | .adjacent tf vf => decide (tf ≠ vf)
+        | .external => true
+        | .internal tf => es.allSchemas (Schema.internalTagVariantOK tf)
+      tagOK && decide (es.names.Pairwise (· ≠ ·)) && es.WFFor opts
+    | .dynamic r => r.WF
+    | .named _ _ body => body.WFFor opts
+
+  /-- Well-formedness check for an `Entries` spine under `opts`. -/
+  def Entries.WFFor (opts : JsonEncodingOptions) : Entries → Bool
+    | .nil => true
+    | .cons _ _ f r => f.WFFor opts && r.WFFor opts
+
+  /-- Check a predicate on every direct variant/field schema of an `Entries` spine. -/
+  def Entries.allSchemas (pred : Schema → Bool) : Entries → Bool
+    | .nil => true
+    | .cons _ _ f r => pred f && r.allSchemas pred
 end
+
+/-- Decidable well-formedness check for the default JSON wire format (`{}`). -/
+abbrev Schema.WF (s : Schema) : Bool := s.WFFor {}
+
+/-- Decidable well-formedness check for an entry spine under the default JSON format (`{}`). -/
+abbrev Entries.WF (es : Entries) : Bool := es.WFFor {}
 
 end PolyFunServer.Schema

@@ -942,7 +942,7 @@ theorem httpClient_apply_httpServerFast {m : Type → Type v} [Monad m] [LawfulM
     ((httpClient api).andThen (httpServerFast api)).apply srv req = Except.ok <$> srv req := by
   rw [Middleware.apply_andThen]
   simp only [Middleware.apply, Handler.comp_apply, httpClient_apply, httpServerFast_apply,
-    FreeM.liftM_liftBind, bind_assoc,
+    freeM_liftM_liftBind, bind_assoc,
     RouteTrie.matchRequestAt_compile_encodeRequestAt api hl PUnit.unit hwf req,
     MatchResult.toExcept]
   rw [← bind_pure_comp]

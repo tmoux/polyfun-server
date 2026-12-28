@@ -11,8 +11,8 @@ base64url encoding, and `Scalar` text codecs.
 
 Percent-decoding, path splitting, and base64url decoding use tail-recursive
 accumulator loops so large wire payloads run in `O(1)` stack space, and
-`encodeIntText` / `splitOnChar` are exposed directly because `Init`'s
-`Int.repr` and `List.splitOn` are not exposed across `module` boundaries.
+`splitOnChar` is exposed directly for `O(1)`-stack separator splitting across
+`module` boundaries.
 -/
 
 @[expose] public section
@@ -88,6 +88,11 @@ def percentDecodeChars (cs : List Char) : Except DecodeError (List UInt8) :=
 /-- RFC 3986 percent-encode a UTF-8 string. -/
 def percentEncode (s : String) : String :=
   String.ofList (percentEncodeBytes s.toUTF8.data.toList)
+
+/-- Decoding a valid string's UTF-8 `ByteArray` always recovers the string. -/
+@[simp] theorem fromUTF8?_toByteArray (s : String) :
+    String.fromUTF8? s.toByteArray = some s := by
+  simp only [String.fromUTF8?, s.isValidUTF8, ↓reduceDIte]; rfl
 
 /-- RFC 3986 percent-decode a string into a valid UTF-8 `String`. -/
 def percentDecode (s : String) : Except DecodeError String := do
@@ -215,18 +220,12 @@ def base64UrlDecode (s : String) : Except DecodeError ByteArray :=
 
 /-! ## Scalar text codecs -/
 
-/-- Canonical decimal text encoding for integers (identical to `Int.repr`,
-exposed directly for `module`-mode soundness proofs). -/
-def encodeIntText : Int → String
-  | .ofNat m   => Nat.repr m
-  | .negSucc m => "-" ++ Nat.repr (m + 1)
-
 /-- Encode a scalar value as canonical text (before any URL percent-encoding). -/
 def Scalar.encodeText : (s : Scalar) → s.Denote → String
   | .unit,   _  => ""
   | .bool,   b  => if b then "true" else "false"
   | .nat,    n  => Nat.repr n
-  | .int,    i  => encodeIntText i
+  | .int,    i  => Int.repr i
   | .string, s  => s
   | .bytes,  bs => base64UrlEncode bs
 

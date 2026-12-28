@@ -14,7 +14,7 @@ indexed protocol fragment over `IPFunctor S_out S_in` annotated with
 with an enforced `borrow_stays` invariant).
 
 Composition combinators delegate directly to `IPFunctor.sum` and
-`IPFunctor.focus`.
+`Core.focus`.
 -/
 
 @[expose] public section
@@ -61,17 +61,14 @@ def sum {S_in : Type uS₁} {S_out : Type uS₂}
   usage s := @Sum.rec _ _ (fun _ ↦ TokenUsage) (P.usage s) (Q.usage s)
 
 /-- Affine state focus lifting `spec : TransitionSpec S_in S_out` to outer
-indices `(P, Q)`, delegating directly to `IPFunctor.focus` and
-`IPFunctor.focusSigmaLens`. -/
+indices `(P, Q)`, delegating directly to `Core.focus`. -/
 def focus {S_in : Type uS₁} {S_out : Type uS₂} {P : Type uC} {Q : Type uD}
     (preview : P → Option S_in)
     (update : P → S_out → Q)
     (spec : TransitionSpec.{uS₁, uS₂, uA, uB} S_in S_out) :
     TransitionSpec.{uC, uD, max uS₁ uA, uB} P Q where
-  toIPFunctor := IPFunctor.focus preview update spec.toIPFunctor
-  usage p x :=
-    let mapped := (IPFunctor.focusSigmaLens preview update spec.toIPFunctor).toFunA ⟨p, x⟩
-    spec.usage mapped.1 mapped.2
+  toIPFunctor := Core.focus preview update spec.toIPFunctor
+  usage _ x := spec.usage x.1.val x.2
 
 @[simp] theorem sum_usage_inl {S_in : Type uS₁} {S_out : Type uS₂}
     (P : TransitionSpec.{uS₁, uS₂, uA₁, uB} S_in S_out)
@@ -88,7 +85,7 @@ def focus {S_in : Type uS₁} {S_out : Type uS₂} {P : Type uC} {Q : Type uD}
 @[simp] theorem focus_usage {S_in : Type uS₁} {S_out : Type uS₂} {P : Type uC} {Q : Type uD}
     (preview : P → Option S_in) (update : P → S_out → Q)
     (spec : TransitionSpec.{uS₁, uS₂, uA, uB} S_in S_out) (p : P)
-    (x : (IPFunctor.focus preview update spec.toIPFunctor).A p) :
+    (x : (Core.focus preview update spec.toIPFunctor).A p) :
     (spec.focus preview update).usage p x = spec.usage x.1.val x.2 := rfl
 
 /-- Single legal transition step of an endomorphic `TransitionSpec`. -/
@@ -192,7 +189,7 @@ def sum {S : Type uS}
     | s, .inr r₂, resp, hu => Q.borrow_stays s r₂ resp hu
 
 /-- Lift a sub-protocol `P : Protocol S` into an outer state space `T` via
-`IPFunctor.focus` whenever `update` preserves the outer state on unchanged inner
+`Core.focus` whenever `update` preserves the outer state on unchanged inner
 states. -/
 def focus {S : Type uS₁} {T : Type uS₂} (init : T)
     (preview : T → Option S) (update : T → S → T)
@@ -202,7 +199,7 @@ def focus {S : Type uS₁} {T : Type uS₂} (init : T)
   toTransitionSpec := P.toTransitionSpec.focus preview update
   init := init
   borrow_stays t := fun ⟨⟨s, hs⟩, r⟩ resp hu ↦ by
-    simpa [TransitionSpec.focus, IPFunctor.focus, P.borrow_stays s r resp hu] using
+    simpa [TransitionSpec.focus, Core.focus, P.borrow_stays s r resp hu] using
       h_restore t s hs
 
 end Protocol

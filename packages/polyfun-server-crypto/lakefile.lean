@@ -50,7 +50,7 @@ package «polyfun-server-crypto» where
     ⟨`weak.linter.style.longFile, 1500⟩
   ]
 
-require «polyfun-server-core» from "../polyfun-server-core"
+require «polyfun-server-schema» from "../polyfun-server-schema"
 require «polyfun-server-seal» from "../polyfun-server-seal"
 
 target polyfun_crypto_ffi.o pkg : System.FilePath := do

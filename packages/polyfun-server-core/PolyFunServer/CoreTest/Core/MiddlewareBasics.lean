@@ -5,7 +5,7 @@ import PolyFun.PFunctor.Handler.CacheMeter
 # Middleware smoke tests
 
 Exercises `Middleware.apply`, `Middleware.andThen`, `Middleware.sumMap`, `Middleware.onLeft`,
-`Middleware.onRight`, `WithCtx`, `IPFunctor.CommandSubstitution.toMiddleware`,
+`Middleware.onRight`, `WithCtx`, `CommandSubstitution.toMiddleware`,
 `Handler.cache` used as a stateful middleware through `Stateful.link`, and `Protocol.withError`.
 -/
 
@@ -75,8 +75,8 @@ def ctxSrv : Handler Id (WithCtx Nat NumApi) :=
 
 /-- `toMiddleware` on a lens substitution matches `Handler.ofLens`. -/
 example {P Q : IPFunctor.Endo.{0, 0, 0} Nat} (l : IPFunctor.Lens P Q) :
-    l.toSubstitution.toMiddleware = Handler.ofLens l.sigmaLens :=
-  IPFunctor.CommandSubstitution.toMiddleware_toSubstitution l
+    CommandSubstitution.toMiddleware l.toSubstitution = Handler.ofLens (lensSigmaLens l) :=
+  CommandSubstitution.toMiddleware_toSubstitution l
 
 /-- A server in `StateM Nat` that counts how many times it is called. -/
 def countingDouble : Handler (StateM Nat) NumApi :=

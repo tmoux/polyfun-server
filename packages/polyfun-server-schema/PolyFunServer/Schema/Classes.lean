@@ -137,13 +137,36 @@ theorem LawfulHasSchema.ofRetraction {α β : Type} [HasSchema α] [LawfulHasSch
     LawfulHasSchema β :=
   LawfulHasSchema.ofPrism toBase (fun a ↦ .ok (ofBase a)) (fun x ↦ by simp [hinv])
 
+/-- Encode a domain value directly to `Lean.Json` using `opts`.
+Precondition: `(HasSchema.schema (α := α)).WFFor opts = true`. -/
+def HasSchema.encodeJsonWith {α : Type} [inst : HasSchema α]
+    (opts : JsonEncodingOptions) (x : α) : Json :=
+  inst.schema.encodeJsonWith opts (inst.toWire x)
+
+/-- Decode `Lean.Json` directly into a domain value using `opts`. -/
+def HasSchema.decodeJsonWith {α : Type} [inst : HasSchema α]
+    (opts : JsonEncodingOptions) (j : Json) : Except DecodeError α :=
+  inst.schema.decodeJsonWith opts j >>= inst.ofWire
+
 /-- Encode a domain value directly to canonical `Lean.Json` via `HasSchema`. -/
-def HasSchema.encodeJson {α : Type} [inst : HasSchema α] (x : α) : Json :=
-  inst.schema.encodeJson (inst.toWire x)
+abbrev HasSchema.encodeJson {α : Type} [HasSchema α] (x : α) : Json :=
+  HasSchema.encodeJsonWith {} x
 
 /-- Decode canonical `Lean.Json` directly into a domain value via `HasSchema`. -/
-def HasSchema.decodeJson {α : Type} [inst : HasSchema α] (j : Json) : Except DecodeError α :=
-  inst.schema.decodeJson j >>= inst.ofWire
+abbrev HasSchema.decodeJson {α : Type} [HasSchema α] (j : Json) : Except DecodeError α :=
+  HasSchema.decodeJsonWith {} j
+
+/-- Marker class enabling `deriving Wire` to emit both `HasSchema` and `LawfulHasSchema`. -/
+class Wire (α : Type) : Prop
+
+/-- Non-empty UTF-8 string validated on wire decode. -/
+abbrev NonEmptyString : Type := { s : String // s.isEmpty = false }
+
+/-- Length-bounded UTF-8 string (`min ≤ s.length ≤ max`) validated on wire decode. -/
+abbrev BoundedString (min max : Nat) : Type := { s : String // min ≤ s.length ∧ s.length ≤ max }
+
+/-- UTF-8 string containing no NUL (`'\x00'`) character, validated on wire decode. -/
+abbrev NoNulString : Type := { s : String // s.contains '\x00' = false }
 
 /-! ## Primitive and refined `HasAtom` instances -/
 
@@ -318,7 +341,7 @@ instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (α 
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β]
     [la : LawfulHasSchema α] [lb : LawfulHasSchema β] : LawfulHasSchema (α × β) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Entries.WF, Entries.names, la.wf, lb.wf]
+    simp [HasSchema.schema, Schema.WF, Schema.WFFor, Entries.WFFor, Entries.names, la.wf, lb.wf]
   ofWire_toWire p := by
     simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, lb.ofWire_toWire,
       bind, Except.bind, pure, Except.pure]
@@ -336,7 +359,7 @@ instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β] : HasSchema (Sum
 instance {α β : Type} [ia : HasSchema α] [ib : HasSchema β]
     [la : LawfulHasSchema α] [lb : LawfulHasSchema β] : LawfulHasSchema (Sum α β) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Entries.WF, Entries.names, la.wf, lb.wf]
+    simp [HasSchema.schema, Schema.WF, Schema.WFFor, Entries.WFFor, Entries.names, la.wf, lb.wf]
   ofWire_toWire
     | .inl a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]
     | .inr b => by simp [HasSchema.ofWire, HasSchema.toWire, lb.ofWire_toWire, Except.map]
@@ -354,7 +377,7 @@ instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α] : HasSchema (Exc
 instance {ε α : Type} [ie : HasSchema ε] [ia : HasSchema α]
     [le : LawfulHasSchema ε] [la : LawfulHasSchema α] : LawfulHasSchema (Except ε α) where
   wf := by
-    simp [HasSchema.schema, Schema.WF, Entries.WF, Entries.names, le.wf, la.wf]
+    simp [HasSchema.schema, Schema.WF, Schema.WFFor, Entries.WFFor, Entries.names, le.wf, la.wf]
   ofWire_toWire
     | .error e => by simp [HasSchema.ofWire, HasSchema.toWire, le.ofWire_toWire, Except.map]
     | .ok a => by simp [HasSchema.ofWire, HasSchema.toWire, la.ofWire_toWire, Except.map]
@@ -399,13 +422,15 @@ a prism into `JsonVal`. -/
   toWire := toVal
   ofWire := ofVal
 
-/-- Lawfulness of `HasSchema.ofRecPrism` whenever `ofVal` is a left inverse of `toVal`. -/
+/-- Lawfulness of `HasSchema.ofRecPrism` whenever `recSchema.WF = true` and `ofVal` is a left
+inverse of `toVal`. -/
 theorem LawfulHasSchema.ofRecPrism {α : Type} (recSchema : RecSchema)
+    (hwf : recSchema.WF = true)
     (toVal : α → JsonVal) (ofVal : JsonVal → Except DecodeError α)
     (hinv : ∀ x, ofVal (toVal x) = .ok x) :
     letI := HasSchema.ofRecPrism recSchema toVal ofVal
     LawfulHasSchema α := by
   letI := HasSchema.ofRecPrism recSchema toVal ofVal
-  exact ⟨rfl, hinv⟩
+  exact ⟨hwf, hinv⟩
 
 end PolyFunServer.Schema

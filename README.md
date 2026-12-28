@@ -6,50 +6,48 @@ Web, HTTP/1.1, and session-typed protocol library in Lean 4 built on
 ## Package Architecture
 
 ```text
+polyfun-server-schema            (zero PolyFun/Mathlib deps)
 polyfun-server-core
-├── polyfun-server-seal
-├── polyfun-server-api
+├── polyfun-server-seal          (also depends on schema; zero PolyFun/Mathlib deps)
+├── polyfun-server-api           (depends on schema, core)
 │   ├── polyfun-server-http
-│   ├── polyfun-server-auth      (also depends on polyfun-server-seal)
+│   ├── polyfun-server-auth      (also depends on schema, seal)
 │   └── polyfun-server-throttle
-├── polyfun-server-crypto        (depends on core, seal + libsodium)
-├── polyfun-server-tls           (depends on core, api, http + OpenSSL)
-├── polyfun-server-biscuit       (depends on core, seal, auth + biscuit-lean + libsodium/libcrypto)
-└── examples/                    (depends on core, seal, api, http, auth, throttle + leansqlite)
+├── polyfun-server-crypto        (depends on schema, seal + libsodium)
+├── polyfun-server-tls           (depends on schema, core, api, http + OpenSSL)
+├── polyfun-server-biscuit       (schema, core, seal, auth + biscuit-lean + libsodium/libcrypto)
+└── examples/                    (schema, core, seal, api, http, auth, throttle + leansqlite)
     └── biscuit-docs/            (also depends on polyfun-server-biscuit + libsodium/libcrypto)
 ```
 
 ## Packages
 
-- `packages/polyfun-server-core` (`PolyFunServer.Core`, `PolyFunServer.Schema`):
-  - `PolyFunServer.Core`: `TokenUsage` (`borrow` / `spawn` / `consume`),
-    general `IPFunctor.focus` optics (`focusSigmaLens`, `focusReindexing`,
-    `Lens.sigmaLens`, `Reindexing.sigmaLens`, `sumSigmaEquiv`), universe-polymorphic
-    `TransitionSpec` (`Step` / `Steps` via `Relation.ReflTransGen`) and `Protocol`,
-    `SubEffect` / `HasEffect` with sum and `MonadLift` instances, `Server`
-    coalgebras over `TransitionSpec`, `Client` / `ClientFamily` / `ClientIndexed`
-    with `do`-notation, and `runSession` / `runSessionVal` / `runSessionIndexed`
-    (`runSession_imap`, `attachSteps`).
-  - `PolyFunServer.Core.Middleware`: `Middleware Outer Inner` and
-    `StatefulMiddleware` as free handlers (`apply`, `andThen`, `ofLens`,
-    `sumMap`, `onLeft`, `onRight`), `WithCtx` request-scoped context (`forget`,
-    `ignoring`, `provide`, `map`, `curryEquiv`), `Protocol.withError` and
-    `Server.ofExceptT`, `IPFunctor.CommandSubstitution.toMiddleware`
-    (`toMiddleware_toSubstitution`, `runSession_toMiddleware`), `Adapter`
-    (`link`, `andThenServer`), `runSessionExcept` / `runSessionValExcept`, and
-    the generic `runSession_simulate` / `runSessionVal_simulate` lemmas.
-  - `PolyFunServer.Schema`: closed `Type 0` wire schema universe (`Scalar`,
-    `Schema` / `Entries` using `List.Pairwise`), tail-recursive
-    RFC 3986 percent-encoding, path-segment, and base64url codecs, canonical JSON
-    and verified binary codecs (`encodeBinary` / `decodeBinary`,
-    `decodeBinary_encodeBinary`, bounded decoder), `HasAtom` / `HasSchema` /
-    `Lawful*` classes with `ofPrism` and `ofRetraction` combinators,
-    `deriving HasSchema, LawfulHasSchema` handlers, canonical key-sorted
-    `JsonMap α` (with `Std.HashMap` conversion), canonical recursive `JsonVal`
-    and `RecSchema` (with `RecSchema.WF`, `HasSchema.ofRecPrism`, and
-    `LawfulHasSchema.ofRecPrism`), configurable JSON wire styles
-    (`WireStyle`: `.adjacent`, `.external`, `.internal`, `.nullable`, `.wrapped`
-    with `decodeJsonWith_encodeJsonWith`), and round-trip soundness theorems.
+- `packages/polyfun-server-schema` (`PolyFunServer.Schema`):
+  - Closed `Type 0` wire schema universe (`Scalar`, `Schema` / `Entries` using `List.Pairwise`,
+    `Schema.WFFor` / `Entries.WFFor` parameterized by `JsonEncodingOptions`), tail-recursive
+    RFC 3986 percent-encoding, path-segment, and base64url codecs, unified canonical JSON codec
+    (`encodeJsonWith` / `decodeJsonWith` with `TagStyle` and `OptionStyle`), verified unified
+    binary codec (`encodeBinary` / `decodeBinary` / `decodeBinaryBounded` with UTF-8 strings,
+    cumulative node budget, and `decodeBinary_encodeBinary`), `HasAtom` / `HasSchema` /
+    `Lawful*` / `Wire` classes with `NonEmptyString` / `BoundedString` / `NoNulString` and
+    `ofPrism` / `ofRetraction` combinators, `deriving HasSchema, LawfulHasSchema, Wire` handlers,
+    `Std.ExtTreeMap`-backed canonical `JsonMap α`, canonical recursive `JsonVal` and `RecSchema`
+    (with `RecSchema.WF`, `HasSchema.ofRecPrism`, and `LawfulHasSchema.ofRecPrism`), and
+    round-trip soundness theorems.
+- `packages/polyfun-server-core` (`PolyFunServer.Core`):
+  - `TokenUsage` (`borrow` / `spawn` / `consume`), `Core.focus` optics (`focusSigmaLens`,
+    `focusReindexing`, `lensSigmaLens`, `reindexingSigmaLens`, `sumSigmaEquiv`),
+    universe-polymorphic `TransitionSpec` (`Step` / `Steps` via `Relation.ReflTransGen`) and
+    `Protocol`, `Server` coalgebras over `TransitionSpec`, `Client` / `ClientFamily` /
+    `ClientIndexed` with `do`-notation, and `runSession` / `runSessionVal` / `runSessionIndexed`
+    (`runSession_imap`, `attachSteps`, `freeM_liftM_liftBind`).
+  - `PolyFunServer.Core.Middleware`: `Middleware Outer Inner` and `StatefulMiddleware` as free
+    handlers (`apply`, `andThen`, `ofLens`, `sumMap`, `onLeft`, `onRight`), `WithCtx`
+    request-scoped context (`forget`, `ignoring`, `provide`, `map`, `curryEquiv`),
+    `Protocol.withError` and `Server.ofExceptT`, `CommandSubstitution.toMiddleware`
+    (`toMiddleware_toSubstitution`, `runSession_toMiddleware`), `Adapter` (`link`,
+    `andThenServer`), `runSessionExcept` / `runSessionValExcept`, and the generic
+    `runSession_simulate` / `runSessionVal_simulate` lemmas.
 - `packages/polyfun-server-seal` (`PolyFunServer.Seal`):
   - Pure `Sealer` interface (`mint` / `verify`) with completeness law
     `Sealer.Lawful.verify_mint`, `ByteCodec` (`ByteCodec.json`,
@@ -185,7 +183,7 @@ polyfun-server-core
 
 ## Security & Trust Boundaries
 
-The six core packages (`core`, `seal`, `api`, `http`, `auth`, `throttle`) are
+The seven core packages (`schema`, `core`, `seal`, `api`, `http`, `auth`, `throttle`) are
 100% pure Lean in their own sources with zero `sorry`, `admit`, `omit`,
 `native_decide`, `unsafe`, `implemented_by`, `extern`, or `axiom` (runtime
 networking and JSON parsing in `polyfun-server-http` rely on Lean 4.37's
@@ -239,7 +237,7 @@ lake exe cache get
 ```
 
 Run proof hygiene, pure-Lean boundary checks, builds, tests, and linters across
-all 9 packages and `examples/`:
+all 10 packages and `examples/`:
 
 ```bash
 ./scripts/validate.sh

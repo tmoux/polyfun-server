@@ -59,8 +59,8 @@ private def mkCtorFieldNames (names : Array Name) : Array String := Id.run do
     out := out.push final
   return out
 
-/-- Build nested `Prod.snd` projections `(w.2.2...1)` selecting field index `idx` from a right-nested
-`Entries.RecordDenote` tuple `base`. -/
+/-- Build nested `Prod.snd` projections `(w.2.2...1)` selecting field index `idx` from a
+right-nested `Entries.RecordDenote` tuple `base`. -/
 private def mkRecordProj (base : Term) (idx : Nat) : TermElabM Term := do
   let mut cur := base
   for _ in [:idx] do
@@ -130,6 +130,8 @@ private structure ParamSetup where
   instBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)
   /-- Applied target type term `T` or `@T p₀ p₁ ...`. -/
   targetType : Term
+  /-- Parameter identifiers matching `paramBinders`. -/
+  paramNames : Array Name
   /-- Parameter `fvar` expressions in telescope order. -/
   paramFVars : Array Expr
   /-- Subset of `paramFVars` whose type is `Type 0`. -/
@@ -139,7 +141,6 @@ private def withParamSetup {α : Type} (indVal : InductiveVal) (includeLawful : 
     (k : ParamSetup → TermElabM α) : TermElabM α := do
   forallTelescopeReducing indVal.type fun params _ => do
     let paramFVars := params.extract 0 indVal.numParams
-    -- Rename parameters to distinct collision-free names in the local context before delaborating.
     let mut lctx ← getLCtx
     let mut usedNames : Array String := #[]
     let mut paramNames : Array Name := #[]
@@ -180,9 +181,10 @@ private def withParamSetup {α : Type} (indVal : InductiveVal) (includeLawful : 
       let targetType ←
         if argTerms.isEmpty then `($indIdent)
         else `(@$indIdent $argTerms*)
-      k { paramBinders, instBinders, targetType, paramFVars, typeParamFVars }
+      k { paramBinders, instBinders, targetType, paramNames, paramFVars, typeParamFVars }
 
-/-- Run `k` in a local context extended with `[HasSchema p]` instances for each `Type 0` parameter. -/
+/-- Run `k` in a local context extended with `[HasSchema p]` instances for each `Type 0`
+parameter. -/
 private def withSchemaLocalInsts {α : Type} (typeParamFVars : Array Expr) (idx : Nat)
     (k : TermElabM α) : TermElabM α := do
   if h : idx < typeParamFVars.size then
@@ -244,7 +246,8 @@ private def mkStructHasSchema (indVal : InductiveVal) : TermElabM Command :=
           throwError
             "cannot derive HasSchema for `{indVal.name}`: field `{fname}` depends on earlier fields"
         if !(← isDefEq (← inferType fieldType) (mkSort Level.one)) then
-          throwError "cannot derive HasSchema for `{indVal.name}`: field `{fname}` is not in `Type 0`"
+          throwError
+            "cannot derive HasSchema for `{indVal.name}`: field `{fname}` is not in `Type 0`"
         out := out.push (fStr, ← exprToTerm fieldType, fIdent)
       pure out
     let mut recFields : Array (String × Term × Term × Ident) := #[]
@@ -270,6 +273,80 @@ private def mkStructHasSchema (indVal : InductiveVal) : TermElabM Command :=
         toWire := fun $xId ↦ $toWireBody
         ofWire := fun $wId ↦ $ofWireBody)
 
+/-- Inspect a constructor's non-dependent `Type 0` field types, raw names, and fresh binder ids. -/
+private def inspectCtorFields (indVal : InductiveVal) (ctorName : Name) (fields : Array Expr) :
+    TermElabM (Array Term × Array Name × Array Ident) := do
+  let mut fieldTypes : Array Term := #[]
+  let mut rawNames : Array Name := #[]
+  let mut patVars : Array Ident := #[]
+  for fIdx in [:fields.size] do
+    let decl ← fields[fIdx]!.fvarId!.getDecl
+    if decl.type.hasAnyFVar (fun fid => fields[:fIdx].any (·.fvarId! == fid)) then
+      throwError
+        "cannot derive HasSchema for `{indVal.name}`: constructor `{ctorName}` has dependent field"
+    if !(← isDefEq (← inferType decl.type) (mkSort Level.one)) then
+      throwError
+        "cannot derive HasSchema for `{indVal.name}`: constructor `{ctorName}` has \
+         non-`Type 0` field"
+    fieldTypes := fieldTypes.push (← exprToTerm decl.type)
+    rawNames := rawNames.push decl.userName
+    patVars := patVars.push (mkIdent (← mkFreshUserName (`a |>.appendIndexAfter fIdx)))
+  return (fieldTypes, rawNames, patVars)
+
+/-- Build the applied constructor expression using exact parameter names (handles phantom
+params). -/
+private def mkCtorApp (ctorName : Name) (paramNames : Array Name) (patVars : Array Ident) :
+    TermElabM Term := do
+  let ctorId := mkCIdent ctorName
+  let allArgs : Array Term := (paramNames.map mkIdent) ++ patVars.map fun v => (v : Term)
+  if allArgs.isEmpty then `(@$ctorId) else `(@$ctorId $allArgs*)
+
+/-- Build schema, `toWire` alt, and `ofWire` alt for a single constructor. -/
+private def mkCtorCodec (indVal : InductiveVal) (ps : ParamSetup) (cIdx : Nat) :
+    TermElabM (String × Term × TSyntax ``Lean.Parser.Term.matchAlt ×
+      TSyntax ``Lean.Parser.Term.matchAlt) := do
+  let ctorName := indVal.ctors[cIdx]!
+  let ctorInfo ← getConstInfoCtor ctorName
+  let tagStr := nameLeafStr ctorName.eraseMacroScopes s!"ctor{cIdx}"
+  let ctorType ← instantiateForall ctorInfo.type ps.paramFVars
+  let (varSchema, toAlt, ofAlt) ← forallTelescopeReducing ctorType fun fields _ => do
+    let (fieldTypes, rawNames, patVars) ← inspectCtorFields indVal ctorName fields
+    let ctorTerm ← mkCtorApp ctorName ps.paramNames patVars
+    let patWilds : Array Term ← Array.replicate indVal.numParams () |>.mapM fun _ => `(_)
+    let ctorPatArgs : Array Term := patWilds ++ patVars.map fun v => (v : Term)
+    let ctorPat ← if ctorPatArgs.isEmpty then `(@$(mkCIdent ctorName))
+      else `(@$(mkCIdent ctorName) $ctorPatArgs*)
+    match fields.size with
+    | 0 =>
+      let sch ← `(PolyFunServer.Schema.Schema.scalar .unit)
+      let tAlt ← `(Lean.Parser.Term.matchAltExpr| | $ctorPat => $(← mkTaggedSum (← `(())) cIdx))
+      let oAlt ← `(Lean.Parser.Term.matchAltExpr|
+        | $(← mkTaggedSum (← `(_)) cIdx) => Except.ok $ctorTerm)
+      pure (sch, tAlt, oAlt)
+    | 1 =>
+      let ty0 := fieldTypes[0]!
+      let v0 := patVars[0]!
+      let pvId := mkIdent (← mkFreshUserName `pw)
+      let sch ← `(PolyFunServer.Schema.HasSchema.schema (α := $ty0))
+      let w0 ← `(PolyFunServer.Schema.HasSchema.toWire (α := $ty0) $v0)
+      let tAlt ← `(Lean.Parser.Term.matchAltExpr| | $ctorPat => $(← mkTaggedSum w0 cIdx))
+      let oAlt ← `(Lean.Parser.Term.matchAltExpr|
+        | $(← mkTaggedSum pvId cIdx) =>
+          (PolyFunServer.Schema.HasSchema.ofWire (α := $ty0) $pvId).map (fun $v0 ↦ $ctorTerm))
+      pure (sch, tAlt, oAlt)
+    | n =>
+      let fNames := mkCtorFieldNames rawNames
+      let pvId := mkIdent (← mkFreshUserName `pw)
+      let mut recFields : Array (String × Term × Term × Ident) := #[]
+      for j in [:n] do
+        recFields := recFields.push (fNames[j]!, fieldTypes[j]!, (patVars[j]! : Term), patVars[j]!)
+      let (sch, tup, doStmts) ← mkRecordCodec pvId recFields
+      let tAlt ← `(Lean.Parser.Term.matchAltExpr| | $ctorPat => $(← mkTaggedSum tup cIdx))
+      let allStmts := doStmts.push (← `(Lean.Parser.Term.doSeqItem| pure $ctorTerm))
+      let oAlt ← `(Lean.Parser.Term.matchAltExpr| | $(← mkTaggedSum pvId cIdx) => do $allStmts*)
+      pure (sch, tAlt, oAlt)
+  return (tagStr, varSchema, toAlt, ofAlt)
+
 /-- Derive `HasSchema` for a general `inductive` type as a named-tag `Schema.tagged`. -/
 private def mkInductHasSchema (indVal : InductiveVal) : TermElabM Command :=
   withParamSetup indVal false fun ps => do
@@ -282,85 +359,22 @@ private def mkInductHasSchema (indVal : InductiveVal) : TermElabM Command :=
         schema := PolyFunServer.Schema.Schema.tagged .nil
         toWire := fun $xId ↦ nomatch $xId
         ofWire := fun $wId ↦ nomatch $wId)
-    let paramWilds : Array Term ← Array.replicate indVal.numParams () |>.mapM fun _ => `(_)
     let mut variantEntries : Array (String × Term) := #[]
     let mut toAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     let mut ofAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     for cIdx in [:indVal.ctors.length] do
-      let ctorName := indVal.ctors[cIdx]!
-      let ctorInfo ← getConstInfoCtor ctorName
-      let tagStr := nameLeafStr ctorName.eraseMacroScopes s!"ctor{cIdx}"
-      let ctorType ← instantiateForall ctorInfo.type ps.paramFVars
-      let (varSchema, toAlt, ofAlt) ← forallTelescopeReducing ctorType fun fields _ => do
-        let mut fieldTypes : Array Term := #[]
-        let mut rawNames : Array Name := #[]
-        let mut patVars : Array Ident := #[]
-        for fIdx in [:fields.size] do
-          let fvar := fields[fIdx]!
-          let decl ← fvar.fvarId!.getDecl
-          if decl.type.hasAnyFVar (fun fid => fields[:fIdx].any (·.fvarId! == fid)) then
-            throwError
-              "cannot derive HasSchema for `{indVal.name}`: constructor `{ctorName}` has dependent field"
-          if !(← isDefEq (← inferType decl.type) (mkSort Level.one)) then
-            throwError
-              "cannot derive HasSchema for `{indVal.name}`: constructor `{ctorName}` has non-`Type 0` field"
-          fieldTypes := fieldTypes.push (← exprToTerm decl.type)
-          rawNames := rawNames.push decl.userName
-          patVars := patVars.push (mkIdent (← mkFreshUserName (`a |>.appendIndexAfter fIdx)))
-        let ctorId := mkCIdent ctorName
-        let allArgs : Array Term := paramWilds ++ patVars.map fun v => (v : Term)
-        let ctorTerm ←
-          if allArgs.isEmpty then `(@$ctorId)
-          else `(@$ctorId $allArgs*)
-        if fields.size == 0 then
-          let sch ← `(PolyFunServer.Schema.Schema.scalar .unit)
-          let rhs ← mkTaggedSum (← `(())) cIdx
-          let tAlt ← `(Lean.Parser.Term.matchAltExpr| | $ctorTerm => $rhs)
-          let pPat ← mkTaggedSum (← `(_)) cIdx
-          let oAlt ← `(Lean.Parser.Term.matchAltExpr| | $pPat => Except.ok $ctorTerm)
-          pure (sch, tAlt, oAlt)
-        else if fields.size == 1 then
-          let ty0 := fieldTypes[0]!
-          let v0 := patVars[0]!
-          let sch ← `(PolyFunServer.Schema.HasSchema.schema (α := $ty0))
-          let w0 ← `(PolyFunServer.Schema.HasSchema.toWire (α := $ty0) $v0)
-          let rhs ← mkTaggedSum w0 cIdx
-          let tAlt ← `(Lean.Parser.Term.matchAltExpr| | $ctorTerm => $rhs)
-          let pvId := mkIdent (← mkFreshUserName `pw)
-          let pPat ← mkTaggedSum pvId cIdx
-          let ctorFn ← `(fun $v0 ↦ $ctorTerm)
-          let oAlt ← `(Lean.Parser.Term.matchAltExpr|
-            | $pPat => (PolyFunServer.Schema.HasSchema.ofWire (α := $ty0) $pvId).map $ctorFn)
-          pure (sch, tAlt, oAlt)
-        else
-          let fNames := mkCtorFieldNames rawNames
-          let pvId := mkIdent (← mkFreshUserName `pw)
-          let mut recFields : Array (String × Term × Term × Ident) := #[]
-          for j in [:fields.size] do
-            recFields := recFields.push (fNames[j]!, fieldTypes[j]!, (patVars[j]! : Term), patVars[j]!)
-          let (sch, tup, doStmts) ← mkRecordCodec pvId recFields
-          let rhs ← mkTaggedSum tup cIdx
-          let tAlt ← `(Lean.Parser.Term.matchAltExpr| | $ctorTerm => $rhs)
-          let pPat ← mkTaggedSum pvId cIdx
-          let retStmt ← `(Lean.Parser.Term.doSeqItem| pure $ctorTerm)
-          let allStmts := doStmts.push retStmt
-          let oAlt ← `(Lean.Parser.Term.matchAltExpr| | $pPat => do $allStmts*)
-          pure (sch, tAlt, oAlt)
+      let (tagStr, varSchema, toAlt, ofAlt) ← mkCtorCodec indVal ps cIdx
       variantEntries := variantEntries.push (tagStr, varSchema)
       toAlts := toAlts.push toAlt
       ofAlts := ofAlts.push ofAlt
     let emptyVar := mkIdent (← mkFreshUserName `e)
     let emptyPat ← mkTaggedEmptyPat emptyVar indVal.ctors.length
-    let emptyAlt ← `(Lean.Parser.Term.matchAltExpr| | $emptyPat => nomatch $emptyVar)
-    ofAlts := ofAlts.push emptyAlt
-    let entriesTerm ← mkEntriesTerm variantEntries
-    let schemaTerm ← `(PolyFunServer.Schema.Schema.tagged $entriesTerm)
-    let toWireBody ← `(match $xId:term with $toAlts:matchAlt*)
-    let ofWireBody ← `(match $wId:term with $ofAlts:matchAlt*)
+    ofAlts := ofAlts.push (← `(Lean.Parser.Term.matchAltExpr| | $emptyPat => nomatch $emptyVar))
+    let schemaTerm ← `(PolyFunServer.Schema.Schema.tagged $(← mkEntriesTerm variantEntries))
     `(instance $binders:bracketedBinder* : PolyFunServer.Schema.HasSchema $targetTy where
         schema := $schemaTerm
-        toWire := fun $xId ↦ $toWireBody
-        ofWire := fun $wId ↦ $ofWireBody)
+        toWire := fun $xId ↦ match $xId:term with $toAlts:matchAlt*
+        ofWire := fun $wId ↦ match $wId:term with $ofAlts:matchAlt*)
 
 /-- Derive `LawfulHasSchema` for any `structure` or `inductive` whose `HasSchema` was derived by
 `mkHasSchemaHandler`. -/
@@ -374,25 +388,25 @@ private def mkLawfulHasSchema (indVal : InductiveVal) : TermElabM Command :=
         synthInstance (mkApp (mkConst ``PolyFunServer.Schema.HasSchema) targetExpr)
       catch _ =>
         throwError
-          "cannot derive LawfulHasSchema for `{indVal.name}`: no `HasSchema` instance found (derive `HasSchema` first)"
+          "cannot derive LawfulHasSchema for `{indVal.name}`: no `HasSchema` instance found \
+           (derive `HasSchema` first)"
     let some instConstName := instExpr.getAppFn.constName?
       | throwError
-          "cannot derive LawfulHasSchema for `{indVal.name}`: unable to identify `HasSchema` instance constant"
+          "cannot derive LawfulHasSchema for `{indVal.name}`: unable to identify \
+           `HasSchema` instance constant"
     let instId := mkCIdent instConstName
     if indVal.ctors.isEmpty then
-      return ← `(instance $binders:bracketedBinder* : PolyFunServer.Schema.LawfulHasSchema $targetTy where
-        wf := by
-          unfold $instId:ident
-          rfl
+      return ← `(instance $binders:bracketedBinder* :
+          PolyFunServer.Schema.LawfulHasSchema $targetTy where
+        wf := by unfold $instId:ident; rfl
         ofWire_toWire := fun x ↦ nomatch x)
     `(instance $binders:bracketedBinder* : PolyFunServer.Schema.LawfulHasSchema $targetTy where
         wf := by
           unfold $instId:ident
           try dsimp only
-          simp only [PolyFunServer.Schema.Schema.WF,
-            PolyFunServer.Schema.Entries.WF,
-            PolyFunServer.Schema.Entries.names,
-            PolyFunServer.Schema.LawfulHasSchema.wf,
+          simp only [PolyFunServer.Schema.Schema.WF, PolyFunServer.Schema.Schema.WFFor,
+            PolyFunServer.Schema.Entries.WF, PolyFunServer.Schema.Entries.WFFor,
+            PolyFunServer.Schema.Entries.names, PolyFunServer.Schema.LawfulHasSchema.wf,
             Bool.and_true, Bool.true_and]
           all_goals first | rfl | decide
         ofWire_toWire := fun x ↦ by
@@ -407,10 +421,8 @@ private def mkLawfulHasSchema (indVal : InductiveVal) : TermElabM Command :=
 def mkHasSchemaHandler (declNames : Array Name) : CommandElabM Bool := do
   let some indVal ← checkEligible "HasSchema" declNames | return false
   let cmd ← liftTermElabM do
-    if isStructure (← getEnv) indVal.name then
-      mkStructHasSchema indVal
-    else
-      mkInductHasSchema indVal
+    if isStructure (← getEnv) indVal.name then mkStructHasSchema indVal
+    else mkInductHasSchema indVal
   elabCommand cmd
   return true
 
@@ -421,8 +433,15 @@ def mkLawfulHasSchemaHandler (declNames : Array Name) : CommandElabM Bool := do
   elabCommand cmd
   return true
 
+/-- Deriving handler for `PolyFunServer.Schema.Wire` (emits both `HasSchema` and
+`LawfulHasSchema`). -/
+def mkWireHandler (declNames : Array Name) : CommandElabM Bool := do
+  if !(← mkHasSchemaHandler declNames) then return false
+  mkLawfulHasSchemaHandler declNames
+
 initialize
   registerDerivingHandler ``PolyFunServer.Schema.HasSchema mkHasSchemaHandler
   registerDerivingHandler ``PolyFunServer.Schema.LawfulHasSchema mkLawfulHasSchemaHandler
+  registerDerivingHandler ``PolyFunServer.Schema.Wire mkWireHandler
 
 end PolyFunServer.Schema.Deriving

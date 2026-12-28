@@ -7,10 +7,10 @@ public import PolyFun.PFunctor.Lens.Basic
 /-!
 # Focus optics and sigma-erasure lenses for indexed polynomial functors
 
-This module extends `PolyFun.IPFunctor` with the general affine state-focus
-combinator `IPFunctor.focus`, which lifts an indexed polynomial functor
-`F : IPFunctor I J` to new index types `I'`, `J'` given a partial preview
-`preview : J' → Option J` and a state update `update : J' → I → I'`.
+This module defines the general affine state-focus combinator `Core.focus`,
+which lifts an indexed polynomial functor `F : IPFunctor I J` to new index
+types `I'`, `J'` given a partial preview `preview : J' → Option J` and a state
+update `update : J' → I → I'`.
 
 This single construction unifies:
 
@@ -20,7 +20,7 @@ This single construction unifies:
   transitions), and
 * Cross-phase handoffs (when `I ≠ J`, wiring exit states into new outer states).
 
-We also bridge `IPFunctor.Lens`, `IPFunctor.Reindexing`, `IPFunctor.focus`,
+We also bridge `IPFunctor.Lens`, `IPFunctor.Reindexing`, `Core.focus`,
 and `IPFunctor.sum` to `sigmaPFunctor` (reusing `_root_.Equiv.sigmaSumDistrib`
 and `PFunctor.Equiv.toLensEquiv`), so servers and clients compose directly via
 `PFunctor.Handler.comapLens`, `PFunctor.Handler.sum`, and `IPFunctor.IFreeM.reindex`.
@@ -30,7 +30,9 @@ and `PFunctor.Equiv.toLensEquiv`), so servers and clients compose directly via
 
 universe uI uJ uI' uJ' uA uA₁ uA₂ uB uB₁ uB₂ v
 
-namespace IPFunctor
+namespace PolyFunServer.Core
+
+open IPFunctor
 
 /-- Lift an indexed polynomial functor `F : IPFunctor I J` to indices `(I', J')`
 along a partial state projection `preview : J' → Option J` and a state update
@@ -49,116 +51,117 @@ def focus {I : Type uI} {J : Type uJ} {I' : Type uI'} {J' : Type uJ'}
 @[simp] theorem focus_A {I : Type uI} {J : Type uJ} {I' : Type uI'} {J' : Type uJ'}
     (preview : J' → Option J) (update : J' → I → I')
     (F : IPFunctor.{uI, uJ, uA, uB} I J) (j' : J') :
-    (F.focus preview update).A j' = Σ w : { j : J // preview j' = some j }, F.A w.val := rfl
+    (focus preview update F).A j' = Σ w : { j : J // preview j' = some j }, F.A w.val := rfl
 
 @[simp] theorem focus_B {I : Type uI} {J : Type uJ} {I' : Type uI'} {J' : Type uJ'}
     (preview : J' → Option J) (update : J' → I → I')
     (F : IPFunctor.{uI, uJ, uA, uB} I J) (j' : J')
-    (x : (F.focus preview update).A j') :
-    (F.focus preview update).B j' x = F.B x.1.val x.2 := rfl
+    (x : (focus preview update F).A j') :
+    (focus preview update F).B j' x = F.B x.1.val x.2 := rfl
 
 @[simp] theorem focus_src {I : Type uI} {J : Type uJ} {I' : Type uI'} {J' : Type uJ'}
     (preview : J' → Option J) (update : J' → I → I')
     (F : IPFunctor.{uI, uJ, uA, uB} I J) (j' : J')
-    (x : (F.focus preview update).A j') (b : F.B x.1.val x.2) :
-    (F.focus preview update).src j' x b = update j' (F.src x.1.val x.2 b) := rfl
+    (x : (focus preview update F).A j') (b : F.B x.1.val x.2) :
+    (focus preview update F).src j' x b = update j' (F.src x.1.val x.2 b) := rfl
 
 /-- Erase the index of an `IPFunctor.Lens` to obtain a `PFunctor.Lens` between
 the corresponding `sigmaPFunctor`s. -/
-def Lens.sigmaLens {I : Type uI} {J : Type uJ}
+def lensSigmaLens {I : Type uI} {J : Type uJ}
     {F : IPFunctor.{uI, uJ, uA₁, uB₁} I J}
     {G : IPFunctor.{uI, uJ, uA₂, uB₂} I J}
     (l : Lens F G) : PFunctor.Lens F.sigmaPFunctor G.sigmaPFunctor where
   toFunA x := ⟨x.1, l.toFunA x.1 x.2⟩
   toFunB x b := l.toFunB x.1 x.2 b
 
-@[simp] theorem Lens.sigmaLens_toFunA {I : Type uI} {J : Type uJ}
+@[simp] theorem lensSigmaLens_toFunA {I : Type uI} {J : Type uJ}
     {F : IPFunctor.{uI, uJ, uA₁, uB₁} I J}
     {G : IPFunctor.{uI, uJ, uA₂, uB₂} I J}
     (l : Lens F G) (x : F.sigmaPFunctor.A) :
-    l.sigmaLens.toFunA x = ⟨x.1, l.toFunA x.1 x.2⟩ := rfl
+    (lensSigmaLens l).toFunA x = ⟨x.1, l.toFunA x.1 x.2⟩ := rfl
 
-@[simp] theorem Lens.sigmaLens_toFunB {I : Type uI} {J : Type uJ}
+@[simp] theorem lensSigmaLens_toFunB {I : Type uI} {J : Type uJ}
     {F : IPFunctor.{uI, uJ, uA₁, uB₁} I J}
     {G : IPFunctor.{uI, uJ, uA₂, uB₂} I J}
-    (l : Lens F G) (x : F.sigmaPFunctor.A) (b : G.sigmaPFunctor.B (l.sigmaLens.toFunA x)) :
-    l.sigmaLens.toFunB x b = l.toFunB x.1 x.2 b := rfl
+    (l : Lens F G) (x : F.sigmaPFunctor.A) (b : G.sigmaPFunctor.B ((lensSigmaLens l).toFunA x)) :
+    (lensSigmaLens l).toFunB x b = l.toFunB x.1 x.2 b := rfl
 
 /-- Erase the indices of an `IPFunctor.Reindexing` to obtain a `PFunctor.Lens`
 between the corresponding `sigmaPFunctor`s. -/
-def Reindexing.sigmaLens {I : Type uI} {J : Type uJ}
+def reindexingSigmaLens {I : Type uI} {J : Type uJ}
     {P : Endo.{uI, uA₁, uB₁} I} {Q : Endo.{uJ, uA₂, uB₂} J} {f : I → J}
     (h : Reindexing P Q f) : PFunctor.Lens P.sigmaPFunctor Q.sigmaPFunctor where
   toFunA x := ⟨f x.1, h.op x.1 x.2⟩
   toFunB x b := h.arg x.1 x.2 b
 
-@[simp] theorem Reindexing.sigmaLens_toFunA {I : Type uI} {J : Type uJ}
+@[simp] theorem reindexingSigmaLens_toFunA {I : Type uI} {J : Type uJ}
     {P : Endo.{uI, uA₁, uB₁} I} {Q : Endo.{uJ, uA₂, uB₂} J} {f : I → J}
     (h : Reindexing P Q f) (x : P.sigmaPFunctor.A) :
-    h.sigmaLens.toFunA x = ⟨f x.1, h.op x.1 x.2⟩ := rfl
+    (reindexingSigmaLens h).toFunA x = ⟨f x.1, h.op x.1 x.2⟩ := rfl
 
-@[simp] theorem Reindexing.sigmaLens_toFunB {I : Type uI} {J : Type uJ}
+@[simp] theorem reindexingSigmaLens_toFunB {I : Type uI} {J : Type uJ}
     {P : Endo.{uI, uA₁, uB₁} I} {Q : Endo.{uJ, uA₂, uB₂} J} {f : I → J}
-    (h : Reindexing P Q f) (x : P.sigmaPFunctor.A) (b : Q.sigmaPFunctor.B (h.sigmaLens.toFunA x)) :
-    h.sigmaLens.toFunB x b = h.arg x.1 x.2 b := rfl
+    (h : Reindexing P Q f) (x : P.sigmaPFunctor.A)
+    (b : Q.sigmaPFunctor.B ((reindexingSigmaLens h).toFunA x)) :
+    (reindexingSigmaLens h).toFunB x b = h.arg x.1 x.2 b := rfl
 
 /-- Index transport on an `IFreeM` tree disappears under index erasure `IFreeM.toSigmaFreeM`. -/
-@[simp] theorem IFreeM.toSigmaFreeM_cast {I : Type uI} {Q : Endo.{uI, uA, uB} I}
+@[simp] theorem toSigmaFreeM_cast {I : Type uI} {Q : Endo.{uI, uA, uB} I}
     {Y : I → Type v} {i j : I} (e : i = j) (u : IFreeM Q Y i) :
     IFreeM.toSigmaFreeM Q (e ▸ u) = IFreeM.toSigmaFreeM Q u := by
   cases e; rfl
 
 /-- Reindexing commutes with index erasure `IFreeM.toSigmaFreeM` via
-`PFunctor.FreeM.mapLens` along `Reindexing.sigmaLens`. -/
-theorem IFreeM.toSigmaFreeM_reindex {I : Type uI} {J : Type uJ}
+`PFunctor.FreeM.mapLens` along `reindexingSigmaLens`. -/
+theorem toSigmaFreeM_reindex {I : Type uI} {J : Type uJ}
     {P : Endo.{uI, uA₁, uB₁} I} {Q : Endo.{uJ, uA₂, uB₂} J} {f : I → J}
     {X : I → Type v} {Y : J → Type v}
     (h : Reindexing P Q f) (leaf : ∀ s, X s → Y (f s))
     {s : I} (t : IFreeM P X s) :
     IFreeM.toSigmaFreeM Q (t.reindex h leaf) =
       PFunctor.FreeM.map (fun p : Σ s', X s' ↦ ⟨f p.1, leaf p.1 p.2⟩)
-        ((IFreeM.toSigmaFreeM P t).mapLens h.sigmaLens) := by
+        ((IFreeM.toSigmaFreeM P t).mapLens (reindexingSigmaLens h)) := by
   induction t using IFreeM.inductionOn with
   | pure _ _ => rfl
   | liftBind s' a r ih =>
       simp only [IFreeM.reindex_liftBind, IFreeM.toSigmaFreeM_liftBind,
-        PFunctor.FreeM.mapLens_liftBind, PFunctor.FreeM.map_liftBind, Reindexing.sigmaLens]
+        PFunctor.FreeM.mapLens_liftBind, PFunctor.FreeM.map_liftBind, reindexingSigmaLens]
       congr 1
       funext b
-      rw [IFreeM.toSigmaFreeM_cast]
+      rw [toSigmaFreeM_cast]
       exact ih (h.arg s' a b)
 
-/-- Canonical lens erasing the outer index of `F.focus preview update` back to
+/-- Canonical lens erasing the outer index of `focus preview update F` back to
 `F.sigmaPFunctor`. Pulls back inner handlers via `PFunctor.Handler.comapLens`. -/
 def focusSigmaLens {I : Type uI} {J : Type uJ} {I' : Type uI'} {J' : Type uJ'}
     (preview : J' → Option J) (update : J' → I → I')
     (F : IPFunctor.{uI, uJ, uA, uB} I J) :
-    PFunctor.Lens (F.focus preview update).sigmaPFunctor F.sigmaPFunctor where
+    PFunctor.Lens (focus preview update F).sigmaPFunctor F.sigmaPFunctor where
   toFunA x := ⟨x.2.1.val, x.2.2⟩
   toFunB _ b := b
 
 @[simp] theorem focusSigmaLens_toFunA {I : Type uI} {J : Type uJ} {I' : Type uI'} {J' : Type uJ'}
     (preview : J' → Option J) (update : J' → I → I')
     (F : IPFunctor.{uI, uJ, uA, uB} I J)
-    (x : (F.focus preview update).sigmaPFunctor.A) :
+    (x : (focus preview update F).sigmaPFunctor.A) :
     (focusSigmaLens preview update F).toFunA x = ⟨x.2.1.val, x.2.2⟩ := rfl
 
 @[simp] theorem focusSigmaLens_toFunB {I : Type uI} {J : Type uJ} {I' : Type uI'} {J' : Type uJ'}
     (preview : J' → Option J) (update : J' → I → I')
     (F : IPFunctor.{uI, uJ, uA, uB} I J)
-    (x : (F.focus preview update).sigmaPFunctor.A)
+    (x : (focus preview update F).sigmaPFunctor.A)
     (b : F.sigmaPFunctor.B ((focusSigmaLens preview update F).toFunA x)) :
     (focusSigmaLens preview update F).toFunB x b = b := rfl
 
 /-- Canonical reindexing embedding an endomorphic `F : IPFunctor.Endo I` into
-`F.focus preview update` along `embed : I → J` when `(preview, update)` forms a
+`focus preview update F` along `embed : I → J` when `(preview, update)` forms a
 section over `embed`. Lifts inner `IFreeM` client trees via `IFreeM.reindex`. -/
 def focusReindexing {I : Type uI} {J : Type uJ}
     (preview : J → Option I) (update : J → I → J) (embed : I → J)
     (h_preview : ∀ i, preview (embed i) = some i)
     (h_update : ∀ i i', update (embed i) i' = embed i')
     (F : Endo.{uI, uA, uB} I) :
-    Reindexing F (F.focus preview update) embed where
+    Reindexing F (focus preview update F) embed where
   op i a := ⟨⟨i, h_preview i⟩, a⟩
   arg _ _ b := b
   source i a b := (h_update i (F.src i a b)).symm
@@ -176,7 +179,7 @@ def focusReindexing {I : Type uI} {J : Type uJ}
     (h_preview : ∀ i, preview (embed i) = some i)
     (h_update : ∀ i i', update (embed i) i' = embed i')
     (F : Endo.{uI, uA, uB} I) (i : I) (a : F.A i)
-    (b : (F.focus preview update).B (embed i)
+    (b : (focus preview update F).B (embed i)
       ((focusReindexing preview update embed h_preview h_update F).op i a)) :
     (focusReindexing preview update embed h_preview h_update F).arg i a b = b := rfl
 
@@ -205,4 +208,4 @@ abbrev sumSigmaLens {I : Type uI} {J : Type uJ}
     PFunctor.Lens (sum F G).sigmaPFunctor (F.sigmaPFunctor.add G.sigmaPFunctor) :=
   (sumSigmaEquiv F G).toLens
 
-end IPFunctor
+end PolyFunServer.Core

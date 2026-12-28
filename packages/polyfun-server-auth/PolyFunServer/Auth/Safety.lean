@@ -302,10 +302,10 @@ private theorem runAppIdeal_spec (cfg : AuthConfig S Time)
         { g' with minted := ⟨s, oracle.pickId g' s exp, exp⟩ :: g'.minted }) :=
     fun _ _ _ ↦ rfl
   unfold runApp
-  rw [FreeM.liftM_liftBind, StateT.run_bind, hopApp]
+  rw [freeM_liftM_liftBind, StateT.run_bind, hopApp]
   dsimp only [bind, Bind.bind]
   split
-  · rw [FreeM.liftM_liftBind, StateT.run_bind, hopIssue]
+  · rw [freeM_liftM_liftBind, StateT.run_bind, hopIssue]
     exact ⟨rfl, ⟨_, rfl, rfl⟩⟩
   · exact ⟨rfl, rfl⟩
 
@@ -353,7 +353,7 @@ private theorem afterVerifyIdeal_spec (cfg : AuthConfig S Time)
             by simpa [burnGhost, hcon] using runAppIdeal_spec cfg codec oracle now (some c) s r g⟩
         | true =>
           simp only [↓reduceIte]
-          rw [FreeM.liftM_liftBind, StateT.run_bind, hopIsSpent]
+          rw [freeM_liftM_liftBind, StateT.run_bind, hopIsSpent]
           dsimp only [bind, Bind.bind]
           by_cases hmem : c.id ∈ g.spent
           · left; simp only [hmem, decide_true, ↓reduceIte]; exact ⟨rfl, rfl⟩
@@ -368,7 +368,7 @@ private theorem afterVerifyIdeal_spec (cfg : AuthConfig S Time)
         exact ⟨r, (fun _ h _ ↦ nomatch h),
           by simpa [burnGhost, hcon] using runAppIdeal_spec cfg codec oracle now none s r g⟩
       | some c =>
-        rw [FreeM.liftM_liftBind, StateT.run_bind, hopBurn]
+        rw [freeM_liftM_liftBind, StateT.run_bind, hopBurn]
         dsimp only [bind, Bind.bind]
         by_cases hmem : c.id ∈ g.spent
         · left; simp only [hmem, ↓reduceIte]; exact ⟨rfl, rfl⟩
@@ -407,7 +407,7 @@ private theorem runIdealStep_spec (cfg : AuthConfig S Time)
       (oracle.verify g' tok, g') :=
     fun _ _ ↦ rfl
   unfold runIdealStep
-  simp only [compile_apply, FreeM.liftM_liftBind, StateT.run_bind, hopNow]
+  simp only [compile_apply, freeM_liftM_liftBind, StateT.run_bind, hopNow]
   dsimp only [bind, Bind.bind]
   cases env.token with
   | none =>
@@ -416,7 +416,7 @@ private theorem runIdealStep_spec (cfg : AuthConfig S Time)
     · left; exact h
     · right; exact ⟨none, P.init, r, rfl, h⟩
   | some tok =>
-    rw [FreeM.liftM_liftBind, StateT.run_bind, hopVerify]
+    rw [freeM_liftM_liftBind, StateT.run_bind, hopVerify]
     dsimp only [bind, Bind.bind]
     cases hv : oracle.verify g tok with
     | error _ => left; exact ⟨rfl, rfl⟩

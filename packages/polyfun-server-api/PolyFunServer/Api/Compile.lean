@@ -326,18 +326,13 @@ def ServerWithCtxT.toHandler {S_in S_out Ctx : Type} {m : Type → Type v} :
 
 /-- `ServerT.withIgnoredCtx` compiled via `ServerWithCtxT.toHandler` agrees pointwise with
 `WithCtx.ignoring` on `ServerT.toServer`. -/
-theorem ServerWithCtxT.toHandler_withIgnoredCtx {S_in S_out Ctx : Type} {m : Type → Type v}
-    [Functor m] [LawfulFunctor m] :
+theorem ServerWithCtxT.toHandler_withIgnoredCtx {S_in S_out Ctx : Type} {m : Type → Type v} :
     ∀ {api : ApiSpec S_in S_out} (h : api.ServerT m)
       (req : (WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor).A),
       ServerWithCtxT.toHandler (ServerT.withIgnoredCtx (Ctx := Ctx) h) req =
         WithCtx.ignoring Ctx (ServerT.toServer h) req
   | .empty, _, ⟨_, ⟨_, e⟩⟩ => nomatch e
-  | .endpoint _, _, _ => by
-    simp only [ServerWithCtxT.toHandler, ServerT.withIgnoredCtx,
-      ServerT.toServer, WithCtx.ignoring, WithCtx.forget,
-      Endpoint.HandlerWithCtxT.toHandler, Endpoint.HandlerT.toServer]
-    exact (id_map _).symm
+  | .endpoint _, _, _ => rfl
   | .alt _ _, ⟨hl, _⟩, ⟨ctx, ⟨s, .inl a⟩⟩ =>
     toHandler_withIgnoredCtx hl ⟨ctx, ⟨s, a⟩⟩
   | .alt _ _, ⟨_, hr⟩, ⟨ctx, ⟨s, .inr b⟩⟩ =>

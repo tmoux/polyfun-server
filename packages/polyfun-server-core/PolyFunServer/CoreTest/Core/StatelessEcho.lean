@@ -1,14 +1,13 @@
 import PolyFunServer.Core
 
 /-!
-# Stateless echo protocol test (`Protocol Unit`, `do`-notation, and effect sums)
+# Stateless echo protocol test (`Protocol Unit`, `do`-notation, and effect handlers)
 
 Exercises `Protocol.ofPFunctor`, `Protocol.call` with `PolyFun`'s deterministic
 `do`-notation, `ClientIndexed` with `FreeM₂` `do`-notation and `runSessionIndexed`,
-`HasEffect` directly in `StateM` and `ReaderT` (via `MonadLift`), automatic
-`HasEffect` sum composition (`KvEffect + LogEffect`), `SubEffect` in
-`PFunctor.FreeM`, and both `runSession_eq_liftM_toSigmaFreeM` and
-`runSessionVal_eq_liftM_toSigmaFreeM`.
+`PFunctor.Handler` directly in `StateM` and lifted into `ReaderT`,
+`PFunctor.Handler.sum` composition (`KvEffect + LogEffect`), and both
+`runSession_eq_liftM_toSigmaFreeM` and `runSessionVal_eq_liftM_toSigmaFreeM`.
 -/
 
 namespace PolyFunServer.CoreTest.Core.StatelessEcho
@@ -37,7 +36,7 @@ def LogEffect : PFunctor.{0, 0} where
   A := String
   B _ := Unit
 
-/-- Combined effect signature exercised through `hasEffectSum`. -/
+/-- Combined effect signature composed via `PFunctor.Handler.sum`. -/
 abbrev AppEffect := KvEffect + LogEffect
 
 /-- Stateless echo/KV protocol interface (`Protocol Unit`). -/
@@ -45,21 +44,6 @@ def KvProtocol : Protocol Unit :=
   Protocol.ofPFunctor KvEffect fun
     | .get _   => .borrow
     | .put _ _ => .spawn
-
-/-- Monad-polymorphic server using `[HasEffect KvEffect m]`. -/
-def kvServer {m : Type → Type} [Monad m] [HasEffect KvEffect m] : KvProtocol.Server m :=
-  Server.mkCurried fun _ op ↦ perform KvEffect op
-
-/-- Monad-polymorphic server using `[HasEffect AppEffect m]` (sum capability). -/
-def loggingKvServer {m : Type → Type} [Monad m] [HasEffect KvEffect m] [HasEffect LogEffect m] :
-    KvProtocol.Server m :=
-  Server.mkCurried fun _ ↦ fun
-    | .put k v => do
-        perform AppEffect (.inr s!"put:{k}={v}")
-        perform AppEffect (.inl (.put k v))
-    | .get k => do
-        perform AppEffect (.inr s!"get:{k}")
-        perform AppEffect (.inl (.get k))
 
 /-- Combined in-memory state holding KV entries and emitted log lines. -/
 structure MemState where
@@ -69,15 +53,34 @@ structure MemState where
   logs : List String := []
   deriving DecidableEq, Repr
 
-/-- Pure `StateM MemState` capability handler for `KvEffect` (zero `FreeM` allocation). -/
-instance : HasEffect KvEffect (StateM MemState) where
-  handler := ⟨fun
+/-- Pure `StateM MemState` handler for `KvEffect`. -/
+def kvHandler : PFunctor.Handler (StateM MemState) KvEffect :=
+  ⟨fun
     | .get k   => do pure ((← get).kv.lookup k)
     | .put k v => modify fun st ↦ { st with kv := (k, v) :: st.kv }⟩
 
-/-- Pure `StateM MemState` capability handler for `LogEffect`. -/
-instance : HasEffect LogEffect (StateM MemState) where
-  handler := ⟨fun msg ↦ modify fun st ↦ { st with logs := msg :: st.logs }⟩
+/-- Pure `StateM MemState` handler for `LogEffect`. -/
+def logHandler : PFunctor.Handler (StateM MemState) LogEffect :=
+  ⟨fun msg ↦ modify fun st ↦ { st with logs := msg :: st.logs }⟩
+
+/-- Combined effect handler built with `PFunctor.Handler.sum`. -/
+def appHandler : PFunctor.Handler (StateM MemState) AppEffect :=
+  PFunctor.Handler.sum kvHandler logHandler
+
+/-- Server backed directly by a `KvEffect` handler. -/
+def kvServer {m : Type → Type} (h : PFunctor.Handler m KvEffect) : KvProtocol.Server m :=
+  Server.mkCurried fun _ op ↦ h op
+
+/-- Server backed by an `AppEffect` handler (logging every KV operation). -/
+def loggingKvServer {m : Type → Type} [Monad m] (h : PFunctor.Handler m AppEffect) :
+    KvProtocol.Server m :=
+  Server.mkCurried fun _ ↦ fun
+    | .put k v => do
+        h (.inr s!"put:{k}={v}")
+        h (.inl (.put k v))
+    | .get k => do
+        h (.inr s!"get:{k}")
+        h (.inl (.get k))
 
 /-- Sample two-step client built with `PolyFun`'s deterministic `do`-notation. -/
 def putThenGet : Client KvProtocol () (Option String) := do
@@ -93,33 +96,34 @@ def putThenGetIndexed : ClientIndexed KvProtocol () () (Option String) := do
     IPFunctor.FreeM₂.pure
   pure res
 
-#guard Id.run ((runSessionVal (kvServer (m := StateM MemState)) putThenGet).run {})
+#guard Id.run ((runSessionVal (kvServer kvHandler) putThenGet).run {})
   == (some "hello", { kv := [("greeting", "hello")], logs := [] })
 
-#guard Id.run ((runSessionIndexed (kvServer (m := StateM MemState)) putThenGetIndexed).run {})
+#guard Id.run ((runSessionIndexed (kvServer kvHandler) putThenGetIndexed).run {})
   == (some "hi", { kv := [("greeting", "hi")], logs := [] })
 
--- Verify `hasEffectSum` dispatches both `KvEffect` and `LogEffect`.
-#guard Id.run ((runSessionVal (loggingKvServer (m := StateM MemState)) putThenGet).run {})
+-- Verify `PFunctor.Handler.sum` dispatches both `KvEffect` and `LogEffect`.
+#guard Id.run ((runSessionVal (loggingKvServer appHandler) putThenGet).run {})
   == (some "hello",
       { kv := [("greeting", "hello")]
         logs := ["get:greeting", "put:greeting=hello"] })
 
--- Verify `hasEffectMonadLift` lifts `HasEffect` automatically into `ReaderT`.
-#guard Id.run (((runSessionVal (loggingKvServer (m := ReaderT String (StateM MemState)))
-  putThenGet).run "ctx").run {})
+-- Verify handlers lift cleanly into `ReaderT`.
+def readerAppHandler : PFunctor.Handler (ReaderT String (StateM MemState)) AppEffect :=
+  ⟨fun op ↦ liftM (appHandler op)⟩
+
+#guard Id.run (((runSessionVal (loggingKvServer readerAppHandler) putThenGet).run "ctx").run {})
   == (some "hello",
       { kv := [("greeting", "hello")]
         logs := ["get:greeting", "put:greeting=hello"] })
 
-/-- Same server instantiated at `PFunctor.FreeM AppEffect` via `SubEffect`. -/
+/-- Same server instantiated at `PFunctor.FreeM AppEffect`. -/
 def freeProgram : PFunctor.FreeM AppEffect (Option String) :=
-  runSessionVal (loggingKvServer (m := PFunctor.FreeM AppEffect)) putThenGet
+  runSessionVal (loggingKvServer (PFunctor.Handler.id AppEffect)) putThenGet
 
-/-- Run the free program through the synthesized `HasEffect AppEffect (StateM MemState)`. -/
+/-- Run the free program through `appHandler`. -/
 def freeResult : Option String × MemState :=
-  Id.run ((PFunctor.FreeM.liftM (m := StateM MemState)
-    (HasEffect.handler (E := AppEffect)) freeProgram).run {})
+  Id.run ((PFunctor.FreeM.liftM (m := StateM MemState) appHandler freeProgram).run {})
 
 #guard freeResult
   == (some "hello",
@@ -128,16 +132,16 @@ def freeResult : Option String × MemState :=
 
 /-- Verify `runSession_eq_liftM_toSigmaFreeM` applies to `putThenGet`. -/
 theorem putThenGet_eq_sigma :
-    runSession (kvServer (m := StateM MemState)) putThenGet =
+    runSession (kvServer kvHandler) putThenGet =
       (IPFunctor.IFreeM.toSigmaFreeM KvProtocol.toIPFunctor putThenGet).liftM
-        (kvServer (m := StateM MemState)) :=
+        (kvServer kvHandler) :=
   runSession_eq_liftM_toSigmaFreeM _ _
 
 /-- Verify `runSessionVal_eq_liftM_toSigmaFreeM` applies to `putThenGet`. -/
 theorem putThenGet_val_eq_sigma :
-    runSessionVal (kvServer (m := StateM MemState)) putThenGet =
+    runSessionVal (kvServer kvHandler) putThenGet =
       (IPFunctor.FreeM.toSigmaFreeM KvProtocol.toIPFunctor putThenGet).liftM
-        (kvServer (m := StateM MemState)) :=
+        (kvServer kvHandler) :=
   runSessionVal_eq_liftM_toSigmaFreeM _ _
 
 -- Verify `get` uses `.borrow` and `put` uses `.spawn`.

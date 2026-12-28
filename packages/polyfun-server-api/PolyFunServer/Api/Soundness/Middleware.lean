@@ -30,7 +30,7 @@ theorem httpClient_apply_httpServer {m : Type → Type v} [Monad m] [LawfulMonad
     ((httpClient api).andThen (httpServer api)).apply srv req = Except.ok <$> srv req := by
   rw [Middleware.apply_andThen]
   simp only [Middleware.apply, Handler.comp_apply, httpClient_apply, httpServer_apply,
-    FreeM.liftM_liftBind, bind_assoc,
+    freeM_liftM_liftBind, bind_assoc,
     ApiSpec.matchRequestAt_encodeRequestAt api hl PUnit.unit hwf req, MatchResult.toExcept]
   rw [← bind_pure_comp]
   congr 1
@@ -114,7 +114,7 @@ def Endpoint.coreToFocusLens {S_in S_out P Q : Type}
         toFunB := fun _ _ resp ↦ resp
         src_eq := fun ps ⟨⟨sIn, hp⟩, ⟨⟨c, hc⟩, p⟩⟩ resp ↦ by
           dsimp only [Endpoint.focus, Endpoint.toTransitionSpec, TransitionSpec.focus,
-            IPFunctor.focus]
+            Core.focus]
           congr 1
           generalize_proofs _ h2 h3
           have hs := StateGuard.preimagePreview_val_of_eq preview _ hp h2

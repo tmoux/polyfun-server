@@ -13,7 +13,7 @@ Verifies automatic `HasSchema` and kernel-verified `LawfulHasSchema` derivation 
 * Canonical JSON encoding with real field names and constructor tag names, plus round-tripping.
 -/
 
-namespace PolyFunServer.CoreTest.Schema.Derive
+namespace PolyFunServer.SchemaTest.Derive
 
 open PolyFunServer.Schema
 
@@ -121,7 +121,8 @@ namespace OrigNS
 structure RemoteRec where
   other : String
 end OrigNS
-deriving instance HasSchema, LawfulHasSchema for _root_.PolyFunServer.CoreTest.Schema.Derive.OrigNS.RemoteRec
+deriving instance HasSchema, LawfulHasSchema for
+  _root_.PolyFunServer.SchemaTest.Derive.OrigNS.RemoteRec
 end ShadowNS
 
 -- Verify all `LawfulHasSchema` instances synthesize automatically.
@@ -222,4 +223,40 @@ private def isOkEq {ε α : Type} [BEq α] (r : Except ε α) (expected : α) : 
     (SingleRec.mk 99) &&
   isOkEq (HasSchema.decodeJson (α := Color) (HasSchema.encodeJson Color.green)) Color.green
 
-end PolyFunServer.CoreTest.Schema.Derive
+/-! ## `deriving Wire`, phantom type parameters, and validated string primitives -/
+
+structure WireRec where
+  name : String
+  count : Nat
+  deriving DecidableEq, Repr, Wire
+
+inductive PhantomSum (α : Type) where
+  | empty
+  | tag (n : Nat)
+  | pair (a : Nat) (b : String)
+  deriving DecidableEq, Wire
+
+example : LawfulHasSchema WireRec := inferInstance
+example : LawfulHasSchema (PhantomSum String) := inferInstance
+example : LawfulHasAtom NonEmptyString := inferInstance
+example : LawfulHasAtom (BoundedString 1 8) := inferInstance
+example : LawfulHasAtom NoNulString := inferInstance
+example : LawfulHasSchema NonEmptyString := inferInstance
+example : LawfulHasSchema (BoundedString 1 8) := inferInstance
+example : LawfulHasSchema NoNulString := inferInstance
+
+#guard
+  let vals : List (PhantomSum String) := [.empty, .tag 7, .pair 3 "ok"]
+  vals.all fun v ↦
+    isOkEq (HasSchema.decodeJson (α := PhantomSum String) (HasSchema.encodeJson v)) v
+
+#guard (HasAtom.decodeText (α := NonEmptyString) "").toOption.isNone
+#guard (HasAtom.decodeText (α := NonEmptyString) "ok").toOption.map Subtype.val == some "ok"
+#guard (HasAtom.decodeText (α := BoundedString 1 8) "").toOption.isNone
+#guard (HasAtom.decodeText (α := BoundedString 1 8) "123456789").toOption.isNone
+#guard
+  (HasAtom.decodeText (α := BoundedString 1 8) "hello").toOption.map Subtype.val == some "hello"
+#guard (HasAtom.decodeText (α := NoNulString) "a\x00b").toOption.isNone
+#guard (HasAtom.decodeText (α := NoNulString) "ab").toOption.map Subtype.val == some "ab"
+
+end PolyFunServer.SchemaTest.Derive

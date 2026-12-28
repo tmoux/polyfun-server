@@ -96,7 +96,7 @@ theorem throttle_unkeyed [LawfulMonad m] (cfg : ThrottleConfig Api Key)
     (a : Api.A) (hk : cfg.key a = none) :
     ((throttle (Time := Time) cfg).apply (Handler.sum app limiter)) a =
       Except.ok <$> app a := by
-  simp only [Handler.comp_apply, throttle_apply, hk, FreeM.liftM_liftBind, map_eq_pure_bind]
+  simp only [Handler.comp_apply, throttle_apply, hk, freeM_liftM_liftBind, map_eq_pure_bind]
   rfl
 
 /-- A keyed request consults `limiter` first and calls `app` only when allowed. -/
@@ -107,9 +107,9 @@ theorem throttle_keyed (cfg : ThrottleConfig Api Key)
       limiter (k, cfg.cost a) >>= fun
         | .allow => app a >>= fun b ↦ pure (.ok b)
         | .deny retryAt => pure (.error ⟨retryAt⟩) := by
-  simp only [Handler.comp_apply, throttle_apply, hk, FreeM.liftM_liftBind]
+  simp only [Handler.comp_apply, throttle_apply, hk, freeM_liftM_liftBind]
   refine bind_congr fun
-    | .allow => by simp only [FreeM.liftM_liftBind]; rfl
+    | .allow => by simp only [freeM_liftM_liftBind]; rfl
     | .deny _ => rfl
 
 /-- When the limiter allows a keyed request, it is forwarded to `app`. -/

@@ -1,0 +1,30 @@
+name = "polyfun-server-schema"
+defaultTargets = ["PolyFunServer.Schema"]
+packagesDir = "../../.lake/packages"
+buildDir = "../../.lake/build"
+testDriver = "PolyFunServer.SchemaTest"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["PolyFunServer.Schema"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "batteries"
+git = "https://github.com/leanprover-community/batteries"
+rev = "18769424d1fbdc9c879be31a1c59d2f3aa5622b1"
+
+[[lean_lib]]
+name = "PolyFunServer.Schema"
+roots = ["PolyFunServer.Schema"]
+globs = ["PolyFunServer.Schema", "PolyFunServer.Schema.+"]
+
+[[lean_lib]]
+name = "PolyFunServer.SchemaTest"
+roots = ["PolyFunServer.SchemaTest"]
+globs = ["PolyFunServer.SchemaTest.+"]
