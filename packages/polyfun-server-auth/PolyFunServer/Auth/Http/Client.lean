@@ -129,7 +129,7 @@ theorem _root_.PolyFunServer.Api.Endpoint.callSession_map_ok {S_in S_out Tok err
     map_eq_pure_bind, bind_assoc, pure_bind]
   congr 1; funext ⟨resp, newTok?⟩
   simp [Endpoint.decodeResponse, Endpoint.encodeResponse,
-    (hl.respCodecLawful s p).decode_encode]
+    (hl.respCodecLawful.at s p).decode_encode]
 
 /-- Pure-step response recovery law for `Endpoint.callSession` (requiring a successor token
 when `ep.transition.usage.mintsToken = true`). -/
@@ -150,11 +150,11 @@ theorem _root_.PolyFunServer.Api.Endpoint.callSession_ok {S_in S_out Tok err : T
   | none =>
     cases hm : ep.transition.usage.mintsToken
     · simp [Endpoint.callSession, hok, hm, Endpoint.decodeResponse, Endpoint.encodeResponse,
-        (hl.respCodecLawful s p).decode_encode]
+        (hl.respCodecLawful.at s p).decode_encode]
     · simp [hm] at hnew
   | some t =>
     simp [Endpoint.callSession, hok, Endpoint.decodeResponse, Endpoint.encodeResponse,
-      (hl.respCodecLawful s p).decode_encode]
+      (hl.respCodecLawful.at s p).decode_encode]
 
 /-- Auth-error propagation law for `Endpoint.callSession`. -/
 theorem _root_.PolyFunServer.Api.Endpoint.callSession_error {S_in S_out Tok err : Type}

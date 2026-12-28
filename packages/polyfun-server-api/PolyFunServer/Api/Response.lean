@@ -339,73 +339,175 @@ abbrev Accepted {Spec : Type 1} (spec : Spec) : StatusSpec .accepted Spec := ⟨
 /-- `204 No Content` status wrapper (defaults to `Unit`). -/
 abbrev NoContent (α : Type := Unit) : StatusSpec .noContent Type := ⟨α⟩
 
+/-- Response type family separating state/parameter-independent responses (`.const`) from
+`(state, params)`-dependent responses (`.dep`). -/
+inductive RespFamily (S P : Type) : Type 1 where
+  /-- Response type independent of state `s : S` and request parameters `p : P`. -/
+  | const (α : Type)
+  /-- Response type depending on state `s : S` and/or request parameters `p : P`. -/
+  | dep (F : S → P → Type)
+
+namespace RespFamily
+
+/-- Evaluate a `RespFamily` at input state `s` and decoded request parameters `p`. -/
+@[reducible] def eval {S P : Type} : RespFamily S P → S → P → Type
+  | .const α, _, _ => α
+  | .dep F, s, p => F s p
+
+/-- Pull a `RespFamily` back along a parameter projection `proj : P' → P`. -/
+@[reducible] def comapParams {S P P' : Type} (proj : P' → P) :
+    RespFamily S P → RespFamily S P'
+  | .const α => .const α
+  | .dep F => .dep fun s p' ↦ F s (proj p')
+
+/-- Wire response codec bundle indexed by `RespFamily`: `.const` holds a single codec with
+no state or parameter arguments. -/
+@[reducible] def Codec {S P : Type} (status : Std.Http.Status) : RespFamily S P → Type
+  | .const α => HttpResponseCodec status α
+  | .dep F => ∀ (s : S) (p : P), HttpResponseCodec status (F s p)
+
+/-- Project the codec for a specific `(state, params)` pair. -/
+@[reducible] def Codec.at {S P : Type} {status : Std.Http.Status} :
+    {rf : RespFamily S P} → rf.Codec status → (s : S) → (p : P) →
+      HttpResponseCodec status (rf.eval s p)
+  | .const _, c, _, _ => c
+  | .dep _, c, s, p => c s p
+
+/-- Pull a `Codec` bundle back along a parameter projection `proj : P' → P`. -/
+@[reducible] def Codec.comapParams {S P P' : Type} {status : Std.Http.Status}
+    (proj : P' → P) : {rf : RespFamily S P} → rf.Codec status → (rf.comapParams proj).Codec status
+  | .const _, c => c
+  | .dep _, c => fun s p' ↦ c s (proj p')
+
+/-- Decode a response directly from a `.const R` codec without state or parameter values. -/
+def Codec.decodeConst {S P R : Type} {status : Std.Http.Status} :
+    {rf : RespFamily S P} → rf.Codec status → rf = .const R →
+      HttpResponse HttpBody → Except DecodeError R
+  | .const _, c, h, resp => (RespFamily.const.inj h ▸ c).decodeResp resp
+  | .dep _, _, h, _ => nomatch h
+
+/-- Round-trip lawfulness for a `RespFamily.Codec` bundle. -/
+@[reducible] def Codec.Lawful {S P : Type} {status : Std.Http.Status} :
+    {rf : RespFamily S P} → rf.Codec status → Prop
+  | .const _, c => @LawfulHttpResponseCodec status _ c
+  | .dep _, c => ∀ s p, @LawfulHttpResponseCodec status _ (c s p)
+
+/-- Project lawfulness for a specific `(state, params)` pair. -/
+theorem Codec.Lawful.at {S P : Type} {status : Std.Http.Status}
+    {rf : RespFamily S P} {c : rf.Codec status} (hl : c.Lawful) (s : S) (p : P) :
+    @LawfulHttpResponseCodec status (rf.eval s p) (c.at s p) := by
+  cases rf with
+  | const _ => exact hl
+  | dep _ => exact hl s p
+
+/-- Pulling a lawful `Codec` bundle back along `proj` preserves lawfulness. -/
+theorem Codec.Lawful.comapParams {S P P' : Type} {status : Std.Http.Status}
+    (proj : P' → P) {rf : RespFamily S P} {c : rf.Codec status} (hl : c.Lawful) :
+    (c.comapParams proj).Lawful := by
+  cases rf with
+  | const _ => exact hl
+  | dep _ => exact fun s p' ↦ hl s (proj p')
+
+/-- Decoding an encoded `.const R` response recovers `r` without state or parameter values. -/
+theorem Codec.decodeConst_encodeResp {S P R : Type} {status : Std.Http.Status}
+    {rf : RespFamily S P} {c : rf.Codec status} (hl : c.Lawful)
+    (h : rf = .const R) (s : S) (p : P) (r : R) :
+    c.decodeConst h ((c.at s p).encodeResp (cast (congrArg (fun f ↦ f.eval s p) h.symm) r)) =
+      .ok r := by
+  cases rf with
+  | const _ => cases h; exact hl.decode_encode r
+  | dep _ => cases h
+
+/-- Typeclass wrapper for `RespFamily.Codec.Lawful`. -/
+class LawfulRespCodec {S P : Type} {status : Std.Http.Status}
+    {rf : RespFamily S P} (c : rf.Codec status) : Prop where
+  /-- Every codec in the bundle satisfies `LawfulHttpResponseCodec`. -/
+  lawful : c.Lawful
+
+instance {S P α : Type} {status : Std.Http.Status} (c : HttpResponseCodec status α)
+    [hl : @LawfulHttpResponseCodec status α c] :
+    LawfulRespCodec (S := S) (P := P) (rf := .const α) c where
+  lawful := hl
+
+instance {S P : Type} {status : Std.Http.Status} {F : S → P → Type}
+    (c : ∀ s p, HttpResponseCodec status (F s p))
+    [hl : ∀ s p, @LawfulHttpResponseCodec status (F s p) (c s p)] :
+    LawfulRespCodec (rf := .dep F) c where
+  lawful := hl
+
+end RespFamily
+
 /-- Uniform resolution from a verb's response argument (static `α`, dependent `S → Type`, or
-`StatusSpec`-wrapped variant) to its state-indexed response family, static `ResponseSchema`,
-and HTTP response codecs. -/
+`StatusSpec`-wrapped variant) to its `RespFamily`, static `ResponseSchema`, and codec bundle. -/
 class EndpointResp (S : Type) {Spec : Type 1} (spec : Spec)
     (status : outParam Std.Http.Status) where
-  /-- Response type indexed by input state `s : S`. -/
-  Resp : S → Type
+  /-- Response family separating static `.const` from state-dependent `.dep`. -/
+  respFamily : RespFamily S PUnit
   /-- Static wire schema descriptor for introspection. -/
   respSchema : ResponseSchema
-  /-- HTTP response codec for each input state `s : S`. -/
-  codec : ∀ s : S, HttpResponseCodec status (Resp s)
+  /-- HTTP response codec bundle matching `respFamily`. -/
+  codec : respFamily.Codec status
 
-attribute [reducible] EndpointResp.Resp
+attribute [reducible] EndpointResp.respFamily
 
-/-- Lawfulness witness for every state-indexed codec produced by an `EndpointResp`. -/
+/-- Response type indexed by input state `s : S`. -/
+abbrev EndpointResp.Resp {S : Type} {Spec : Type 1} (spec : Spec) {status : Std.Http.Status}
+    [r : EndpointResp S spec status] (s : S) : Type :=
+  r.respFamily.eval s PUnit.unit
+
+/-- Lawfulness witness for every codec produced by an `EndpointResp`. -/
 class LawfulEndpointResp (S : Type) {Spec : Type 1} (spec : Spec) {status : Std.Http.Status}
     [r : EndpointResp S spec status] : Prop where
-  /-- Every state's HTTP response codec is lawful. -/
-  lawful : ∀ s : S, @LawfulHttpResponseCodec status (r.Resp s) (r.codec s)
+  /-- The underlying `RespFamily.Codec` bundle is lawful. -/
+  lawful : r.codec.Lawful
 
 /-- Static `200 OK` response specification `α`. -/
 @[reducible] instance instEndpointRespStatic (S : Type) (α : Type) [c : HttpResponseCodec .ok α] :
     EndpointResp S α .ok where
-  Resp _ := α
+  respFamily := .const α
   respSchema := c.describe
-  codec _ := c
+  codec := c
 
 instance instLawfulEndpointRespStatic (S : Type) (α : Type) [HttpResponseCodec .ok α]
     [l : LawfulHttpResponseCodec .ok α] : LawfulEndpointResp S α where
-  lawful _ := l
+  lawful := l
 
 /-- State-dependent `200 OK` response specification `F : S → Type`. -/
 @[reducible] instance instEndpointRespDep (S : Type) [Inhabited S] (F : S → Type)
     [c : ∀ s, HttpResponseCodec .ok (F s)] : EndpointResp S F .ok where
-  Resp := F
+  respFamily := .dep fun s _ ↦ F s
   respSchema := (c default).describe
-  codec := c
+  codec := fun s _ ↦ c s
 
 instance instLawfulEndpointRespDep (S : Type) [Inhabited S] (F : S → Type)
     [∀ s, HttpResponseCodec .ok (F s)] [l : ∀ s, LawfulHttpResponseCodec .ok (F s)] :
     LawfulEndpointResp S F where
-  lawful := l
+  lawful := fun s _ ↦ l s
 
 /-- Static response specification wrapped in `StatusSpec st α`. -/
 @[reducible] instance instEndpointRespStatusStatic (S : Type) (st : Std.Http.Status) (α : Type)
     [c : HttpResponseCodec st α] : EndpointResp S (@StatusSpec.mk st Type α) st where
-  Resp _ := α
+  respFamily := .const α
   respSchema := c.describe
-  codec _ := c
+  codec := c
 
 instance instLawfulEndpointRespStatusStatic (S : Type) (st : Std.Http.Status) (α : Type)
     [HttpResponseCodec st α] [l : LawfulHttpResponseCodec st α] :
     LawfulEndpointResp S (@StatusSpec.mk st Type α) where
-  lawful _ := l
+  lawful := l
 
 /-- State-dependent response specification wrapped in `StatusSpec st F`. -/
 @[reducible] instance instEndpointRespStatusDep (S : Type) [Inhabited S] (st : Std.Http.Status)
     (F : S → Type) [c : ∀ s, HttpResponseCodec st (F s)] :
     EndpointResp S (@StatusSpec.mk st (S → Type) F) st where
-  Resp := F
+  respFamily := .dep fun s _ ↦ F s
   respSchema := (c default).describe
-  codec := c
+  codec := fun s _ ↦ c s
 
 instance instLawfulEndpointRespStatusDep (S : Type) [Inhabited S] (st : Std.Http.Status)
     (F : S → Type) [∀ s, HttpResponseCodec st (F s)]
     [l : ∀ s, LawfulHttpResponseCodec st (F s)] :
     LawfulEndpointResp S (@StatusSpec.mk st (S → Type) F) where
-  lawful := l
+  lawful := fun s _ ↦ l s
 
 end PolyFunServer.Api

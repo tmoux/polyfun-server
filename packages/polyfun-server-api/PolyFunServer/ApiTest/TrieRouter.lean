@@ -58,7 +58,7 @@ def checkParity {S_in S_out : Type} (api : ApiSpec S_in S_out)
 
 private def nonTerminalEp : Endpoint PUnit PUnit :=
   Endpoint.mk (.elide rfl) [CaptureAll "all" String, .lit "tail"]
-    .get .ok (.json (.scalar .string)) (fun _ _ ↦ String) (fun _ _ ↦ inferInstance)
+    .get .ok (.json (.scalar .string)) (.const String) inferInstance
     .borrow none
 
 /-- Overlapping API exercising root, literal, capture, catch-all, and duplicate routes. -/
@@ -95,30 +95,18 @@ def doorTrie : RouteTrie doorApi :=
   RouteTrie.compile doorApi
 
 -- Formal theorem instantiations
-example (req : HttpRequest HttpBody) (v : richApi.toPFunctor.A) :
-    richTrie.matchRequestAt PUnit.unit req = .ok v ↔
-      richApi.matchRequestAt PUnit.unit req = .ok v :=
-  RouteTrie.matchRequestAt_compile_ok_iff richApi PUnit.unit richApi_wf req v
+example (req : HttpRequest HttpBody) :
+    richTrie.matchRequestAt PUnit.unit req = richApi.matchRequestAt PUnit.unit req :=
+  RouteTrie.matchRequestAt_compile_eq richApi PUnit.unit req
 
 example (req : HttpRequest HttpBody) :
-    richTrie.matchRequestAt PUnit.unit req = .notFound ↔
-      richApi.matchRequestAt PUnit.unit req = .notFound :=
-  RouteTrie.matchRequestAt_compile_notFound_iff richApi PUnit.unit req
+    richTrie.routeHintIgnoringGuards req = richApi.routeHintIgnoringGuards req :=
+  RouteTrie.routeHintIgnoringGuards_compile_eq richApi req
 
-example (req : HttpRequest HttpBody) :
-    (∃ d, richTrie.matchRequestAt PUnit.unit req = .badRequest d) ↔
-      ∃ d, richApi.matchRequestAt PUnit.unit req = .badRequest d :=
-  RouteTrie.matchRequestAt_compile_badRequest_iff richApi PUnit.unit req
-
-example (req : HttpRequest HttpBody) (m : Std.Http.Method) :
-    (∃ ms, richTrie.matchRequestAt PUnit.unit req = .methodNotAllowed ms ∧ m ∈ ms) ↔
-      ∃ ms, richApi.matchRequestAt PUnit.unit req = .methodNotAllowed ms ∧ m ∈ ms :=
-  RouteTrie.matchRequestAt_compile_methodNotAllowed_iff richApi PUnit.unit req m
-
-example (segs : List String) (r : CompiledRoute richApi) :
-    r ∈ (richTrie.trie.lookup segs).filterMap (richTrie.routes[·]?) ↔
-      r ∈ richApi.compiledRoutes ∧ PathPattern.matchesPath r.pathPattern segs = true :=
-  RouteTrie.mem_candidates_iff richApi segs r
+example (segs : List String) :
+    (richTrie.trie.lookupSorted segs).filterMap (richTrie.routes[·]?) =
+      richApi.compiledRoutes.filter fun r ↦ PathPattern.matchesPath r.pathPattern segs :=
+  RouteTrie.candidates_eq_filter richApi segs
 
 example (req : richApi.toPFunctor.A) :
     richTrie.matchRequestAt PUnit.unit (richApi.encodeRequestAt PUnit.unit req) = .ok req :=

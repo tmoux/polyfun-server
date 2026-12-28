@@ -277,11 +277,16 @@ example :
     let okItem : getOwnedEndpoint.Resp 7 42 := ⟨⟨7, 42, "key"⟩, ⟨rfl, rfl⟩⟩
     getOwnedEndpoint.decodeResponse 7 42 (getOwnedEndpoint.encodeResponse okItem) =
       .ok okItem :=
-  (inferInstance : getOwnedEndpoint.Lawful).respCodecLawful 7 42 |>.decode_encode _
+  (inferInstance : getOwnedEndpoint.Lawful).respCodecLawful.at 7 42 |>.decode_encode _
 
 example :
     (getOwnedEndpoint.decodeResponse 7 42
       ⟨.ok, [], .json (HasSchema.encodeJson (OwnedItem.mk 8 42 "wrong"))⟩).isOk = false := rfl
+
+example (r : PlainText) :
+    healthEp.decodeResponseConst rfl (healthEp.encodeResponse (s := PUnit.unit) (p := PUnit.unit) r)
+      = .ok r :=
+  healthEp.decodeResponseConst_encodeResponse rfl PUnit.unit PUnit.unit r
 
 theorem statefulApi_lawful : statefulApi.Lawful := by api_lawful
 
@@ -379,7 +384,7 @@ abbrev completeAuthEp : ApiSpec (PolyState Nat) :=
 abbrev stepUpDepEp : ApiSpec (PolyState Nat) :=
   ApiSpec.guardStay PolyState.authedPreview (.ep <|
     "auth" :> "promote" :>
-      Post (fun uid : Nat ↦ Except ItemErr { it : OwnedItem // it.owner = uid })
+      Post (S := Nat) (fun uid : Nat ↦ Except ItemErr { it : OwnedItem // it.owner = uid })
       |>.consumeOnOk? fun uid _ ↦ .locked uid)
 
 abbrev ergonomicApi : ApiSpec (PolyState Nat) :=

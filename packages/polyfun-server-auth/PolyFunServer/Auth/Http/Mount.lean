@@ -67,7 +67,7 @@ private theorem routeHint_matched_of_matchRequestAt_ok {S : Type}
     (hmatch : api.matchRequestAt s req = .ok r) :
     (RouteTrie.compile api).routeHintIgnoringGuards req = .matched := by
   obtain ⟨ep, hmem, hm, hp⟩ := ApiSpec.matchRequestAt_witness api s req r hmatch
-  rw [RouteTrie.routeHintIgnoringGuards_compile_matched_iff]
+  rw [RouteTrie.routeHintIgnoringGuards_compile_eq]
   have hmemF : ep ∈ api.endpoints.filter
       (fun e ↦ PathPattern.matchesPath (RequestSpec.pathPattern e.parts) req.path) :=
     List.mem_filter.mpr ⟨hmem, hp⟩
@@ -114,9 +114,8 @@ theorem mountMiddleware_disjoint {S : Type}
     · dsimp only [RoutePattern.ofMounted, MountedEndpoint.routePattern] at hp
       exact absurd hp (by rw [PathPattern.not_matches_of_disjoint hpd hp₁]; decide)
   | badRequest e =>
-    obtain ⟨e', he'⟩ :=
-      (RouteTrie.matchRequestAt_compile_badRequest_iff publicApi PUnit.unit req).mp ⟨e, hP⟩
-    exact absurd he' (hnoPub.2 e')
+    rw [RouteTrie.matchRequestAt_compile_eq] at hP
+    exact absurd hP (hnoPub.2 e)
   | methodNotAllowed _ => simp [hhint]
   | notFound => rfl
 

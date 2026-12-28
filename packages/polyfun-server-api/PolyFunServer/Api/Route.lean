@@ -196,13 +196,19 @@ def matchRequestAt {S_in S_out : Type} (ep : Endpoint S_in S_out)
 /-- Encode an endpoint's response into an `HttpResponse`. -/
 def encodeResponse {S_in S_out : Type} (ep : Endpoint S_in S_out)
     {s : S_in} {p : RequestSpec.Params ep.parts} (resp : ep.Resp s p) : HttpResponse HttpBody :=
-  (ep.respCodec s p).encodeResp resp
+  (ep.respCodec.at s p).encodeResp resp
 
 /-- Decode an `HttpResponse` back into an endpoint's typed response. -/
 def decodeResponse {S_in S_out : Type} (ep : Endpoint S_in S_out)
     (s : S_in) (p : RequestSpec.Params ep.parts) (resp : HttpResponse HttpBody) :
     Except DecodeError (ep.Resp s p) :=
-  (ep.respCodec s p).decodeResp resp
+  (ep.respCodec.at s p).decodeResp resp
+
+/-- Decode an `HttpResponse` from a `.const R` endpoint without state or parameter values. -/
+def decodeResponseConst {S_in S_out R : Type} (ep : Endpoint S_in S_out)
+    (h : ep.respFamily = .const R) (resp : HttpResponse HttpBody) :
+    Except DecodeError R :=
+  ep.respCodec.decodeConst h resp
 
 end Endpoint
 

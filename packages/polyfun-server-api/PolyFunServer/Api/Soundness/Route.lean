@@ -27,9 +27,8 @@ open PolyFunServer.Core PolyFunServer.Schema
 class Endpoint.Lawful {S_in S_out : Type} (ep : Endpoint S_in S_out) : Prop where
   /-- All request part codecs satisfy `RoutePart.Lawful`. -/
   partsLawful : RequestSpec.LawfulParts ep.parts
-  /-- Every `(state, params)` response codec is lawful. -/
-  respCodecLawful : ∀ (s : S_in) (p : RequestSpec.Params ep.parts),
-    @LawfulHttpResponseCodec ep.status (ep.Resp s p) (ep.respCodec s p)
+  /-- The response codec bundle is lawful. -/
+  respCodecLawful : ep.respCodec.Lawful
 
 /-- Structural lawfulness of an `ApiSpec` across all 6 constructors. -/
 class ApiSpec.Lawful {S_in S_out : Type} (api : ApiSpec S_in S_out) : Prop where
@@ -38,6 +37,12 @@ class ApiSpec.Lawful {S_in S_out : Type} (api : ApiSpec S_in S_out) : Prop where
 
 namespace Endpoint.Lawful
 
+/-- Project lawfulness of an endpoint's response codec at a specific `(s, p)`. -/
+theorem respCodecAtLawful {S_in S_out : Type} {ep : Endpoint S_in S_out} (h : ep.Lawful)
+    (s : S_in) (p : RequestSpec.Params ep.parts) :
+    @LawfulHttpResponseCodec ep.status (ep.Resp s p) (ep.respCodec.at s p) :=
+  h.respCodecLawful.at s p
+
 /-- Any endpoint built with `Verb`/`Get`/`Post`/`Put`/`Patch`/`Delete` and a `LawfulEndpointResp`
 is automatically lawful. -/
 instance instVerb {S : Type} (method : Std.Http.Method) {Spec : Type 1} (spec : Spec)
@@ -45,7 +50,7 @@ instance instVerb {S : Type} (method : Std.Http.Method) {Spec : Type 1} (spec : 
     [hl : LawfulEndpointResp S spec] :
     (Verb (S := S) method spec).Lawful where
   partsLawful := inferInstance
-  respCodecLawful s _ := hl.lawful s
+  respCodecLawful := RespFamily.Codec.Lawful.comapParams (fun _ ↦ PUnit.unit) hl.lawful
 
 /-- Prepending a literal segment preserves `Endpoint.Lawful`. -/
 instance prependLit {S_in S_out : Type} (seg : String) (ep : Endpoint S_in S_out)
@@ -57,7 +62,8 @@ instance prependLit {S_in S_out : Type} (seg : String) (ep : Endpoint S_in S_out
 instance prependPart {S_in S_out : Type} (part : RoutePart) [hp : part.Lawful]
     (ep : Endpoint S_in S_out) [h : ep.Lawful] : (ep.prependPart part).Lawful where
   partsLawful := @RequestSpec.LawfulParts.instCons part ep.parts hp h.partsLawful
-  respCodecLawful s p := h.respCodecLawful s (RequestSpec.tailParams part ep.parts p)
+  respCodecLawful :=
+    RespFamily.Codec.Lawful.comapParams (RequestSpec.tailParams part ep.parts) h.respCodecLawful
 
 /-- Attaching a summary preserves `Endpoint.Lawful`. -/
 instance withSummary {S_in S_out : Type} (doc : String) (ep : Endpoint S_in S_out)
@@ -70,8 +76,8 @@ instance refine {S_in S_out : Type} (ep : Endpoint S_in S_out) [h : ep.Lawful]
     (P : (s : S_in) → (p : RequestSpec.Params ep.parts) → ep.Resp s p → Prop)
     [∀ s p, DecidablePred (P s p)] : (ep.refine P).Lawful where
   partsLawful := h.partsLawful
-  respCodecLawful s p := LawfulHttpResponseCodec.refine (ep.respCodec s p)
-    (h.respCodecLawful s p) (P s p)
+  respCodecLawful s p := LawfulHttpResponseCodec.refine (ep.respCodec.at s p)
+    (h.respCodecLawful.at s p) (P s p)
 
 /-- Transition wrappers (`consume*`, `spawn*`) preserve `Endpoint.Lawful`. -/
 instance (priority := low) instPreserveTransition {S_in S_out S_out' : Type}
@@ -82,20 +88,20 @@ instance (priority := low) instPreserveTransition {S_in S_out S_out' : Type}
   respCodecLawful := h.respCodecLawful
 
 /-- Helper for `ApiSpec.Lawful` on `def`-bound or combinator-wrapped endpoints whose `parts`,
-`status`, `Resp`, and `respCodec` match an inner `[ep.Lawful]` endpoint. -/
+`status`, `respFamily`, and `respCodec` match an inner `[ep.Lawful]` endpoint. -/
 instance (priority := low) instStructEq {S_in S_out' : Type}
     (cp : CtxPass S_in) (parts : List RoutePart) (method : Std.Http.Method)
     (status : Std.Http.Status) (respSchema : ResponseSchema)
-    (Resp : S_in → RequestSpec.Params parts → Type)
-    (respCodec : ∀ s p, HttpResponseCodec status (Resp s p))
-    (tr : Transition S_in S_out' (RequestSpec.Params parts) Resp)
+    (rf : RespFamily S_in (RequestSpec.Params parts))
+    (respCodec : rf.Codec status)
+    (tr : Transition S_in S_out' (RequestSpec.Params parts) rf.eval)
     (summary : Option String)
     [hp : RequestSpec.LawfulParts parts]
-    [hc : ∀ s p, @LawfulHttpResponseCodec status (Resp s p) (respCodec s p)] :
+    [hc : RespFamily.LawfulRespCodec respCodec] :
     Endpoint.Lawful
-      (Endpoint.mk cp parts method status respSchema Resp respCodec tr summary) where
+      (Endpoint.mk cp parts method status respSchema rf respCodec tr summary) where
   partsLawful := hp
-  respCodecLawful := hc
+  respCodecLawful := hc.lawful
 
 end Endpoint.Lawful
 
@@ -573,7 +579,7 @@ theorem ApiSpec.decodeResponseAt_encodeResponseAt {S_in S_out : Type} :
         api.decodeResponseAt s req (api.encodeResponseAt s req resp) = .ok resp
   | .empty, _, _, e, _ => nomatch e
   | .ep e, hl, s, p, resp =>
-    (ApiSpec.Lawful.ofEp hl).respCodecLawful s p |>.decode_encode resp
+    ((ApiSpec.Lawful.ofEp hl).respCodecLawful.at s p).decode_encode resp
   | .alt l r, hl, s, req, resp => by
     cases req with
     | inl a => exact decodeResponseAt_encodeResponseAt l (ApiSpec.Lawful.left hl) s a resp
@@ -586,5 +592,14 @@ theorem ApiSpec.decodeResponseAt_encodeResponseAt {S_in S_out : Type} :
   | .focus _ _ inner, hl, _, req, resp => by
     rcases req with ⟨⟨s', _⟩, r⟩
     exact decodeResponseAt_encodeResponseAt inner (ApiSpec.Lawful.ofFocus hl) s' r resp
+
+/-- Round-trip theorem for `Endpoint.decodeResponseConst` on a lawful `.const R` endpoint. -/
+theorem Endpoint.decodeResponseConst_encodeResponse {S_in S_out R : Type}
+    (ep : Endpoint S_in S_out) [hl : ep.Lawful] (h : ep.respFamily = .const R)
+    (s : S_in) (p : RequestSpec.Params ep.parts) (r : R) :
+    ep.decodeResponseConst h
+        (ep.encodeResponse (s := s) (p := p) (cast (congrArg (fun f ↦ f.eval s p) h.symm) r)) =
+      .ok r :=
+  RespFamily.Codec.decodeConst_encodeResp hl.respCodecLawful h s p r
 
 end PolyFunServer.Api

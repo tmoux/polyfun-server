@@ -82,6 +82,13 @@ namespace Transition
   | .consume fn => .consume fun s p' r' ↦ fn s (proj p') (mapR r')
   | .spawn fn => .spawn fun s p' r' ↦ fn s (proj p') (mapR r')
 
+/-- Map a `RespFamily` contravariantly across a transition while keeping `.const` static. -/
+@[reducible] def comapRespFamily {S_in S_out P P' : Type} (proj : P' → P) :
+    {rf : RespFamily S_in P} → Transition S_in S_out P rf.eval →
+      Transition S_in S_out P' (rf.comapParams proj).eval
+  | .const _, tr => tr.comapResp proj _root_.id
+  | .dep _, tr => tr.comapResp proj _root_.id
+
 end Transition
 
 /-! ## Continuation-encoded affine state optics -/
@@ -131,17 +138,21 @@ structure Endpoint (S_in : Type := PUnit) (S_out : Type := S_in) : Type 1 where
   status : Std.Http.Status := .ok
   /-- Static wire response schema for introspection. -/
   respSchema : ResponseSchema
-  /-- Response type indexed by input state `s : S_in` and decoded request parameters `p`. -/
-  Resp : S_in → RequestSpec.Params parts → Type
-  /-- Wire response codec at `status`. -/
-  respCodec : ∀ (s : S_in) (p : RequestSpec.Params parts),
-    HttpResponseCodec status (Resp s p)
+  /-- Response family separating static `.const` from `(state, params)`-dependent `.dep`. -/
+  respFamily : RespFamily S_in (RequestSpec.Params parts)
+  /-- Wire response codec bundle at `status`. -/
+  respCodec : respFamily.Codec status
   /-- Session token lifecycle and next-state transition policy. -/
-  transition : Transition S_in S_out (RequestSpec.Params parts) Resp
+  transition : Transition S_in S_out (RequestSpec.Params parts) respFamily.eval
   /-- Optional short human-readable description for introspection. -/
   summary : Option String := none
 
 namespace Endpoint
+
+/-- Response type indexed by input state `s : S_in` and decoded request parameters `p`. -/
+abbrev Resp {S_in S_out : Type} (ep : Endpoint S_in S_out)
+    (s : S_in) (p : RequestSpec.Params ep.parts) : Type :=
+  ep.respFamily.eval s p
 
 /-- Evidence that a response family `F s p` is independent of request parameters `p`. -/
 class ParamIndepResp {S P : Type} (F : S → P → Type) (R : outParam (S → Type)) where
@@ -177,9 +188,9 @@ inner parameters. -/
   method := ep.method
   status := ep.status
   respSchema := ep.respSchema
-  Resp s p := ep.Resp s (RequestSpec.tailParams part ep.parts p)
-  respCodec s p := ep.respCodec s (RequestSpec.tailParams part ep.parts p)
-  transition := ep.transition.comapResp (RequestSpec.tailParams part ep.parts) _root_.id
+  respFamily := ep.respFamily.comapParams (RequestSpec.tailParams part ep.parts)
+  respCodec := ep.respCodec.comapParams (RequestSpec.tailParams part ep.parts)
+  transition := ep.transition.comapRespFamily (RequestSpec.tailParams part ep.parts)
   summary := ep.summary
 
 /-- Prepend a list of `RoutePart`s onto an endpoint in left-to-right wire order. -/
@@ -203,8 +214,8 @@ leaving the static wire `respSchema` unchanged and validating `P` automatically 
   method := ep.method
   status := ep.status
   respSchema := ep.respSchema
-  Resp s p := { r : ep.Resp s p // P s p r }
-  respCodec s p := (ep.respCodec s p).refine (P s p)
+  respFamily := .dep fun s p ↦ { r : ep.Resp s p // P s p r }
+  respCodec s p := (ep.respCodec.at s p).refine (P s p)
   transition :=
     match ep.transition with
     | .borrow hEq => .borrow hEq
@@ -296,8 +307,8 @@ state-dependent, or `StatusSpec`-wrapped response specification. -/
   method := method
   status := st
   respSchema := er.respSchema
-  Resp s _ := er.Resp s
-  respCodec s _ := er.codec s
+  respFamily := er.respFamily.comapParams fun _ ↦ PUnit.unit
+  respCodec := er.codec.comapParams fun _ ↦ PUnit.unit
   transition := .borrow
 
 /-- `GET` endpoint (defaults to `200 OK`; wrap response with `Created`, `Accepted`, `NoContent`,
