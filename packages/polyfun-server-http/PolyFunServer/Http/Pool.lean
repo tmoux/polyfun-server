@@ -290,9 +290,10 @@ def wireHandler (pool : HttpPool) :
 
 /-- Derive a curried typed HTTP client for any stateless `ApiSpec PUnit PUnit` backed by
 `pool.wireHandler`. -/
-def apiClient (pool : HttpPool) (api : ApiSpec PUnit PUnit) :
+def apiClient (pool : HttpPool) (api : ApiSpec PUnit PUnit)
+    (hff : api.isFocusFree = true := by rfl) :
     api.ClientT (ExceptT TransportError IO) ClientError :=
-  api.toClient ((httpClient api).apply pool.wireHandler)
+  api.toClient ((httpClient api).apply pool.wireHandler) hff
 
 end HttpPool
 

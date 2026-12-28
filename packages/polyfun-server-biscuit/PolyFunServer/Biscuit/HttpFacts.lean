@@ -105,49 +105,17 @@ def httpRequestFacts (req : HttpRequest HttpBody)
       { predicate := "http_segment", args := [.int (Int64.ofNat i), .str seg] })
   base ++ segFacts
 
-/-- Soundly extract `(paramName, decodedValue)` pairs for `.capture` and `.captureAll` parts
-of a route specification against decoded path `segs`. Checks literal equality, explicitly skips
-non-path `RoutePart`s, and returns `none` if the path shape does not match. -/
-def extractEndpointCaptures : List RoutePart → List String → Option (List (String × String))
-  | [], [] => some []
-  | [], _ :: _ => none
-  | .lit s :: rest, seg :: segs =>
-    if s == seg then extractEndpointCaptures rest segs else none
-  | .lit _ :: _, [] => none
-  | .capture name _ _ :: rest, seg :: segs =>
-    (extractEndpointCaptures rest segs).map ((name, seg) :: ·)
-  | .capture _ _ _ :: _, [] => none
-  | .captureAll name _ _ :: rest, segs =>
-    -- Trailing catch-all consumes all remaining segments; remaining parts must be non-path.
-    if (RequestSpec.pathPattern rest).isEmpty then
-      some [(name, String.intercalate "/" segs)]
-    else
-      none
-  | .queryParam _ _ _ :: rest, segs
-  | .queryParamReq _ _ _ :: rest, segs
-  | .queryParams _ _ _ :: rest, segs
-  | .queryFlag _ :: rest, segs
-  | .header _ _ _ :: rest, segs
-  | .headerReq _ _ _ :: rest, segs
-  | .headers _ _ _ :: rest, segs
-  | .cookie _ _ _ :: rest, segs
-  | .cookieReq _ _ _ :: rest, segs
-  | .jsonBody _ _ :: rest, segs
-  | .rawBody _ :: rest, segs
-  | .formBody :: rest, segs
-  | .multipartBody :: rest, segs =>
-    extractEndpointCaptures rest segs
-
 /-- Match `req` by HTTP method and path pattern against **all** endpoints in `api.endpoints`
 and emit structured route facts only when all matching endpoints agree on `(template, captures)`
 (preventing cross-state parameter-name aliasing when two states share a route shape).
 Emits `resource_id(<value>)` only when the `"id"` capture appears uniquely. -/
 def apiRouteFacts {S_in S_out : Type} (api : ApiSpec S_in S_out)
     (req : HttpRequest HttpBody) : List DatalogFact :=
-  let matches_ := api.endpoints.filterMap fun ep ↦
-    if ep.method == req.method then
-      (extractEndpointCaptures ep.parts req.path).map fun caps ↦
-        (formatPathTemplate (RequestSpec.pathPattern ep.parts), caps)
+  let matches_ := api.endpoints.filterMap fun m ↦
+    if m.method == req.method then
+      let pat := RequestSpec.pathPattern m.parts
+      (PathPattern.extractCaptures pat req.path).map fun caps ↦
+        (formatPathTemplate pat, caps)
     else
       none
   match matches_ with

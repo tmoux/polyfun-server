@@ -20,7 +20,7 @@ split-key public-key-only verifier microservice (`buildDocsVerifierHandler`):
    `docsVerifierAuthInfra` (public-key-only verify + read-only revocation; fail-closed `issue`
    is statically unreachable by `docsVerifierApi_allBorrow`).
 4. **HTTP middleware layers** (innermost to outermost):
-   - Layer 1 — `publicHttpHandler` / `verifierPublicHttpHandler` (`httpServerFast` trie router).
+   - Layer 1 — `publicHttpHandler` / `verifierPublicHttpHandler` (`httpServer` trie router).
    - Layer 2 — `sessionHttpHandler` / `verifierSessionHttpHandler`
      (`bearerServerMiddleware` over `TokenTextCodec.biscuitToken` ∘ `Auth.compile`).
    - Layer 3 — `withBiscuitRequestPolicy`: enforces Datalog policies and offline client
@@ -223,11 +223,11 @@ def mkDocShareRateLimiter (windowCfg : FixedWindowConfig Nat Nat) (monoClockMs :
 /-- **Layer 1 (full public routes):** Compiled prefix-trie router for `publicApi`. -/
 def publicHttpHandler (store : DocStore) (pkRing : BiscuitPublicKeyRing) :
     Handler IO (HttpWire HttpBody) :=
-  (httpServerFast publicApi).apply (ApiGroup.toPFunctorHandler (publicHandlers store pkRing))
+  (httpServer publicApi).apply (ApiGroup.toPFunctorHandler (publicHandlers store pkRing))
 
 /-- **Layer 1 (verifier public routes):** Compiled prefix-trie router for `verifierPublicApi`. -/
 def verifierPublicHttpHandler : Handler IO (HttpWire HttpBody) :=
-  (httpServerFast verifierPublicApi).apply (ApiGroup.toPFunctorHandler verifierPublicHandlers)
+  (httpServer verifierPublicApi).apply (ApiGroup.toPFunctorHandler verifierPublicHandlers)
 
 /-- **Layer 2 (full session routes):** Bearer transport + `Auth.compile` over `docShareApi`.
 Must be wrapped in `withBiscuitRequestPolicy` (as done by `buildDocShareHandler`) so Datalog

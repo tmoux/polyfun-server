@@ -138,24 +138,23 @@ private inductive Phase where
   | authed (uid : Nat)
   deriving DecidableEq, Repr
 
-private abbrev gAnon : StateGuard Phase :=
-  StateGuard.when (fun | .anon => true | _ => false)
-
-private abbrev gAuthed : StateGuard Phase :=
-  StateGuard.ofPrism (fun | .authed u => some u | _ => none)
-
-instance : ValidCookieName "sid" := ⟨by decide⟩
-
 private abbrev demoApi : ApiSpec Phase :=
-  ("login" :> Cookie "sid" String :> ReqBody String :>
-      Post (WithSetCookie "sid" String {} PlainText) gAnon |>.withSummary "Start session")
-  :<|> ("items" :> Capture "id" Nat :> QueryParam "v" Nat :> Header "X-Req" String :>
-      Get PlainText gAuthed |>.withSummary "Fetch\nitem")
-  :<|> ("files" :> CaptureAll "rest" String :> QueryFlag "dl" :> QueryParams "tag" String :>
-      HeaderReq "X-Key" String :> Headers "X-Extra" String :> CookieReq "sid" String :>
-      FormBody :> Post PlainText gAuthed)
-  :<|> ("upload" :> MultipartBody :> Post PlainText gAuthed)
-  :<|> ("raw" :> RawBody "application/octet-stream" :> Post PlainText gAuthed)
+  ApiSpec.when (fun | .anon => true | _ => false) (.ep <|
+    "login" :> Cookie "sid" (Option String) :> Body String :>
+      Post (WithSetCookie "sid" String {} PlainText)
+      |>.consume (fun _ _ ↦ .anon) |>.withSummary "Start session")
+  :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
+    "items" :> Capture "id" Nat :> Query "v" (Option Nat) :> Header "X-Req" (Option String) :>
+      Get PlainText |>.consume (fun u _ ↦ .authed u) |>.withSummary "Fetch\nitem")
+  :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
+    "files" :> CaptureAll "rest" String :> Query "dl" Bool :> Query "tag" (List String) :>
+      Header "X-Key" String :> Header "X-Extra" (List String) :> Cookie "sid" String :>
+      Body UrlEncodedForm :> Post PlainText |>.consume (fun u _ ↦ .authed u))
+  :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
+    "upload" :> Body MultipartForm :> Post PlainText |>.consume (fun u _ ↦ .authed u))
+  :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
+    "raw" :> RawBody "application/octet-stream" :> Post PlainText
+      |>.consume (fun u _ ↦ .authed u))
 
 -- Empty API route table contains header only.
 #guard
@@ -352,7 +351,7 @@ private def namedInternalUnion : Schema :=
 #guard
   let opts : JsonEncodingOptions := { tagStyle := .external }
   let rsTxt := (ResponseSchema.toJsonSchema (.json sampleUnionSchema) opts).compress
-  let sumApi : ApiSpec Unit := ApiSpec.endpoint ("u" :> ReqBody (Sum String Int) :> Post PlainText)
+  let sumApi : ApiSpec Unit := ApiSpec.ep ("u" :> Body (Sum String Int) :> Post PlainText)
   let mTxt := (sumApi.toJsonManifest "demo" "1.0.0" opts).compress
   containsSubstr rsTxt "\"properties\":{\"ok\":" &&
   containsSubstr mTxt "\"properties\":{\"inl\":" &&

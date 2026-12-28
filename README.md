@@ -80,29 +80,33 @@ polyfun-server-core
   - Pure typed HTTP wire model (`HttpBody`, `HttpRequest`, `HttpResponse`,
     `HttpWire`) over `Std.Http.Method` and `Std.Http.Status`, typed response &
     error codecs (`ErrorStatus`, `HttpResponseCodec`,
-    `LawfulHttpResponseCodec`, `WireRep`, `LawfulWireRep`, `WithHeader`,
-    `PlainText`, `HttpError`, `RouteError.unauthorized` / `.forbidden`),
-    modular first-class combinator DSL (`Guard`, `Request`, `Endpoint`, `Spec`,
-    `deriving StateGuards` including dependent right-nested `Sigma` fields,
-    `when%` / `prism%` guard macros, `:>` / `:<|>` notation, `GetDep` /
-    `PostDep` / `PostCreatedDep` / `PutDep`, `.consume` / `.consumeOnOk` /
-    `.spawn` / `.spawnWithParams` / `.spawnOnOk`, `NeverBorrow`,
-    `ApiSpec.guardBorrow`, `Transition`), named record-backed route groups
-    (`HasApiSpec`, `ApiGroup`, `deriving ApiGroup`, `PrefixedPath`, `Focused`,
-    `Focused.guardBorrow`), context-aware handlers (`ServerWithCtxT`),
-    deterministic routing & middleware (`httpServer`, `httpServerExcept`,
-    `httpClient`, `ApiSpec.WellFormedAt`, `wellFormedAt_of_globallyWellFormed`,
-    `ApiSpec.toProtocol`), `Lawful` / `BorrowStays` typeclasses with
-    `api_lawful` / `api_borrow_stays` tactics (with `@[api_spec_simp]` and
-    parameterized `deriving ApiGroup`), HTTP primitives (cookies, forms,
-    multipart uploads, content negotiation, catch-all paths, multi-value query
-    and header parameters), opt-in static introspection
+    `LawfulHttpResponseCodec`, `WithHeader`, `WithSetCookie`, `StatusSpec`,
+    `Created`, `Accepted`, `NoContent`, `WithStatus`, `PlainText`, `HttpError`,
+    `RouteError.unauthorized` / `.forbidden`), modular first-class combinator DSL
+    (`Wire`, `Error`, `Cookie`, `Form`, `Response`, `Negotiation`, `Request`,
+    `Endpoint`, `Spec`, `deriving StateGuards` generating `*Pred` / `*Preview`
+    including dependent right-nested `Sigma` fields, `when%` / `prism%` guard
+    macros, `:>` / `:<|>` notation with expected-type propagation, type-driven
+    `Query` / `Header` / `Cookie` / `Body` / `RawBody` extractors, unified verbs
+    `Verb` / `Get` / `Post` / `Put` / `Patch` / `Delete`, `.refine`,
+    `.consume` / `.consumeOnOk` / `.consumeOnOk?` / `.spawn` /
+    `.spawnWithParams` / `.spawnOnOk` / `.spawnOnOk?`, `ApiSpec.focus` /
+    `focusOptic` / `focusBorrow` / `guard` / `guardStay` / `when` / `whenStay`,
+    `borrowSafe` / `allBorrow` / `hasBorrow`, `Transition`, `StateOptic`), named
+    record-backed route groups (`HasApiSpec`, `ApiGroup`, `deriving ApiGroup`,
+    `PrefixedPath`, `Focused`, `FocusedOptic`, `FocusedBorrow`), context-aware
+    handlers (`ServerWithCtxT`), deterministic trie-backed routing & middleware
+    (`RouteTrie`, `httpServer`, `httpServerExcept`, `httpClient`,
+    `ApiSpec.WellFormedAt`, `wellFormedAt_of_globallyWellFormed`,
+    `ApiSpec.toProtocol`), `Lawful` typeclass with `api_lawful` tactic (with
+    `@[api_spec_simp]` and parameterized `deriving ApiGroup`), HTTP primitives
+    (cookies, forms, multipart uploads, content negotiation, catch-all paths,
+    multi-value query and header parameters), opt-in static introspection
     (`PolyFunServer.Api.Introspect`: `ApiSpec.formatRouteTable`, Draft 2020-12
     JSON Schema export with `.dict`/`$defs`/`$ref` and `JsonEncodingOptions`,
-    service manifest, collision-free DOT/Mermaid state-graph export), compiled
-    prefix-trie router (`TrieRouter`, `httpServerFast`, `httpServerFastExcept`)
-    proven equivalent to linear routing, and split soundness modules
-    (`Soundness.Parts`, `Soundness.Route`, `Soundness.Middleware`).
+    service manifest, collision-free DOT/Mermaid state-graph export), and split
+    soundness modules (`Soundness.Parts`, `Soundness.Route`,
+    `Soundness.Middleware`).
 - `packages/polyfun-server-http` (`PolyFunServer.Http`):
   - Real async HTTP/1.1 TCP server and client built on Lean 4.37's `Std.Http`
     (`startServer`, `serveBlocking`, `withServer`, `sendHttpRequest`,

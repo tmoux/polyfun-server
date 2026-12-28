@@ -1,22 +1,19 @@
 module
 
-public import PolyFunServer.Api.Route
+public import PolyFunServer.Api.TrieRouter
 public import PolyFunServer.Api.Group
 
 /-!
-# Stateless HTTP router and client middleware
+# Stateless HTTP router and client middleware (trie-backed)
 
-Provides polynomial-functor middleware bridging `HttpWire HttpBody` and any
-stateless `ApiSpec PUnit PUnit`:
+Provides polynomial-functor middleware bridging `HttpWire HttpBody` and any stateless
+`ApiSpec PUnit PUnit`, compiling a `RouteTrie` once per API:
 
 * `httpServer`: `Middleware (HttpWire HttpBody) api.toPFunctor`.
-* `httpServerExcept`: `Middleware (HttpWire HttpBody) (api.toPFunctor.withExcept HttpError)`,
-  composing directly with `PFunctor.Handler.exceptAnswers` (`Server.ofExceptT`) for
-  ad-hoc `ExceptT HttpError m` handlers.
+* `httpServerExcept`: `Middleware (HttpWire HttpBody) (api.toPFunctor.withExcept HttpError)`.
 * `httpClient`: `Middleware (api.toPFunctor.withExcept ClientError) (HttpWire HttpBody)`.
 * `httpAdapter`: `Adapter` pairing `httpServer` and `httpClient`.
-* `ApiGroup.toHttpServer`, `ApiGroup.ServerExcept`, `ApiGroup.toHttpServerExcept`: direct
-  record-backed stateless server compilation (including `ExceptT HttpError m` short-circuiting).
+* `ApiGroup.toHttpServer`, `ApiGroup.ServerExcept`, `ApiGroup.toHttpServerExcept`.
 -/
 
 @[expose] public section
@@ -27,34 +24,35 @@ universe v
 
 open PFunctor PolyFunServer.Core
 
-/-- Server routing middleware for a stateless `ApiSpec PUnit PUnit`.
-Matches incoming HTTP requests, calls the typed API handler once on match, and
-encodes either the typed response or a `RouteError` (`400` / `404` / `405`). -/
+/-- Trie-backed server routing middleware for a stateless `ApiSpec PUnit PUnit`.
+Compiles `RouteTrie.compile api` once, dispatches incoming HTTP requests via a static
+path-prefix trie, and encodes either the typed response or a `RouteError`
+(`400` / `404` / `405`). -/
 @[simps]
 def httpServer (api : ApiSpec PUnit PUnit) :
-    Middleware (HttpWire HttpBody) api.toPFunctor where
-  toFun req :=
-    match (api.matchRequestAt PUnit.unit req).toExcept with
-    | .error err => FreeM.pure err.toHttpResponse
-    | .ok typedReq =>
-      FreeM.liftBind (P := api.toPFunctor) typedReq fun resp ↦
-        FreeM.pure (api.encodeResponseAt PUnit.unit typedReq resp)
+    Middleware (HttpWire HttpBody) api.toPFunctor :=
+  let trie := RouteTrie.compile api
+  { toFun := fun req ↦
+      match (trie.matchRequestAt PUnit.unit req).toExcept with
+      | .error err => FreeM.pure err.toHttpResponse
+      | .ok typedReq =>
+        FreeM.liftBind (P := api.toPFunctor) typedReq fun resp ↦
+          FreeM.pure (api.encodeResponseAt PUnit.unit typedReq resp) }
 
-/-- Server routing middleware for handlers that may short-circuit with `HttpError`
-(via `Handler.exceptAnswers` / `Server.ofExceptT`). -/
+/-- Trie-backed server routing middleware for handlers that may short-circuit with `HttpError`. -/
 @[simps]
 def httpServerExcept (api : ApiSpec PUnit PUnit) :
-    Middleware (HttpWire HttpBody) (api.toPFunctor.withExcept HttpError) where
-  toFun req :=
-    match (api.matchRequestAt PUnit.unit req).toExcept with
-    | .error err => FreeM.pure err.toHttpResponse
-    | .ok typedReq =>
-      FreeM.liftBind (P := api.toPFunctor.withExcept HttpError) typedReq fun
-        | .error httpErr => FreeM.pure httpErr.toHttpResponse
-        | .ok resp => FreeM.pure (api.encodeResponseAt PUnit.unit typedReq resp)
+    Middleware (HttpWire HttpBody) (api.toPFunctor.withExcept HttpError) :=
+  let trie := RouteTrie.compile api
+  { toFun := fun req ↦
+      match (trie.matchRequestAt PUnit.unit req).toExcept with
+      | .error err => FreeM.pure err.toHttpResponse
+      | .ok typedReq =>
+        FreeM.liftBind (P := api.toPFunctor.withExcept HttpError) typedReq fun
+          | .error httpErr => FreeM.pure httpErr.toHttpResponse
+          | .ok resp => FreeM.pure (api.encodeResponseAt PUnit.unit typedReq resp) }
 
-/-- Client middleware encoding typed requests of a stateless `ApiSpec PUnit PUnit`
-onto `HttpWire HttpBody` and decoding wire responses back into typed responses. -/
+/-- Client middleware encoding typed requests onto `HttpWire HttpBody` and decoding responses. -/
 @[simps]
 def httpClient (api : ApiSpec PUnit PUnit) :
     Middleware (api.toPFunctor.withExcept ClientError) (HttpWire HttpBody) where
@@ -82,8 +80,7 @@ abbrev ApiGroup.ServerExcept {G : Type 1} [ApiGroup.{v} G PUnit PUnit]
   ApiGroup.Server (ExceptT HttpError m) g
 
 /-- Compile a stateless `ApiGroup.ServerExcept` into a full HTTP wire handler via
-`httpServerExcept` and `Handler.exceptAnswers`, allowing any endpoint to short-circuit with an
-`HttpError`. -/
+`httpServerExcept` and `Handler.exceptAnswers`. -/
 def ApiGroup.toHttpServerExcept {G : Type 1} [ApiGroup.{v} G PUnit PUnit]
     {m : Type → Type v} [Monad m] {g : G} (srv : ApiGroup.ServerExcept m g) :
     Handler m (HttpWire HttpBody) :=

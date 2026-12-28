@@ -40,26 +40,34 @@ instance : ErrorStatus ItemErr where
   toStatus | .missing => .notFound
 
 /-- `POST /login` in `anon` transitions (`.consume`) into `active user`. -/
-abbrev loginEp : Endpoint SessionState :=
-  "login" :> ReqBody String :> Post String SessionState.anonGuard
-    |>.consumeWithParams fun _ user _ ↦ .active user
+abbrev loginInnerEp : Endpoint PUnit (Option SessionState) :=
+  "login" :> Body String :> Post String
+    |>.consumeWithParams fun _ user _ ↦ some (.active user)
+
+/-- Scoped `POST /login` API active only in `.anon`. -/
+abbrev loginEp : ApiSpec SessionState :=
+  ApiSpec.whenStay SessionState.anonPred loginInnerEp
 
 /-- `GET /items/:id` in `active uid` borrows the session token with `Except ItemErr String`. -/
 abbrev getItemEp : Endpoint String :=
-  "items" :> Capture "id" Nat :> Get (Except ItemErr String) (StateGuard.id String)
+  "items" :> Capture "id" Nat :> Get (Except ItemErr String)
 
 /-- `POST /items` in `active uid` shares the `/items` path with a public `GET /items`. -/
 abbrev createItemEp : Endpoint String :=
-  "items" :> ReqBody String :> PostCreated String (StateGuard.id String)
+  "items" :> Body String :> Post (Created String)
 
-/-- Read-only authenticated item routes scoped under `SessionState.activeGuard`. -/
+/-- Read-only authenticated item routes scoped under `SessionState.activePreview`. -/
 abbrev itemsApi : ApiSpec SessionState :=
-  ApiSpec.guardBorrow SessionState.activeGuard (getItemEp :<|> createItemEp)
+  ApiSpec.focusBorrow SessionState.activePreview (getItemEp :<|> createItemEp)
 
 /-- `POST /logout` in `active uid` consumes the token and returns to `anon`. -/
-abbrev logoutEp : Endpoint SessionState :=
-  "logout" :> PostNoContent Unit SessionState.activeGuard
+abbrev logoutInnerEp : Endpoint String SessionState :=
+  "logout" :> Post (NoContent)
     |>.consume fun _ _ ↦ .anon
+
+/-- Scoped `POST /logout` API active only in `.active _`. -/
+abbrev logoutEp : ApiSpec SessionState :=
+  ApiSpec.guard SessionState.activePreview logoutInnerEp
 
 /-- Combined session `ApiSpec`. -/
 abbrev sessionApi : ApiSpec SessionState :=
@@ -77,8 +85,8 @@ abbrev publicItemsEp : Endpoint :=
 abbrev publicApi : ApiSpec :=
   healthEp :<|> publicItemsEp
 
-theorem sessionApi_borrowStays : sessionApi.BorrowStays := by
-  api_borrow_stays
+theorem sessionApi_borrowSafe : sessionApi.borrowSafe = true := by
+  decide
 
 theorem sessionApi_lawful : sessionApi.Lawful := by
   api_lawful
@@ -269,10 +277,7 @@ def makeConcurrentServer : IO (Handler IO (HttpWire HttpBody)) := do
   pure <| ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).andThen
     (compile (AuthConfig.ofTtl (fun _ ↦ some 60)) sessionCodec)).apply backend
 
--- 9. End-to-end derived curried `ApiSpec.toSessionClient` flow over `compiledHttpServer`:
---    threads tokens across login → borrow 200 (token preserved) → borrow typed 404 →
---    create 201 (no cast needed!) → 403 wrong-state (token preserved) → logout 204 (token
---    rotated to tok2 ≠ tok1) → replay 409 on tok1 → re-login with tok2.
+-- 9. End-to-end derived curried `ApiSpec.toSessionClient` flow over `compiledHttpServer`.
 #guard
   let cli := sessionApi.toSessionClient bearerCfg TokenTextCodec.sealedToken (compiledHttpServer 10)
   let login := cli.left
@@ -308,59 +313,59 @@ def makeConcurrentServer : IO (Handler IO (HttpWire HttpBody)) := do
       okLogout && okReplay && okRelogin
   | _, _ => false
 
--- 10. Decode failure on a `.consume` endpoint still returns the rotated `newTok?` (never stranding
---     the caller's session), and dependent `GetDep` + `WireRep` works via `toSessionClient`.
+-- 10. Decode failure on a `.consume` endpoint still returns the rotated `newTok?`, and
+--     dependent `Endpoint.refine` works via `toSessionClient`.
 #guard
   let fakeTok : SealedToken := testSealer.mint ⟨.anon, 99, none⟩ ()
   let badWire : Handler Id (HttpWire HttpBody) :=
     ⟨fun _ ↦ ⟨.ok, [(bearerCfg.newTokenHeader, TokenTextCodec.sealedToken.toText fakeTok)],
       .json (.num 123)⟩⟩
   let (res, nextTok?) :=
-    loginEp.toSessionClient bearerCfg TokenTextCodec.sealedToken badWire none "x"
+    loginInnerEp.toSessionClient bearerCfg TokenTextCodec.sealedToken badWire [] none "x"
   (match res with | .error (.decode _ _) => true | _ => false) &&
   nextTok? == some fakeTok
 
-abbrev ownedCheckEp : Endpoint SessionState :=
-  "owned" :> GetDep SessionState.activeGuard (fun uid ↦ { s : String // s == uid })
+abbrev ownedCheckEp : Endpoint String :=
+  "owned" :> (Get String).refine fun uid _ s ↦ s == uid
 
 #guard
   let okWire : Handler Id (HttpWire HttpBody) :=
     ⟨fun _ ↦ ⟨.ok, [], .json (.str "alice")⟩⟩
-  let (resOk, _) := ownedCheckEp.toSessionClient bearerCfg TokenTextCodec.sealedToken okWire
+  let (resOk, _) := ownedCheckEp.toSessionClient bearerCfg TokenTextCodec.sealedToken okWire []
     none "alice"
-  let (resBad, _) := ownedCheckEp.toSessionClient bearerCfg TokenTextCodec.sealedToken okWire
+  let (resBad, _) := ownedCheckEp.toSessionClient bearerCfg TokenTextCodec.sealedToken okWire []
     none "bob"
   (match resOk with | .ok ⟨"alice", _⟩ => true | _ => false) &&
   (match resBad with | .error (.decode _ _) => true | _ => false)
 
--- 11. Instantiate `Endpoint.callSession_ok` (with token rotation) and the end-to-end
---     `Endpoint.invokeGuard_toSessionClientWith_bearerServer_ok` theorem on `loginEp`.
+-- 11. Instantiate `Endpoint.callSession_ok` and `invokeGuard_toSessionClientWith_bearerServer_ok`.
 example (tok' : SealedToken)
     (sessClient : Handler Id
       (StatelessF SealedToken (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
-    (hok : sessClient ⟨none, loginEp.encodeRequest "alice"⟩ =
-      pure (.ok ⟨loginEp.encodeResponse (c := PUnit.unit) (p := "alice") "welcome:alice",
+    (hok : sessClient ⟨none, loginInnerEp.encodeRequest "alice"⟩ =
+      pure (.ok ⟨loginInnerEp.encodeResponse (s := PUnit.unit) (p := "alice") "welcome:alice",
         some tok'⟩)) :
-    loginEp.callSession SessionClientError.auth SessionClientError.decode
+    loginInnerEp.callSession SessionClientError.auth SessionClientError.decode
       sessClient none PUnit.unit "alice" = pure (.ok "welcome:alice", some tok') :=
-  loginEp.callSession_ok SessionClientError.auth SessionClientError.decode
-    sessClient none (some tok') PUnit.unit "alice" "welcome:alice" hok
+  loginInnerEp.callSession_ok SessionClientError.auth SessionClientError.decode
+    sessClient none (some tok') PUnit.unit "alice" "welcome:alice" (hok := hok)
 
 example (tok' : SealedToken)
     (srv : Handler Id (StatelessF SealedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
       (SealError DecodeError) RouteError))
-    (hok : srv ⟨none, loginEp.encodeRequest "alice"⟩ =
-      pure (.ok ⟨loginEp.encodeResponse (c := PUnit.unit) (p := "alice") "welcome:alice",
+    (hok : srv ⟨none, loginInnerEp.encodeRequest "alice"⟩ =
+      pure (.ok ⟨loginInnerEp.encodeResponse (s := PUnit.unit) (p := "alice") "welcome:alice",
         some tok'⟩)) :
     Endpoint.invokeGuard
-      (loginEp.toSessionClientWith bearerCfg TokenTextCodec.sealedToken
+      (loginInnerEp.toSessionClientWith bearerCfg TokenTextCodec.sealedToken
         SessionClientError.auth SessionClientError.decode
-        ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).apply srv) none)
+        ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).apply srv) []
+        none)
       PUnit.unit "alice" =
       pure (.ok "welcome:alice", some tok') :=
-  loginEp.invokeGuard_toSessionClientWith_bearerServer_ok sessionApi bearerCfg
+  loginInnerEp.invokeGuard_toSessionClientWith_bearerServer_ok sessionApi bearerCfg
     TokenTextCodec.sealedToken (by decide) SessionClientError.auth SessionClientError.decode
-    srv none (some tok') PUnit.unit "alice" "welcome:alice"
+    srv none (some tok') PUnit.unit "alice" "welcome:alice" []
     rfl (fun _ h ↦ nomatch h) rfl rfl hok
 
 -- 12. `TokenTextCodec.keyedToken` round-trip and lawfulness.
@@ -390,8 +395,8 @@ example (tok' : SealedToken)
 
 -- 15. `AuthInfra` + `ApiGroup.toSessionClient` + compile-time state-tracked `SessionHandle`.
 structure AuthTestGroup where
-  login : Endpoint SessionState := loginEp
-  logout : Endpoint SessionState := logoutEp
+  login : ApiSpec SessionState := loginEp
+  logout : ApiSpec SessionState := logoutEp
   deriving ApiGroup
 
 abbrev authTestRoutes : AuthTestGroup := {}
@@ -428,7 +433,7 @@ def authTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
       (match t2? with | some t2 => t2 != t1 | none => false)
   | _, _ => false
 
--- 16. `ApiGroup.toHandleClient` auto-discharges `hc`, and `callBorrowHandle` works on `.borrow`.
+-- 16. `ApiGroup.toHandleClient` auto-discharges focus validity, and `callBorrowHandle` works.
 #guard
   let hCli := ApiGroup.toHandleClient authTestRoutes bearerCfg TokenTextCodec.keyedToken
     authTestServer
@@ -454,26 +459,24 @@ def authTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
 
 #guard
   let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.keyedToken).apply authTestServer
-  let h0 : SessionHandle KeyedToken SessionState.anon :=
-    SessionHandle.init KeyedToken SessionState.anon
+  let h0 : SessionHandle KeyedToken PUnit.unit := SessionHandle.init KeyedToken PUnit.unit
   let (resLogin, st1) :=
-    (loginEp.callHandle SessionClientError.auth SessionClientError.decode
+    (loginInnerEp.callHandle SessionClientError.auth SessionClientError.decode
       sessCli h0 "alice").run {}
   match resLogin with
   | .ok ⟨msg, hActive⟩ =>
-    -- `hActive` has static type `SessionHandle KeyedToken (SessionState.active "alice")`!
+    let hAlice : SessionHandle KeyedToken "alice" := ⟨hActive.token⟩
     let (resLogout, _) :=
-      (logoutEp.callHandle SessionClientError.auth SessionClientError.decode
-        sessCli hActive ()).run st1
+      (logoutInnerEp.callHandle SessionClientError.auth SessionClientError.decode
+        sessCli hAlice ()).run st1
     msg == "welcome:alice" &&
       (match resLogout with
        | .ok ⟨(), hAnon⟩ => hAnon.token.isSome
        | .error _ => false)
   | .error _ => false
 
--- 18. `ApiGroup.toHandleClientFlat` eliminates double `Except` wrapping (happy path, outer
---     `ExceptT` error, and inner auth error), `callBorrowHandle` works on `.borrow`, and
---     `Endpoint.callHandleRecover` preserves rotated tokens on decode failure.
+-- 18. `ApiGroup.toHandleClientFlat` eliminates double `Except` wrapping, `callBorrowHandle`
+--     works on `.borrow`, and `Endpoint.callHandleRecover` preserves rotated tokens.
 #guard
   let wireExcept : Handler (ExceptT SessionClientError (StateT RefStore Id)) (HttpWire HttpBody) :=
     ⟨fun req ↦ ExceptT.mk (pure <$> authTestServer req)⟩
@@ -501,9 +504,9 @@ def authTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
 #guard
   let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.keyedToken).apply authTestServer
   let h0 := SessionHandle.init KeyedToken SessionState.anon
-  let (resLogin, st1) :=
-    (loginEp.callHandle SessionClientError.auth SessionClientError.decode
-      sessCli h0 "alice").run {}
+  let hCli := ApiGroup.toHandleClient authTestRoutes bearerCfg TokenTextCodec.keyedToken
+    authTestServer
+  let (resLogin, st1) := (hCli.login h0 "alice").run {}
   match resLogin with
   | .ok ⟨_, hActive⟩ =>
     let hAlice : SessionHandle KeyedToken "alice" := ⟨hActive.token⟩
@@ -521,9 +524,8 @@ def authTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
     ⟨fun _ ↦ ⟨.ok, [(bearerCfg.newTokenHeader, TokenTextCodec.sealedToken.toText fakeTok)],
       .json (.num 123)⟩⟩
   let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).apply badWire
-  let h0 : SessionHandle SealedToken SessionState.anon :=
-    SessionHandle.init SealedToken SessionState.anon
-  match loginEp.callHandleRecover SessionClientError.auth SessionClientError.decode
+  let h0 : SessionHandle SealedToken PUnit.unit := SessionHandle.init SealedToken PUnit.unit
+  match loginInnerEp.callHandleRecover SessionClientError.auth SessionClientError.decode
       sessCli h0 "alice" with
   | .error (.decode _ _, some tok) => tok == fakeTok
   | _ => false

@@ -10,8 +10,8 @@ Instantiates the core `PolyFunServer` and `PolyFunServer.Biscuit` theorems on `d
 and `docsVerifierApi`:
 * `publicApi_lawful` / `publicApi_wf` and `verifierPublicApi_lawful` / `verifierPublicApi_wf`.
 * `publicApi_docShareApi_disjoint` and `verifierPublicApi_docsVerifierApi_disjoint`.
-* `docShareApi_borrowStays`, `docShareApi_lawful`, `docShareApi_wf`.
-* `docsVerifierApi_borrowStays`, `docsVerifierApi_lawful`, `docsVerifierApi_wf`.
+* `docShareApi_lawful`, `docShareApi_wf`.
+* `docsVerifierApi_lawful`, `docsVerifierApi_wf`.
 * `docsVerifierApi_allBorrow`: statically proves every endpoint on the public-key-only verifier
   microservice is `.borrow`, so `opIssue` is unreachable (it never needs the root secret key).
 * `docShareCodec` / `docsVerifierCodec` with `ProtocolCodec.Lawful`.
@@ -50,11 +50,6 @@ theorem verifierPublicApi_wf : verifierPublicApi.WellFormedAt PUnit.unit = true 
 theorem publicApi_docShareApi_disjoint : publicApi.DisjointWith docShareApi = true := by
   decide
 
-/-- Every `.borrow` endpoint in `docShareApi` preserves the session state. -/
-theorem docShareApi_borrowStays : docShareApi.BorrowStays := by
-  dsimp only [docShareApi, docShareRoutes]
-  api_borrow_stays
-
 /-- Lawfulness of all request, response, and ownership-refined codecs in `docShareApi`. -/
 theorem docShareApi_lawful : docShareApi.Lawful := by
   dsimp only [docShareApi, docShareRoutes]
@@ -66,15 +61,15 @@ theorem docShareApi_wf (s : DocSessionState) : docShareApi.WellFormedAt s = true
 
 /-- Compiled `Protocol DocSessionState` for the full workspace server. -/
 abbrev docShareProto : Protocol DocSessionState :=
-  docShareApi.toProtocol .unauth docShareApi_borrowStays
+  docShareApi.toProtocol .unauth
 
 /-- Lawful HTTP `ProtocolCodec` for `docShareProto`. -/
 abbrev docShareCodec :
     ProtocolCodec docShareProto (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
-  docShareApi.toProtocolCodec .unauth docShareApi_borrowStays
+  docShareApi.toProtocolCodec .unauth
 
 instance : docShareCodec.Lawful :=
-  docShareApi.toProtocolCodec_lawful .unauth docShareApi_borrowStays docShareApi_lawful
+  docShareApi.toProtocolCodec_lawful .unauth (hl := docShareApi_lawful)
 
 /-! ## Public-key-only verifier microservice proofs -/
 
@@ -82,11 +77,6 @@ instance : docShareCodec.Lawful :=
 theorem verifierPublicApi_docsVerifierApi_disjoint :
     verifierPublicApi.DisjointWith docsVerifierApi = true := by
   decide
-
-/-- Every `.borrow` endpoint in `docsVerifierApi` preserves the session state. -/
-theorem docsVerifierApi_borrowStays : docsVerifierApi.BorrowStays := by
-  dsimp only [docsVerifierApi, docsVerifierRoutes]
-  api_borrow_stays
 
 /-- Lawfulness of all codecs in `docsVerifierApi`. -/
 theorem docsVerifierApi_lawful : docsVerifierApi.Lawful := by
@@ -99,29 +89,22 @@ theorem docsVerifierApi_wf (s : DocSessionState) : docsVerifierApi.WellFormedAt 
 
 /-- Every endpoint in `docsVerifierApi` has `.borrow` usage, so neither token minting
 (`Usage.mintsToken = false`) nor token burning (`Usage.consumesToken = false`) is reachable. -/
-theorem docsVerifierApi_allBorrow :
-    ∀ ep ∈ docsVerifierApi.endpoints, ∀ s w, ep.usage s w = .borrow := by
-  intro ep hep s w
-  change ep ∈
-    [ (listDocsEp.focus activeCtxGuard.check (fun s _ ↦ s)).prependLit "docs"
-    , (createDocEp.focus activeCtxGuard.check (fun s _ ↦ s)).prependLit "docs"
-    , (getDocEp.focus activeCtxGuard.check (fun s _ ↦ s)).prependLit "docs"
-    , (updateDocEp.focus activeCtxGuard.check (fun s _ ↦ s)).prependLit "docs"
-    , (deleteDocEp.focus activeCtxGuard.check (fun s _ ↦ s)).prependLit "docs" ] at hep
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hep
-  rcases hep with rfl | rfl | rfl | rfl | rfl <;> rfl
+theorem docsVerifierApi_allBorrow (s : DocSessionState)
+    (r : docsVerifierApi.toTransitionSpec.Req s) :
+    docsVerifierApi.toTransitionSpec.usage s r = .borrow :=
+  docsVerifierApi.allBorrow_toTransitionSpec (by decide) s r
 
 /-- Compiled `Protocol DocSessionState` for the public-key-only verifier server. -/
 abbrev docsVerifierProto : Protocol DocSessionState :=
-  docsVerifierApi.toProtocol .unauth docsVerifierApi_borrowStays
+  docsVerifierApi.toProtocol .unauth
 
 /-- Lawful HTTP `ProtocolCodec` for `docsVerifierProto`. -/
 abbrev docsVerifierCodec :
     ProtocolCodec docsVerifierProto (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
-  docsVerifierApi.toProtocolCodec .unauth docsVerifierApi_borrowStays
+  docsVerifierApi.toProtocolCodec .unauth
 
 instance : docsVerifierCodec.Lawful :=
-  docsVerifierApi.toProtocolCodec_lawful .unauth docsVerifierApi_borrowStays docsVerifierApi_lawful
+  docsVerifierApi.toProtocolCodec_lawful .unauth (hl := docsVerifierApi_lawful)
 
 /-! ## Security, resource-bound, and Biscuit claim-extraction theorems -/
 

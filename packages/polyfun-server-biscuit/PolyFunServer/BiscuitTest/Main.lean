@@ -18,7 +18,7 @@ Exercises `PolyFunServer.Biscuit` with real cryptographic Ed25519 signatures via
 8. `biscuitIssueHandler` + `biscuitVerifyHandler` (public-key-only) round-trip.
 9. Per-request HTTP and `ApiSpec` route facts with offline attenuation, unauthenticated
    pass-through, duplicate `Authorization` rejection, injection resistance, and
-   `extractEndpointCaptures` soundness.
+   `PathPattern.extractCaptures` soundness.
 -/
 
 open PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Biscuit
@@ -44,9 +44,9 @@ private def genEd25519 : IO Biscuit.Crypto.KeyPair := do
 private def runHttpPolicyTests (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
     (tok1 : BiscuitToken) : IO Unit := do
   let epGet : Endpoint Unit :=
-    "vault" :> QueryParam "v" Nat :> "entries" :> Capture "id" String :> Get PlainText
+    "vault" :> Query "v" (Option Nat) :> "entries" :> Capture "id" String :> Get PlainText
   let epDel : Endpoint Unit :=
-    "vault" :> "entries" :> Capture "id" String :> DeleteNoContent
+    "vault" :> "entries" :> Capture "id" String :> Delete (NoContent)
   let vaultApi : ApiSpec Unit Unit := epGet :<|> epDel
   let innerCalls ← IO.mkRef 0
   let innerHandler : PFunctor.Handler IO (HttpWire HttpBody) :=
@@ -93,7 +93,7 @@ private def runHttpPolicyTests (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig
   let rScopedDeny ← policyHandler
     ⟨.get, ["vault", "entries", "99"], [],
       [("authorization", "Bearer " ++ scopedTok.toText)], .empty, none⟩
-  expect "resource-scoped token allows id=42 (with interleaved QueryParam)"
+  expect "resource-scoped token allows id=42 (with interleaved Query)"
     (rScopedOk.status.toCode == 200 && (← innerCalls.get) == 3)
   expect "resource-scoped token denies id=99 without calling inner"
     (rScopedDeny.status.toCode == 403 &&
@@ -107,12 +107,11 @@ private def runHttpPolicyTests (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig
     (rInject.status.toCode == 403 &&
       lookupHeader rInject.headers "x-auth-error" == some "forbidden" &&
       (← innerCalls.get) == 3)
-  -- Standalone `extractEndpointCaptures` rejects mismatched literals and short paths.
-  expect "extractEndpointCaptures rejects mismatched literal"
-    (extractEndpointCaptures [.lit "a", Capture "id" String] ["b", "1"] == none)
-  expect "extractEndpointCaptures rejects short path"
-    (extractEndpointCaptures [.lit "a", Capture "id" String, CaptureAll "rest" String] ["a"] ==
-      none)
+  -- Standalone `PathPattern.extractCaptures` rejects mismatched literals and short paths.
+  expect "extractCaptures rejects mismatched literal"
+    (PathPattern.extractCaptures [.lit "a", .capture "id"] ["b", "1"] == none)
+  expect "extractCaptures rejects short path"
+    (PathPattern.extractCaptures [.lit "a", .capture "id", .captureAll "rest"] ["a"] == none)
   -- `httpRequestFacts` bounds `http_segment` emission by `maxSegments`.
   let longReq : HttpRequest HttpBody :=
     ⟨.get, List.replicate 100 "seg", [], [], .empty, none⟩

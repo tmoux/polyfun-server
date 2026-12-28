@@ -3,6 +3,7 @@ module
 public import Lean.Data.Json
 public import Std.Http.Data.Method
 public import Std.Http.Data.Status
+public import Std.Http.Internal.Char
 public import PolyFunServer.Core
 public import PolyFunServer.Schema.UrlCodec
 
@@ -21,8 +22,9 @@ axioms about JSON text parsing.
 
 * `HttpBody`: empty, JSON, or raw typed bytes.
 * `HttpRequest`, `HttpResponse`: pure HTTP messages reusing `Std.Http.Method` and
-  `Std.Http.Status`.
+  `Std.Http.Status`, parameterized over their body representation with `mapBody`.
 * `HttpWire`: the polynomial functor `HttpRequest Body → HttpResponse Body`.
+* `validHttpToken`, `validHeaderName`: RFC 9110 `tchar` token validators.
 * `normalizeHeaderName`, `lookupHeader`, `lookupHeaderAll`, `extractHeader`, `lookupQuery`,
   `lookupQueryAll`, `hasQueryFlag`, `mediaTypeEssence`: header, query, and media-type helpers.
 -/
@@ -66,6 +68,15 @@ structure HttpRequest (Body : Type := HttpBody) where
   remoteAddr : Option String := none
   deriving Repr
 
+/-- Transform the body of an `HttpRequest`, leaving all metadata intact. -/
+def HttpRequest.mapBody {A B : Type} (f : A → B) (r : HttpRequest A) : HttpRequest B :=
+  { method := r.method
+    path := r.path
+    query := r.query
+    headers := r.headers
+    body := f r.body
+    remoteAddr := r.remoteAddr }
+
 /-- Pure HTTP response message parameterized by its body representation. -/
 structure HttpResponse (Body : Type := HttpBody) where
   /-- HTTP status code. -/
@@ -76,10 +87,22 @@ structure HttpResponse (Body : Type := HttpBody) where
   body : Body
   deriving Repr
 
+/-- Transform the body of an `HttpResponse`, leaving status and headers intact. -/
+def HttpResponse.mapBody {A B : Type} (f : A → B) (r : HttpResponse A) : HttpResponse B :=
+  { status := r.status, headers := r.headers, body := f r.body }
+
 /-- Polynomial functor of stateless HTTP request/response exchanges. -/
 abbrev HttpWire (Body : Type := HttpBody) : PFunctor.{0, 0} where
   A := HttpRequest Body
   B _ := HttpResponse Body
+
+/-- Validate a non-empty RFC 9110 HTTP token (`tchar+`). -/
+def validHttpToken (s : String) : Bool :=
+  !s.isEmpty && s.toList.all Std.Http.Internal.Char.tchar
+
+/-- Validate an HTTP header field name (`tchar+`). -/
+abbrev validHeaderName (name : String) : Bool :=
+  validHttpToken name
 
 /-- Exposed 2xx success predicate on `Std.Http.Status` (kernel-reducible, matching
 `Std.Http.Status.isSuccess`). -/
@@ -93,6 +116,7 @@ def isSuccessStatus : Std.Http.Status → Bool
 def statusCodeEq (a b : Std.Http.Status) : Bool :=
   a.toCode == b.toCode
 
+/-- `statusCodeEq` is reflexive. -/
 @[simp] theorem statusCodeEq_self (s : Std.Http.Status) : statusCodeEq s s = true := by
   simp [statusCodeEq]
 
@@ -106,6 +130,7 @@ def asciiToLower (s : String) : String :=
 abbrev normalizeHeaderName (name : String) : String :=
   asciiToLower name
 
+/-- `asciiToLower` is idempotent. -/
 @[simp] theorem asciiToLower_idem (s : String) :
     asciiToLower (asciiToLower s) = asciiToLower s := by
   simp [asciiToLower, List.map_map, Function.comp_def]
@@ -127,15 +152,18 @@ where
       if normalizeHeaderName k == target then some (v, rest)
       else (go target rest).map fun (found, tail) ↦ (found, (k, v) :: tail)
 
+/-- Looking up a header finds a matching normalized entry at the head. -/
 @[simp] theorem lookupHeader_cons_self (name v : String) (rest : List (String × String)) :
     lookupHeader ((normalizeHeaderName name, v) :: rest) name = some v := by
   simp [lookupHeader]
 
+/-- Looking up a header skips a head entry with a different normalized name. -/
 theorem lookupHeader_cons_of_ne {k name : String} (v : String) (rest : List (String × String))
     (hne : normalizeHeaderName k ≠ normalizeHeaderName name) :
     lookupHeader ((k, v) :: rest) name = lookupHeader rest name := by
   simp [lookupHeader, beq_eq_false_iff_ne.mpr hne]
 
+/-- Extracting a header removes and returns a matching normalized entry at the head. -/
 @[simp] theorem extractHeader_cons_self (name v : String) (rest : List (String × String)) :
     extractHeader ((normalizeHeaderName name, v) :: rest) name = some (v, rest) := by
   simp [extractHeader, extractHeader.go]
@@ -145,11 +173,13 @@ def lookupQuery (query : List (String × Option String)) (name : String) :
     Option (Option String) :=
   (query.find? fun q ↦ q.1 == name).map Prod.snd
 
+/-- Looking up a query parameter finds a matching entry at the head. -/
 @[simp] theorem lookupQuery_cons_self (name : String) (v : Option String)
     (rest : List (String × Option String)) :
     lookupQuery ((name, v) :: rest) name = some v := by
   simp [lookupQuery]
 
+/-- Looking up a query parameter skips a head entry with a different name. -/
 theorem lookupQuery_cons_of_ne {k name : String} (v : Option String)
     (rest : List (String × Option String)) (hne : k ≠ name) :
     lookupQuery ((k, v) :: rest) name = lookupQuery rest name := by
@@ -175,23 +205,28 @@ def lookupHeaderAll (headers : List (String × String)) (name : String) : List S
   headers.filterMap fun h ↦
     if normalizeHeaderName h.1 == target then some h.2 else none
 
+/-- `lookupHeaderAll` on an empty header list returns `[]`. -/
 @[simp] theorem lookupHeaderAll_nil (name : String) :
     lookupHeaderAll [] name = [] := rfl
 
+/-- `lookupHeaderAll` prepends the value of a matching normalized head entry. -/
 @[simp] theorem lookupHeaderAll_cons_self (name v : String) (rest : List (String × String)) :
     lookupHeaderAll ((normalizeHeaderName name, v) :: rest) name =
       v :: lookupHeaderAll rest name := by
   simp [lookupHeaderAll]
 
+/-- `lookupHeaderAll` skips a head entry with a different normalized name. -/
 theorem lookupHeaderAll_cons_of_ne {k name : String} (v : String) (rest : List (String × String))
     (hne : normalizeHeaderName k ≠ normalizeHeaderName name) :
     lookupHeaderAll ((k, v) :: rest) name = lookupHeaderAll rest name := by
   simp [lookupHeaderAll, hne]
 
+/-- `lookupHeaderAll` distributes over list append. -/
 theorem lookupHeaderAll_append (xs ys : List (String × String)) (name : String) :
     lookupHeaderAll (xs ++ ys) name = lookupHeaderAll xs name ++ lookupHeaderAll ys name := by
   simp [lookupHeaderAll, List.filterMap_append]
 
+/-- `lookupHeader` agrees with the head of `lookupHeaderAll`. -/
 theorem lookupHeader_eq_head?_lookupHeaderAll (headers : List (String × String)) (name : String) :
     lookupHeader headers name = (lookupHeaderAll headers name).head? := by
   induction headers with
@@ -208,23 +243,28 @@ def lookupQueryAll (query : List (String × Option String)) (name : String) :
     List (Option String) :=
   query.filterMap fun q ↦ if q.1 == name then some q.2 else none
 
+/-- `lookupQueryAll` on an empty query list returns `[]`. -/
 @[simp] theorem lookupQueryAll_nil (name : String) :
     lookupQueryAll [] name = [] := rfl
 
+/-- `lookupQueryAll` prepends the value of a matching head entry. -/
 @[simp] theorem lookupQueryAll_cons_self (name : String) (v : Option String)
     (rest : List (String × Option String)) :
     lookupQueryAll ((name, v) :: rest) name = v :: lookupQueryAll rest name := by
   simp [lookupQueryAll]
 
+/-- `lookupQueryAll` skips a head entry with a different name. -/
 theorem lookupQueryAll_cons_of_ne {k name : String} (v : Option String)
     (rest : List (String × Option String)) (hne : k ≠ name) :
     lookupQueryAll ((k, v) :: rest) name = lookupQueryAll rest name := by
   simp [lookupQueryAll, hne]
 
+/-- `lookupQueryAll` distributes over list append. -/
 theorem lookupQueryAll_append (xs ys : List (String × Option String)) (name : String) :
     lookupQueryAll (xs ++ ys) name = lookupQueryAll xs name ++ lookupQueryAll ys name := by
   simp [lookupQueryAll, List.filterMap_append]
 
+/-- `lookupQuery` agrees with the head of `lookupQueryAll`. -/
 theorem lookupQuery_eq_head?_lookupQueryAll (query : List (String × Option String))
     (name : String) :
     lookupQuery query name = (lookupQueryAll query name).head? := by

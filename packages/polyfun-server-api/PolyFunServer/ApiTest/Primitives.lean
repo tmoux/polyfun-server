@@ -4,13 +4,13 @@ import PolyFunServer.Api
 # Tests for HTTP primitives (`PolyFunServer.Api`)
 
 Exercises:
-* `Cookie`, `CookieReq`, `WithSetCookie`, `SetCookie.encodeHeader`/`decodeHeader`,
+* `Cookie`, `WithSetCookie`, `SetCookie.encodeHeader`/`decodeHeader`,
   multi-cookie and multi-header lookup, percent-encoding of special characters.
 * `CaptureAll` (0, 1, many segments, typed `Nat`), `pathPatternWF`, and `PathPattern.disjoint`.
-* `QueryParams` and `Headers` (multi-value, case-insensitive).
-* `FormBody` (`UrlEncodedForm` empty, single, multi, `+`→space decoding, lookups, and
+* `Query` and `Header` (multi-value, case-insensitive).
+* `Body UrlEncodedForm` (`UrlEncodedForm` empty, single, multi, `+`→space decoding, lookups, and
   kernel-verified `decodeFormUrlEncoded_encodeFormUrlEncoded`).
-* `MultipartBody` (`MultipartForm` empty, single, multi-part binary + filenames + content-type,
+* `Body MultipartForm` (`MultipartForm` empty, single, multi-part binary + filenames + content-type,
   boundary collision avoidance, quoted boundary extraction, malformed errors).
 * `parseAccept`, `negotiateMediaType`, and `JsonOrText`.
 * End-to-end `api_lawful`, `WellFormedAt`, and `httpClient_apply_httpServer` round-trips.
@@ -23,7 +23,7 @@ set_option linter.hashCommand false
 open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
 open scoped PolyFunServer.Api.Notation
 
-/-! ## Cookies (`Cookie`, `CookieReq`, `WithSetCookie`, `SetCookie`) -/
+/-! ## Cookies (`Cookie`, `WithSetCookie`, `SetCookie`) -/
 
 #guard
   let sc : SetCookie :=
@@ -126,20 +126,20 @@ abbrev typedIdsEp : Endpoint :=
 instance : ValidCookieName "session" := ⟨by decide⟩
 
 abbrev multiQueryHdrEp : Endpoint :=
-  "search" :> QueryParams "tag" String :> Headers "x-flag" String :>
+  "search" :> Query "tag" (List String) :> Header "x-flag" (List String) :>
     Get (WithSetCookie "session" String {} PlainText)
 
 abbrev cookieEp : Endpoint :=
-  "whoami" :> CookieReq "sid" String :> Cookie "theme" String :> Get PlainText
+  "whoami" :> Cookie "sid" String :> Cookie "theme" (Option String) :> Get PlainText
 
 abbrev formEp : Endpoint :=
-  "submit" :> FormBody :> Post PlainText
+  "submit" :> Body UrlEncodedForm :> Post PlainText
 
 abbrev uploadEp : Endpoint :=
-  "upload" :> MultipartBody :> Post PlainText
+  "upload" :> Body MultipartForm :> Post PlainText
 
 abbrev negotiateEp : Endpoint :=
-  "ping" :> Header "accept" String :> Get (JsonOrText Ping)
+  "ping" :> Header "accept" (Option String) :> Get (JsonOrText Ping)
 
 abbrev primitivesApi : ApiSpec :=
   filesEp :<|> typedIdsEp :<|> multiQueryHdrEp :<|> cookieEp :<|> formEp :<|>
@@ -154,9 +154,14 @@ example :
     RequestSpec.pathPatternWF (RequestSpec.pathPattern [CaptureAll "rest" String, .lit "end"]) =
       false := by decide
 
--- `partsWF` rejects combining `Cookie` with an explicit `cookie` header.
+-- `partsWF` rejects combining `Cookie` with an explicit `cookie` header, slash in `.lit`,
+-- invalid RFC 9110 header name, and duplicate capture names.
 example :
-    RequestSpec.partsWF [Cookie "sid" String, Header "Cookie" String] = false := by decide
+    RequestSpec.partsWF [Cookie "sid" (Option String), Header "Cookie" (Option String)] = false :=
+  by decide
+example : RequestSpec.partsWF [.lit "a/b"] = false := by decide
+example : RequestSpec.partsWF [Header "bad header" (Option String)] = false := by decide
+example : RequestSpec.partsWF [Capture "id" Nat, Capture "id" String] = false := by decide
 
 -- `PathPattern.disjoint` separates `static/*` from `api/v1`, but rejects `files/*` vs `files/:id`.
 example :
@@ -212,8 +217,8 @@ def primitivesClient : primitivesApi.ClientT Id ClientError :=
 
 -- Multipart endpoint runtime test.
 def uploadHttp : Handler Id (HttpWire HttpBody) :=
-  (httpServer (.endpoint uploadEp)).apply
-    (ApiSpec.ServerT.toPFunctorHandler (api := .endpoint uploadEp) fun form ↦
+  (httpServer (.ep uploadEp)).apply
+    (ApiSpec.ServerT.toPFunctorHandler (api := .ep uploadEp) fun form ↦
       (⟨(form.lookupPart "doc").map (fun p ↦ p.filename.getD "") |>.getD "missing"⟩ : PlainText))
 
 #guard

@@ -336,35 +336,34 @@ def paramEntry (sectionName name : String) (req : Bool) (schema : Json)
 /-- Convert a single `RoutePart` into its `(manifestSection, jsonSpec)` pair, if any. -/
 def describeRoutePartJson (part : RoutePart) (opts : JsonEncodingOptions := {}) :
     Option (String × Json) :=
-  match part with
+  match part.doc with
   | .lit _ => none
-  | .capture name _ c =>
+  | .capture name atom =>
     some ("pathCaptures", Json.mkObj
-      [("name", Json.str name), ("schema", Scalar.toTextJsonSchema c.scalar)])
-  | .captureAll name _ c =>
+      [("name", Json.str name), ("schema", Scalar.toTextJsonSchema atom)])
+  | .captureAll name atom =>
     some ("pathCaptures", Json.mkObj
       [ ("name", Json.str name), ("catchAll", Json.bool true)
-      , ("schema", mkArraySchema (Scalar.toTextJsonSchema c.scalar)) ])
-  | .queryParam name _ c => paramEntry "queryParams" name false (Scalar.toTextJsonSchema c.scalar)
-  | .queryParamReq name _ c =>
-    paramEntry "queryParams" name true (Scalar.toTextJsonSchema c.scalar)
-  | .queryParams name _ c =>
-    paramEntry "queryParams" name false (mkArraySchema (Scalar.toTextJsonSchema c.scalar))
-      [("multi", Json.bool true)]
-  | .queryFlag name =>
-    paramEntry "queryParams" name false (Scalar.toJsonSchema .bool) [("flag", Json.bool true)]
-  | .header name _ c =>
-    paramEntry "headers" (normalizeHeaderName name) false (Scalar.toTextJsonSchema c.scalar)
-  | .headerReq name _ c =>
-    paramEntry "headers" (normalizeHeaderName name) true (Scalar.toTextJsonSchema c.scalar)
-  | .headers name _ c =>
-    paramEntry "headers" (normalizeHeaderName name) false
-      (mkArraySchema (Scalar.toTextJsonSchema c.scalar)) [("multi", Json.bool true)]
-  | .cookie name _ c => paramEntry "cookies" name false (Scalar.toTextJsonSchema c.scalar)
-  | .cookieReq name _ c => paramEntry "cookies" name true (Scalar.toTextJsonSchema c.scalar)
-  | .jsonBody _ c =>
+      , ("schema", mkArraySchema (Scalar.toTextJsonSchema atom)) ])
+  | .query name req mul flg atom =>
+    if flg then
+      paramEntry "queryParams" name false (Scalar.toJsonSchema .bool) [("flag", Json.bool true)]
+    else if mul then
+      paramEntry "queryParams" name req (mkArraySchema (Scalar.toTextJsonSchema atom))
+        [("multi", Json.bool true)]
+    else
+      paramEntry "queryParams" name req (Scalar.toTextJsonSchema atom)
+  | .header name req mul atom =>
+    if mul then
+      paramEntry "headers" (normalizeHeaderName name) req
+        (mkArraySchema (Scalar.toTextJsonSchema atom)) [("multi", Json.bool true)]
+    else
+      paramEntry "headers" (normalizeHeaderName name) req (Scalar.toTextJsonSchema atom)
+  | .cookie name req atom =>
+    paramEntry "cookies" name req (Scalar.toTextJsonSchema atom)
+  | .jsonBody schema =>
     some ("requestBody", Json.mkObj
-      [("contentType", Json.str "application/json"), ("schema", Schema.toJsonSchema c.schema opts)])
+      [("contentType", Json.str "application/json"), ("schema", Schema.toJsonSchema schema opts)])
   | .rawBody ct =>
     some ("requestBody", Json.mkObj
       [ ("contentType", Json.str ct)
@@ -378,26 +377,38 @@ def describeRoutePartJson (part : RoutePart) (opts : JsonEncodingOptions := {}) 
       [ ("contentType", Json.str "multipart/form-data")
       , ("schema", Json.mkObj [("type", Json.str "object")]) ])
 
+/-- Build the JSON manifest object for a single endpoint or mounted endpoint. -/
+def buildRouteManifest (method : Std.Http.Method) (parts : List RoutePart)
+    (status : Std.Http.Status) (resp : ResponseSchema) (summary : Option String)
+    (opts : JsonEncodingOptions := {}) : Json :=
+  let entries := parts.filterMap (describeRoutePartJson · opts)
+  let collect (key : String) : Array Json :=
+    (entries.filterMap fun (k, v) ↦ if k == key then some v else none).toArray
+  let bodyField := (collect "requestBody")[0]?.toList.map fun b ↦ ("requestBody", b)
+  let sumField := summary.toList.map fun s ↦ ("summary", Json.str s)
+  Json.mkObj
+    ([ ("method", Json.str (httpMethodUpper method))
+     , ("path", Json.str (formatPathTemplate (RequestSpec.pathPattern parts)))
+     , ("status", Json.num status.toCode.toNat)
+     , ("pathCaptures", Json.arr (collect "pathCaptures"))
+     , ("queryParams", Json.arr (collect "queryParams"))
+     , ("headers", Json.arr (collect "headers"))
+     , ("cookies", Json.arr (collect "cookies"))
+     , ("response", ResponseSchema.toJsonSchema resp opts) ]
+     ++ bodyField ++ sumField)
+
 end IntrospectInternal
 
 /-- Export a single `Endpoint` as a JSON manifest entry under `opts`. -/
 def Endpoint.toJsonManifest {S_in S_out : Type} (ep : Endpoint S_in S_out)
     (opts : JsonEncodingOptions := {}) : Json :=
-  let entries := ep.parts.filterMap (IntrospectInternal.describeRoutePartJson · opts)
-  let collect (key : String) : Array Json :=
-    (entries.filterMap fun (k, v) ↦ if k == key then some v else none).toArray
-  let bodyField := (collect "requestBody")[0]?.toList.map fun b ↦ ("requestBody", b)
-  let sumField := ep.summary.toList.map fun s ↦ ("summary", Json.str s)
-  Json.mkObj
-    ([ ("method", Json.str (IntrospectInternal.httpMethodUpper ep.method))
-     , ("path", Json.str ep.describe.path)
-     , ("status", Json.num ep.status.toCode.toNat)
-     , ("pathCaptures", Json.arr (collect "pathCaptures"))
-     , ("queryParams", Json.arr (collect "queryParams"))
-     , ("headers", Json.arr (collect "headers"))
-     , ("cookies", Json.arr (collect "cookies"))
-     , ("response", ResponseSchema.toJsonSchema ep.respCodec.describe opts) ]
-     ++ bodyField ++ sumField)
+  IntrospectInternal.buildRouteManifest ep.method ep.parts ep.status ep.respSchema ep.summary opts
+
+/-- Export a `MountedEndpoint` (including accumulated prefixes) as a JSON manifest entry. -/
+def MountedEndpoint.toJsonManifest {S_in S_out : Type} (m : MountedEndpoint S_in S_out)
+    (opts : JsonEncodingOptions := {}) : Json :=
+  IntrospectInternal.buildRouteManifest m.ep.method m.parts m.ep.status m.ep.respSchema
+    m.ep.summary opts
 
 /-- Export a machine-readable JSON service manifest for `api` referencing JSON Schema
 Draft 2020-12. -/
@@ -407,7 +418,7 @@ def ApiSpec.toJsonManifest {S_in S_out : Type} (title version : String)
     [ ("schemaDialect", Json.str "https://json-schema.org/draft/2020-12/schema")
     , ("title", Json.str title)
     , ("version", Json.str version)
-    , ("routes", Json.arr (api.endpoints.map (Endpoint.toJsonManifest · opts)).toArray) ]
+    , ("routes", Json.arr (api.endpoints.map (MountedEndpoint.toJsonManifest · opts)).toArray) ]
 
 /-! ## State-machine graph exporters -/
 

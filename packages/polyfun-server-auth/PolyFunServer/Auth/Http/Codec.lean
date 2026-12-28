@@ -27,7 +27,7 @@ open PolyFunServer.Core PolyFunServer.Auth
 /-- Compile a stateful `ApiSpec S S` into a `ProtocolCodec` over `HttpRequest HttpBody`
 and `HttpResponse HttpBody`, preserving `RouteError` (`400`/`401`/`403`/`404`/`405`). -/
 def toProtocolCodec {S : Type} (api : ApiSpec S S) (init : S)
-    (hb : api.BorrowStays := by api_borrow_stays) :
+    (hb : api.borrowSafe = true := by decide) :
     ProtocolCodec (api.toProtocol init hb) (HttpRequest HttpBody) (HttpResponse HttpBody)
       RouteError where
   encodeReq s req := api.encodeRequestAt s req
@@ -39,7 +39,7 @@ def toProtocolCodec {S : Type} (api : ApiSpec S S) (init : S)
 /-- `ApiSpec.toProtocolCodec` is lawful whenever `api` is lawful and well-formed at every
 protocol state (permitting the same path/method in disjoint states). -/
 theorem toProtocolCodec_lawful {S : Type} (api : ApiSpec S S) (init : S)
-    (hb : api.BorrowStays := by api_borrow_stays)
+    (hb : api.borrowSafe = true := by decide)
     (hl : api.Lawful := by api_lawful)
     (hwf : ∀ s, api.WellFormedAt s = true := by
       intro s

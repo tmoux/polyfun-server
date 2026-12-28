@@ -11,7 +11,7 @@ Defines:
   and per-constructor `StateGuards`.
 * Request/response DTOs with derived kernel-verified `HasSchema` and `LawfulHasSchema` instances.
 * Ownership-refined dependent response types (`OwnedEntry`, `OwnedEntries`, `OwnedExport`)
-  enforcing tenant isolation at the type level (automatically bridged to the wire via `WireRep`).
+  enforcing tenant isolation at the type level.
 * `VaultError` with an `ErrorStatus` instance mapping domain errors to non-2xx HTTP statuses.
 -/
 

@@ -25,11 +25,11 @@ namespace PasswordManager
 open PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Auth
 open scoped PolyFunServer.Api.Notation
 
-/-! ## Composite state guard -/
+/-! ## Composite state preview -/
 
-/-- Guard matching any authenticated session state (`.active`, `.locked`, `.stepUp`),
+/-- Preview matching any authenticated session state (`.active`, `.locked`, `.stepUp`),
 extracting the authenticated `userId`. -/
-abbrev authedGuard : StateGuard SessionState :=
+abbrev authedPreview : SessionState → Option String :=
   prism% | .active u | .locked u | .stepUp u => u
 
 /-! ## Public stateless API -/
@@ -40,7 +40,7 @@ abbrev healthEp : Endpoint :=
 
 /-- `POST /register` creating a new user account (`201 Created` or `VaultError`). -/
 abbrev registerEp : Endpoint :=
-  "register" :> ReqBody RegisterReq :> PostCreated (Except VaultError RegisterResp)
+  "register" :> Body RegisterReq :> Post (Created (Except VaultError RegisterResp))
 
 /-- Named public stateless route group. -/
 structure PublicRoutes where
@@ -61,34 +61,37 @@ abbrev publicApi : ApiSpec :=
 
 /-- `POST /auth/login` (in `.unauth`, `.consume`): advances to `.mfaPending resp.userId
 `maxMfaAttempts` on success, or stays in `.unauth` on `VaultError`. -/
-abbrev loginEp : Endpoint SessionState :=
-  "login" :> ReqBody LoginReq :> Post (Except VaultError LoginResp) SessionState.unauthGuard
-    |>.consumeOnOk fun _ r ↦ .mfaPending r.userId maxMfaAttempts
+abbrev loginEp : ApiSpec SessionState :=
+  ApiSpec.whenStay SessionState.unauthPred (.ep <|
+    "login" :> Body LoginReq :> Post (Except VaultError LoginResp)
+      |>.consumeOnOk? fun _ r ↦ .mfaPending r.userId maxMfaAttempts)
 
 /-- `POST /auth/mfa` (in `.mfaPending uid attemptsLeft`, `.consume`): advances to `.active uid`
 (taking `uid` from the verified session state) on success, decrements `attemptsLeft` on
 `VaultError`, and transitions to `.closed` once attempts are exhausted. -/
-abbrev mfaEp : Endpoint SessionState :=
-  "mfa" :> ReqBody MfaReq :> Post (Except VaultError MfaResp) SessionState.mfaPendingGuard
-    |>.consume fun (u, n) resp ↦
-      match resp with
-      | .ok _ => .active u
-      | .error _ => if n ≤ 1 then .closed else .mfaPending u (n - 1)
+abbrev mfaEp : ApiSpec SessionState :=
+  ApiSpec.guard SessionState.mfaPendingPreview (.ep <|
+    "mfa" :> Body MfaReq :> Post (Except VaultError MfaResp)
+      |>.consume fun (u, n) resp ↦
+        match resp with
+        | .ok _ => .active u
+        | .error _ => if n ≤ 1 then .closed else .mfaPending u (n - 1))
 
 /-- `POST /auth/logout` (in any authenticated state, `.consume`): consumes the session token
 and transitions to `.closed`. -/
-abbrev logoutEp : Endpoint SessionState :=
-  "logout" :> PostNoContent Unit authedGuard
-    |>.consume fun _ _ ↦ .closed
+abbrev logoutEp : ApiSpec SessionState :=
+  ApiSpec.guard authedPreview (.ep <|
+    "logout" :> Post (NoContent)
+      |>.consume fun _ _ ↦ .closed)
 
 /-- Named authentication and session-termination route group. -/
 structure AuthRoutes where
   /-- `POST /auth/login`. -/
-  login : Endpoint SessionState := loginEp
+  login : ApiSpec SessionState := loginEp
   /-- `POST /auth/mfa`. -/
-  mfa : Endpoint SessionState := mfaEp
+  mfa : ApiSpec SessionState := mfaEp
   /-- `POST /auth/logout`. -/
-  logout : Endpoint SessionState := logoutEp
+  logout : ApiSpec SessionState := logoutEp
   deriving ApiGroup
 
 /-! ## Vault entries CRUD sub-API (`/vault/entries/*`) -/
@@ -96,29 +99,26 @@ structure AuthRoutes where
 /-- `GET /vault/entries` (in `.active uid`, `.borrow`): lists entries statically proven to
 belong to `uid`. -/
 abbrev listEntriesEp : Endpoint String :=
-  GetDep (StateGuard.id String) OwnedEntries
+  Get OwnedEntries
 
 /-- `POST /vault/entries` (in `.active uid`, `.borrow`): creates a vault entry proven to
 belong to `uid`. -/
 abbrev createEntryEp : Endpoint String :=
-  ReqBody CreateEntryReq :>
-    PostCreatedDep (StateGuard.id String) (fun uid ↦ Except VaultError (OwnedEntry uid))
+  Body CreateEntryReq :> Post (Created (fun uid ↦ Except VaultError (OwnedEntry uid)))
 
 /-- `GET /vault/entries/:id` (in `.active uid`, `.borrow`): reads a single vault entry proven
 to belong to `uid`. -/
 abbrev getEntryEp : Endpoint String :=
-  Capture "id" Nat :>
-    GetDep (StateGuard.id String) (fun uid ↦ Except VaultError (OwnedEntry uid))
+  Capture "id" Nat :> Get (fun uid ↦ Except VaultError (OwnedEntry uid))
 
 /-- `PUT /vault/entries/:id` (in `.active uid`, `.borrow`): updates a vault entry with
 optimistic concurrency, returning the updated entry proven to belong to `uid`. -/
 abbrev updateEntryEp : Endpoint String :=
-  Capture "id" Nat :> ReqBody UpdateEntryReq :>
-    PutDep (StateGuard.id String) (fun uid ↦ Except VaultError (OwnedEntry uid))
+  Capture "id" Nat :> Body UpdateEntryReq :> Put (fun uid ↦ Except VaultError (OwnedEntry uid))
 
 /-- `DELETE /vault/entries/:id` (in `.active uid`, `.borrow`): deletes an owned entry. -/
 abbrev deleteEntryEp : Endpoint String :=
-  Capture "id" Nat :> DeleteNoContent (Except VaultError Unit) (StateGuard.id String)
+  Capture "id" Nat :> Delete (NoContent (Except VaultError Unit))
 
 /-- Named vault-entry CRUD route group written directly over the authenticated `userId`. -/
 structure EntriesRoutes where
@@ -137,39 +137,43 @@ structure EntriesRoutes where
 /-! ## Vault lifecycle sub-API (`/vault/{lock,unlock,step-up,export}`) -/
 
 /-- `POST /vault/lock` (in `.active uid`, `.consume`): locks the vault session. -/
-abbrev lockEp : Endpoint SessionState :=
-  "lock" :> PostNoContent Unit SessionState.activeGuard
-    |>.consume fun uid _ ↦ .locked uid
+abbrev lockEp : ApiSpec SessionState :=
+  ApiSpec.guard SessionState.activePreview (.ep <|
+    "lock" :> Post (NoContent)
+      |>.consume fun uid _ ↦ .locked uid)
 
 /-- `POST /vault/unlock` (in `.locked uid`, `.consume`): re-verifies master password and
 returns to `.active uid` on success (staying `.locked uid` on `VaultError`). -/
-abbrev unlockEp : Endpoint SessionState :=
-  "unlock" :> ReqBody UnlockReq :> PostNoContent (Except VaultError Unit) SessionState.lockedGuard
-    |>.consumeOnOk fun uid _ ↦ .active uid
+abbrev unlockEp : ApiSpec SessionState :=
+  ApiSpec.guardStay SessionState.lockedPreview (.ep <|
+    "unlock" :> Body UnlockReq :> Post (NoContent (Except VaultError Unit))
+      |>.consumeOnOk? fun uid _ ↦ .active uid)
 
 /-- `POST /vault/step-up` (in `.active uid`, `.consume`): re-verifies master password and
 mints a single-use `.stepUp uid` token authorized for `/vault/export`. -/
-abbrev stepUpEp : Endpoint SessionState :=
-  "step-up" :> ReqBody UnlockReq :> PostNoContent (Except VaultError Unit) SessionState.activeGuard
-    |>.consumeOnOk fun uid _ ↦ .stepUp uid
+abbrev stepUpEp : ApiSpec SessionState :=
+  ApiSpec.guardStay SessionState.activePreview (.ep <|
+    "step-up" :> Body UnlockReq :> Post (NoContent (Except VaultError Unit))
+      |>.consumeOnOk? fun uid _ ↦ .stepUp uid)
 
 /-- `POST /vault/export` (in `.stepUp uid`, `.consume`): exports the entire vault proven to
 belong to `uid`, consuming the single-use `.stepUp uid` token and stepping back down to
 `.active uid`. -/
-abbrev exportVaultEp : Endpoint SessionState :=
-  "export" :> PostDep SessionState.stepUpGuard OwnedExport
-    |>.consume fun uid _ ↦ .active uid
+abbrev exportVaultEp : ApiSpec SessionState :=
+  ApiSpec.guard SessionState.stepUpPreview (.ep <|
+    "export" :> Post OwnedExport
+      |>.consume fun uid _ ↦ .active uid)
 
 /-- Named session lock/unlock and step-up export route group. -/
 structure VaultLifecycleRoutes where
   /-- `POST /vault/lock`. -/
-  lock : Endpoint SessionState := lockEp
+  lock : ApiSpec SessionState := lockEp
   /-- `POST /vault/unlock`. -/
-  unlock : Endpoint SessionState := unlockEp
+  unlock : ApiSpec SessionState := unlockEp
   /-- `POST /vault/step-up`. -/
-  stepUp : Endpoint SessionState := stepUpEp
+  stepUp : ApiSpec SessionState := stepUpEp
   /-- `POST /vault/export`. -/
-  exportVault : Endpoint SessionState := exportVaultEp
+  exportVault : ApiSpec SessionState := exportVaultEp
   deriving ApiGroup
 
 /-! ## Complete stateful vault API -/
@@ -179,8 +183,8 @@ structure VaultRoutes where
   /-- Authentication endpoints mounted under `/auth`. -/
   auth : PrefixedPath AuthRoutes := ⟨["auth"], {}⟩
   /-- Vault CRUD endpoints scoped to `.active uid` and mounted under `/vault/entries`. -/
-  entries : PrefixedPath (Focused String String SessionState SessionState EntriesRoutes) :=
-    ⟨["vault", "entries"], Focused.guardBorrow SessionState.activeGuard {}⟩
+  entries : PrefixedPath (FocusedBorrow String SessionState EntriesRoutes) :=
+    ⟨["vault", "entries"], ⟨SessionState.activePreview, {}⟩⟩
   /-- Session lock/unlock and step-up export endpoints mounted under `/vault`. -/
   lifecycle : PrefixedPath VaultLifecycleRoutes := ⟨["vault"], {}⟩
   deriving ApiGroup

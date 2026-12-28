@@ -14,9 +14,8 @@ Instantiates the core `PolyFunServer` theorems on the concrete `publicApi`, `vau
 * `publicApi_lawful` & `publicApi_wf`: lossless public request/response routing & decoding.
 * `publicApi_vaultApi_disjoint`: static guarantee that public and authenticated routes never
   collide on `(method, pathPattern)`.
-* `vaultApi_borrowStays`, `vaultApi_lawful`, `vaultApi_wf`: every `.borrow` endpoint preserves
-  session state, every codec (including ownership-refined responses) is lawful, and routes are
-  well-formed in every `SessionState`.
+* `vaultApi_lawful`, `vaultApi_wf`: every codec (including ownership-refined responses) is lawful
+  and routes are well-formed in every `SessionState`.
 * `vaultCodec_lawful`: `ProtocolCodec.Lawful` for the compiled HTTP session protocol.
 * `vault_atMostOneAppCall`: compiled session middleware executes at most one vault handler per
   HTTP request.
@@ -58,11 +57,6 @@ theorem publicApi_wf : publicApi.WellFormedAt PUnit.unit = true := by
 theorem publicApi_vaultApi_disjoint : publicApi.DisjointWith vaultApi = true := by
   decide
 
-/-- Every `.borrow` endpoint in `vaultApi` preserves the session state. -/
-theorem vaultApi_borrowStays : vaultApi.BorrowStays := by
-  dsimp only [vaultApi, vaultRoutes]
-  api_borrow_stays
-
 /-- Lawfulness of all request, response, and ownership-refined codecs in `vaultApi`. -/
 theorem vaultApi_lawful : vaultApi.Lawful := by
   dsimp only [vaultApi, vaultRoutes]
@@ -74,15 +68,15 @@ theorem vaultApi_wf (s : SessionState) : vaultApi.WellFormedAt s = true :=
 
 /-- Compiled `Protocol SessionState` for the password manager. -/
 abbrev vaultProto : Protocol SessionState :=
-  vaultApi.toProtocol .unauth vaultApi_borrowStays
+  vaultApi.toProtocol .unauth
 
 /-- Lawful HTTP `ProtocolCodec` for `vaultProto`. -/
 abbrev vaultCodec :
     ProtocolCodec vaultProto (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
-  vaultApi.toProtocolCodec .unauth vaultApi_borrowStays
+  vaultApi.toProtocolCodec .unauth
 
 instance : vaultCodec.Lawful :=
-  vaultApi.toProtocolCodec_lawful .unauth vaultApi_borrowStays vaultApi_lawful
+  vaultApi.toProtocolCodec_lawful .unauth (hl := vaultApi_lawful)
 
 /-! ## Security and resource-bound instantiations -/
 

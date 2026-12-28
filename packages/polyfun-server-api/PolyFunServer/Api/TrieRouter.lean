@@ -1,171 +1,503 @@
 module
 
-public import PolyFunServer.Api.Middleware
-public import PolyFunServer.Api.Soundness.Middleware
+public import Std.Data.HashMap.Lemmas
+public import PolyFunServer.Api.Soundness.Route
 
 /-!
-# Compiled prefix-trie HTTP router
+# Compiled `Type 0` prefix-trie HTTP router (`RouteTrie`)
 
-Compiles an `ApiSpec S_in S_out` into a state-independent prefix trie (`RouteTrie`)
-keyed by static path segments, dynamic `.capture` segments, and trailing `.captureAll`
-wildcards. Avoids scanning disjoint path subtrees on every request while preserving
-exact routing semantics:
-
-* `RouteTrie.mem_lookup_ofList`: trie lookup returns exactly the entries whose static
-  `PathPattern` matches `req.path`.
-* `RouteTrie.matchRequestAt_compile_ok_iff`: under `api.WellFormedAt s = true`,
-  trie matching accepts the exact same typed requests as `ApiSpec.matchRequestAt`.
-* `RouteTrie.matchRequestAt_compile_notFound_iff`,
-  `RouteTrie.matchRequestAt_compile_badRequest_iff`, and
-  `RouteTrie.matchRequestAt_compile_methodNotAllowed_iff`: trie and linear matching agree
-  unconditionally on `404` status, `400` status, and the `405` allowed-method set.
-  Note: when `api` is non-well-formed, candidate ordering (`literals` before `capture`
-  before `catchAll`) can change which overlapping route's `.ok` or `.badRequest` detail
-  wins; for `405`, the order of methods in `Allow` may differ from declaration order.
-* `RouteTrie.matchRequestAt_compile_encodeRequestAt`: round-trip matching theorem.
-* `httpServerFast` / `httpServerFastExcept`: drop-in `Middleware` replacements for
-  `httpServer` / `httpServerExcept` compiling the trie once per API, with
-  `WithinCharge` and end-to-end client-server round-trip theorems.
+Compiles any `ApiSpec S_in S_out` into an array of state-independent `CompiledRoute`s indexed by
+a flat `Type 0` prefix trie (`FlatTrie`: `Array TrieNode` with O(1) `Std.HashMap String Nat`
+literal edges). Proves exact equivalence to `ApiSpec.matchRequestAt` via a single monoid
+homomorphism over `MatchResult.foldOrElse` and a Kripke invariant for `PathTrie.freeze`.
 -/
 
 @[expose] public section
 
 namespace PolyFunServer.Api
 
-universe v
+open PolyFunServer.Core
 
-open PFunctor PolyFunServer.Core
+/-! ## Compiled route entries -/
 
-/-! ## State-independent compiled route entries -/
-
-/-- A leaf endpoint paired with its state-independent embedding into `api`'s request sum. -/
+/-- A mounted endpoint paired with its embedding into `api`'s request type. -/
 structure CompiledRoute {S_in S_out : Type} (api : ApiSpec S_in S_out) : Type 1 where
-  /-- Leaf endpoint specification. -/
-  ep : Endpoint S_in S_out
-  /-- Embedding of this endpoint's request into `api.toTransitionSpec.Req s`. -/
-  inject : ∀ s : S_in, ep.toTransitionSpec.Req s → api.toTransitionSpec.Req s
+  /-- Underlying mounted endpoint (carrying accumulated literal prefix and optic). -/
+  mounted : MountedEndpoint S_in S_out
+  /-- Embedding matching `mounted` directly into `api.toTransitionSpec.Req s`. -/
+  matchAt : ∀ s : S_in, HttpRequest HttpBody → MatchResult (api.toTransitionSpec.Req s)
 
 namespace CompiledRoute
-
-/-- Post-compose a route's injection with an embedding into a larger `ApiSpec`. -/
-def mapInject {S_in S_out : Type} {a b : ApiSpec S_in S_out}
-    (f : ∀ s : S_in, a.toTransitionSpec.Req s → b.toTransitionSpec.Req s)
-    (r : CompiledRoute a) : CompiledRoute b where
-  ep := r.ep
-  inject s req := f s (r.inject s req)
 
 /-- Static path pattern of a compiled route. -/
 def pathPattern {S_in S_out : Type} {api : ApiSpec S_in S_out}
     (r : CompiledRoute api) : List PathSeg :=
-  RequestSpec.pathPattern r.ep.parts
+  RequestSpec.pathPattern r.mounted.parts
 
-/-- Match and decode `req` against a single compiled route at state `s`. -/
-def matchAt {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    (r : CompiledRoute api) (s : S_in) (req : HttpRequest HttpBody) :
-    MatchResult (api.toTransitionSpec.Req s) :=
-  (r.ep.matchRequestAt s req).map (r.inject s)
+/-- Post-compose a route's matcher with a request injection. -/
+def mapMatch {S_in S_out : Type} {a b : ApiSpec S_in S_out}
+    (f : ∀ s, a.toTransitionSpec.Req s → b.toTransitionSpec.Req s)
+    (r : CompiledRoute a) : CompiledRoute b where
+  mounted := r.mounted
+  matchAt s req := (r.matchAt s req).map (f s)
+
+/-- Prepend literal prefix segments onto a compiled route. -/
+def prependPrefix {S_in S_out : Type} {inner : ApiSpec S_in S_out}
+    (segs : List String) (r : CompiledRoute inner) :
+    CompiledRoute (ApiSpec.prefixPath segs inner) where
+  mounted := r.mounted.mountPrefix segs
+  matchAt s req :=
+    match stripPathPrefix? segs req.path with
+    | none => .notFound
+    | some tail => r.matchAt s { req with path := tail }
+
+/-- Focus a compiled route through `(preview, update)`. -/
+def focusRoute {S_in S_out P Q : Type} {inner : ApiSpec S_in S_out}
+    {target : ApiSpec P Q} (preview : P → Option S_in) (update : P → S_out → Q)
+    (embed : ∀ s s', preview s = some s' →
+      inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s)
+    (r : CompiledRoute inner) : CompiledRoute target where
+  mounted := r.mounted.mountFocus preview update
+  matchAt s req :=
+    match hp : preview s with
+    | none => .notFound
+    | some s' => (r.matchAt s' req).map (embed s s' hp)
 
 end CompiledRoute
 
 namespace ApiSpec
 
-/-- Flatten an `ApiSpec` into its list of state-independent compiled routes. -/
+/-- Flatten an `ApiSpec` into its list of compiled routes in declaration order. -/
 def compiledRoutes {S_in S_out : Type} :
     (api : ApiSpec S_in S_out) → List (CompiledRoute api)
   | .empty => []
-  | .endpoint ep => [⟨ep, fun _ r ↦ r⟩]
+  | .ep e => [⟨⟨S_in, S_out, StateOptic.id, [], e⟩, fun _ req ↦ e.matchRequestAt req⟩]
   | .alt l r =>
-    l.compiledRoutes.map (CompiledRoute.mapInject fun _ ↦ Sum.inl) ++
-    r.compiledRoutes.map (CompiledRoute.mapInject fun _ ↦ Sum.inr)
+    l.compiledRoutes.map (CompiledRoute.mapMatch fun _ ↦ Sum.inl) ++
+    r.compiledRoutes.map (CompiledRoute.mapMatch fun _ ↦ Sum.inr)
+  | .prefixPath segs inner => inner.compiledRoutes.map (CompiledRoute.prependPrefix segs)
+  | .focusOptic p u _ inner =>
+    inner.compiledRoutes.map (CompiledRoute.focusRoute p u fun _ _ hp r ↦ ⟨⟨_, hp⟩, r⟩)
+  | .focus p u inner =>
+    inner.compiledRoutes.map (CompiledRoute.focusRoute p u fun _ _ hp r ↦ ⟨⟨_, hp⟩, r⟩)
 
 /-- Flattening `api.compiledRoutes` recovers `api.endpoints` in declaration order. -/
-@[simp]
-theorem map_ep_compiledRoutes {S_in S_out : Type} :
+@[simp] theorem map_mounted_compiledRoutes {S_in S_out : Type} :
     ∀ (api : ApiSpec S_in S_out),
-      api.compiledRoutes.map (·.ep) = api.endpoints
+      api.compiledRoutes.map (·.mounted) = api.endpoints
   | .empty => rfl
-  | .endpoint _ => rfl
+  | .ep _ => rfl
   | .alt l r => by
     simp only [compiledRoutes, endpoints, List.map_append, List.map_map]
-    rw [← map_ep_compiledRoutes l, ← map_ep_compiledRoutes r]
+    rw [← map_mounted_compiledRoutes l, ← map_mounted_compiledRoutes r]
     rfl
+  | .prefixPath segs inner => by
+    simp only [compiledRoutes, endpoints, List.map_map]
+    rw [← map_mounted_compiledRoutes inner]; simp [Function.comp_def, CompiledRoute.prependPrefix]
+  | .focusOptic p u _ inner => by
+    simp only [compiledRoutes, endpoints, List.map_map]
+    rw [← map_mounted_compiledRoutes inner]; simp [Function.comp_def, CompiledRoute.focusRoute]
+  | .focus p u inner => by
+    simp only [compiledRoutes, endpoints, List.map_map]
+    rw [← map_mounted_compiledRoutes inner]; simp [Function.comp_def, CompiledRoute.focusRoute]
 
 end ApiSpec
 
-/-! ## Prefix trie data structure -/
+/-! ## `Type 0` staging trie (`PathTrie`) frozen into `Array` + `Std.HashMap` (`FlatTrie`) -/
 
-/-- Prefix-trie node over static `PathSeg` patterns.
-At each segment, literal children are checked before single-segment captures, followed by
-any trailing `.captureAll` routes rooted at this node. -/
-inductive RouteTrie (α : Type 1) : Type 1 where
-  /-- Node storing exact-end entries, catch-all entries, an optional capture child, and
-  literal-segment children. -/
-  | node (exact : List α) (catchAll : List α) (capture : Option (RouteTrie α))
-      (literals : List (String × RouteTrie α)) : RouteTrie α
+/-- Pure `Type 0` staging trie over `Nat` route indices. -/
+inductive PathTrie : Type where
+  /-- Node holding exact-end indices, catch-all indices, capture child, and literal edges. -/
+  | node (exact : List Nat) (catchAll : List Nat) (capture : Option PathTrie)
+      (literals : List (String × PathTrie)) : PathTrie
 
-namespace RouteTrie
+namespace PathTrie
 
-/-- Empty prefix trie. -/
-def empty {α : Type 1} : RouteTrie α :=
-  .node [] [] none []
+/-- Empty staging trie. -/
+def empty : PathTrie := .node [] [] none []
 
-/-- Update or create the child trie associated with literal segment `seg`. -/
-def updateLiteral {α : Type 1} (seg : String) (f : RouteTrie α → RouteTrie α) :
-    List (String × RouteTrie α) → List (String × RouteTrie α)
+/-- Update or insert the child trie for literal segment `seg`. -/
+def updateLiteral (seg : String) (f : PathTrie → PathTrie) :
+    List (String × PathTrie) → List (String × PathTrie)
   | [] => [(seg, f empty)]
   | (k, child) :: rest =>
     if k == seg then (k, f child) :: rest
     else (k, child) :: updateLiteral seg f rest
 
-/-- Insert `entry` under static path pattern `pat`.
-Non-terminal `.captureAll` patterns are ignored because `PathPattern.matchesPath` rejects them. -/
-def insert {α : Type 1} (entry : α) : List PathSeg → RouteTrie α → RouteTrie α
-  | [], .node ex ca cap lits => .node (entry :: ex) ca cap lits
-  | [.captureAll _], .node ex ca cap lits => .node ex (entry :: ca) cap lits
+/-- Insert route index `idx` under static path pattern `pat`. -/
+def insert (idx : Nat) : List PathSeg → PathTrie → PathTrie
+  | [], .node ex ca cap lits => .node (idx :: ex) ca cap lits
+  | [.captureAll _], .node ex ca cap lits => .node ex (idx :: ca) cap lits
   | .captureAll _ :: _ :: _, t => t
   | .capture _ :: rest, .node ex ca cap lits =>
-    let child := insert entry rest (cap.getD empty)
-    .node ex ca (some child) lits
+    .node ex ca (some (insert idx rest (cap.getD empty))) lits
   | .lit seg :: rest, .node ex ca cap lits =>
-    .node ex ca cap (updateLiteral seg (insert entry rest) lits)
+    .node ex ca cap (updateLiteral seg (insert idx rest) lits)
 
-/-- Lookup the child trie for literal segment `seg`. -/
-def findLiteral {α : Type 1} (seg : String) :
-    List (String × RouteTrie α) → Option (RouteTrie α)
-  | [] => none
-  | (k, child) :: rest => if k == seg then some child else findLiteral seg rest
-
-/-- Concatenate two lists without allocating when either side is empty. -/
-@[inline] def appendFast {α : Type 1} (xs ys : List α) : List α :=
-  match xs, ys with
-  | [], _ => ys
-  | _, [] => xs
-  | _, _ => xs ++ ys
-
-@[simp]
-private theorem appendFast_eq {α : Type 1} (xs ys : List α) : appendFast xs ys = xs ++ ys := by
-  cases xs <;> cases ys <;> simp [appendFast]
-
-/-- Collect all entries whose static path pattern matches `segs`. -/
-def lookup {α : Type 1} : RouteTrie α → List String → List α
-  | .node ex ca _ _, [] => appendFast ex ca
+/-- Collect candidate route indices matching `segs`. -/
+def lookup : PathTrie → List String → List Nat
+  | .node ex ca _ _, [] => ex ++ ca
   | .node _ ca cap lits, seg :: rest =>
-    let fromLit := match findLiteral seg lits with | some c => c.lookup rest | none => []
+    let fromLit := match lits.find? (·.1 == seg) with | some (_, c) => c.lookup rest | none => []
     let fromCap := match cap with | some c => c.lookup rest | none => []
-    appendFast (appendFast fromLit fromCap) ca
+    fromLit ++ fromCap ++ ca
 
-/-- Build a prefix trie from a list of entries using `patOf` to extract each path pattern. -/
-def ofList {α : Type 1} (patOf : α → List PathSeg) (entries : List α) : RouteTrie α :=
-  entries.foldr (fun e acc ↦ insert e (patOf e) acc) empty
+/-- Looking up any path in the empty `PathTrie` returns `[]`. -/
+@[simp] theorem lookup_empty (segs : List String) : empty.lookup segs = [] := by
+  cases segs <;> rfl
 
-/-- Compile an `ApiSpec` into a state-independent prefix trie. -/
-def compile {S_in S_out : Type} (api : ApiSpec S_in S_out) :
-    RouteTrie (CompiledRoute api) :=
-  ofList CompiledRoute.pathPattern api.compiledRoutes
+/-- Build a staging trie from indexed path patterns. -/
+def ofList (pats : List (List PathSeg)) : PathTrie :=
+  go 0 pats
+where
+  /-- Insert `pats` starting at route index `i`. -/
+  go (i : Nat) : List (List PathSeg) → PathTrie
+    | [] => empty
+    | pat :: rest => insert i pat (go (i + 1) rest)
 
-/-- Fold `MatchResult.orElse` over candidate compiled routes, short-circuiting immediately
-on `.ok` so remaining candidates are not decoded. (A `.badRequest` must still check remaining
-candidates in case a later overlapping route returns `.ok`.) -/
+private theorem find_updateLiteral_eq (seg : String) (f : PathTrie → PathTrie) :
+    ∀ (lits : List (String × PathTrie)),
+      (updateLiteral seg f lits).find? (·.1 == seg) =
+        some (seg, f (((lits.find? (·.1 == seg)).map Prod.snd).getD empty))
+  | [] => by simp [updateLiteral]
+  | (k, c) :: rest => by
+    unfold updateLiteral
+    by_cases hk : (k == seg) = true
+    · have hkeq : k = seg := eq_of_beq hk
+      simp [hkeq]
+    · simp [hk, find_updateLiteral_eq seg f rest]
+
+private theorem find_updateLiteral_ne {seg target : String} (hne : seg ≠ target)
+    (f : PathTrie → PathTrie) :
+    ∀ (lits : List (String × PathTrie)),
+      (updateLiteral seg f lits).find? (·.1 == target) = lits.find? (·.1 == target)
+  | [] => by simp [updateLiteral, beq_false_of_ne hne]
+  | (k, c) :: rest => by
+    unfold updateLiteral
+    by_cases hk : (k == seg) = true
+    · have hkt : (k == target) = false := beq_false_of_ne (eq_of_beq hk ▸ hne)
+      simp [hk, hkt]
+    · by_cases hkt : (k == target) = true <;> simp [hk, hkt, find_updateLiteral_ne hne f rest]
+
+/-- Lookup after `PathTrie.insert` matches `idx` iff `pat` matches `segs`, plus prior entries. -/
+theorem mem_lookup_insert (idx : Nat) :
+    ∀ (pat : List PathSeg) (t : PathTrie) (segs : List String) (x : Nat),
+      x ∈ (insert idx pat t).lookup segs ↔
+        (x = idx ∧ PathPattern.matchesPath pat segs = true) ∨ x ∈ t.lookup segs
+  | [], .node _ _ _ _, [], _
+  | [], .node _ _ _ _, _ :: _, _ => by
+    simp [insert, lookup, PathPattern.matchesPath]
+  | [.captureAll _], .node _ _ _ _, [], _
+  | [.captureAll _], .node _ _ _ _, _ :: _, _ => by
+    simp [insert, lookup, PathPattern.matchesPath]; tauto
+  | .captureAll _ :: _ :: _, _, _, _ => by simp [insert, PathPattern.matchesPath]
+  | .capture _ :: _, .node _ _ _ _, [], _ => by simp [insert, lookup, PathPattern.matchesPath]
+  | .capture _ :: prest, .node _ _ cap _, _ :: rest, x => by
+    simp only [insert, lookup, PathPattern.matchesPath, List.mem_append]
+    cases cap with
+    | none =>
+      rw [Option.getD_none, mem_lookup_insert idx prest empty rest x]
+      simp only [lookup_empty, List.not_mem_nil, or_false]
+      tauto
+    | some c => simp [mem_lookup_insert idx prest c rest x]; tauto
+  | .lit _ :: _, .node _ _ _ _, [], _ => by simp [insert, lookup, PathPattern.matchesPath]
+  | .lit s :: prest, .node _ _ _ lits, seg :: rest, x => by
+    simp only [insert, lookup, PathPattern.matchesPath, Bool.and_eq_true, beq_iff_eq,
+      List.mem_append]
+    by_cases hs : s = seg
+    · subst hs
+      rw [find_updateLiteral_eq s (insert idx prest) lits]
+      cases hf : lits.find? (·.1 == s) with
+      | none =>
+        rw [Option.map_none, Option.getD_none, mem_lookup_insert idx prest empty rest x]
+        simp only [lookup_empty, List.not_mem_nil]
+        tauto
+      | some p => simp [mem_lookup_insert idx prest p.2 rest x]; tauto
+    · rw [find_updateLiteral_ne hs (insert idx prest) lits]
+      simp [hs]
+
+/-- Membership characterization for `PathTrie.ofList.go`. -/
+theorem mem_lookup_ofList_go (start : Nat) (pats : List (List PathSeg))
+    (segs : List String) (x : Nat) :
+    x ∈ (ofList.go start pats).lookup segs ↔
+      ∃ (j : Nat) (hj : j < pats.length),
+        x = start + j ∧ PathPattern.matchesPath pats[j] segs = true := by
+  induction pats generalizing start with
+  | nil => simp [ofList.go, lookup_empty]
+  | cons pat rest ih =>
+    rw [ofList.go, mem_lookup_insert, ih (start + 1)]
+    constructor
+    · rintro (⟨rfl, hm⟩ | ⟨j, hj, rfl, hm⟩)
+      · exact ⟨0, Nat.zero_lt_succ _, by omega, hm⟩
+      · exact ⟨j + 1, Nat.succ_lt_succ hj, by omega, hm⟩
+    · rintro ⟨j, hj, rfl, hm⟩
+      cases j with
+      | zero => exact Or.inl ⟨by omega, hm⟩
+      | succ k => exact Or.inr ⟨k, Nat.lt_of_succ_lt_succ hj, by omega, hm⟩
+
+end PathTrie
+
+/-- Flat `Type 0` trie node with O(1) `Std.HashMap String Nat` literal edges. -/
+structure TrieNode : Type where
+  /-- Indices of exact-end routes. -/
+  exact : List Nat := []
+  /-- Indices of trailing `.captureAll` routes rooted here. -/
+  catchAll : List Nat := []
+  /-- Optional child node index for single-segment `.capture`. -/
+  capture : Option Nat := none
+  /-- Hash-indexed child nodes for literal path segments. -/
+  literals : Std.HashMap String Nat := {}
+
+/-- Frozen array-backed prefix trie with O(1) per-segment literal dispatch. -/
+structure FlatTrie : Type where
+  /-- Arena of trie nodes. -/
+  nodes : Array TrieNode
+  /-- Root node index inside `nodes`. -/
+  root : Nat := 0
+
+namespace FlatTrie
+
+/-- Look up candidate route indices starting at `nodeId`. Recurses strictly on `segs`. -/
+def lookupAt (nodes : Array TrieNode) (nodeId : Nat) : List String → List Nat
+  | [] =>
+    match nodes[nodeId]? with
+    | some n => n.exact ++ n.catchAll
+    | none => []
+  | seg :: rest =>
+    match nodes[nodeId]? with
+    | none => []
+    | some n =>
+      let fromLit := match n.literals[seg]? with | some c => lookupAt nodes c rest | none => []
+      let fromCap := match n.capture with | some c => lookupAt nodes c rest | none => []
+      fromLit ++ fromCap ++ n.catchAll
+
+/-- Look up candidate route indices from the root of `ft`. -/
+def lookup (ft : FlatTrie) (segs : List String) : List Nat :=
+  lookupAt ft.nodes ft.root segs
+
+/-- Monotonic arena extension: pushing new nodes preserves every prior index. -/
+def ArrayExtends (a b : Array TrieNode) : Prop :=
+  a.size ≤ b.size ∧ ∀ i, i < a.size → b[i]? = a[i]?
+
+private theorem ArrayExtends.refl (a : Array TrieNode) : ArrayExtends a a :=
+  ⟨Nat.le_refl _, fun _ _ ↦ rfl⟩
+
+private theorem ArrayExtends.trans {a b c : Array TrieNode}
+    (h1 : ArrayExtends a b) (h2 : ArrayExtends b c) : ArrayExtends a c :=
+  ⟨Nat.le_trans h1.1 h2.1, fun i hi ↦ (h2.2 i (Nat.lt_of_lt_of_le hi h1.1)).trans (h1.2 i hi)⟩
+
+private theorem ArrayExtends.push (a : Array TrieNode) (n : TrieNode) :
+    ArrayExtends a (a.push n) :=
+  ⟨by simp [Array.size_push], fun _ hi ↦
+    (Array.getElem?_push_lt hi).trans (Array.getElem?_eq_getElem hi).symm⟩
+
+/-- Child trie found in a literal edge list has strictly smaller `sizeOf`. -/
+theorem sizeOf_snd_lt_of_find? {lits : List (String × PathTrie)} {seg : String}
+    {p : String × PathTrie} (h : lits.find? (·.1 == seg) = some p) :
+    sizeOf p.2 < sizeOf lits := by
+  have hmem := List.mem_of_find?_eq_some h
+  have hlt := List.sizeOf_lt_of_mem hmem
+  cases p; simp only [Prod.mk.sizeOf_spec] at hlt ⊢; omega
+
+/-- Kripke semantic representation predicate relating `nodes[id]` to a `PathTrie`. -/
+def TreeIn (nodes : Array TrieNode) (id : Nat) : PathTrie → Prop
+  | .node ex ca cap lits =>
+    id < nodes.size ∧
+    ∃ n, nodes[id]? = some n ∧ n.exact = ex ∧ n.catchAll = ca ∧
+      (match cap, n.capture with
+       | none, none => True
+       | some ct, some cid => TreeIn nodes cid ct
+       | _, _ => False) ∧
+      (∀ seg,
+        (lits.find? (·.1 == seg) = none ↔ n.literals[seg]? = none) ∧
+        ∀ p lid (h : lits.find? (·.1 == seg) = some p),
+          n.literals[seg]? = some lid →
+          have _ : sizeOf p.2 < sizeOf lits := sizeOf_snd_lt_of_find? h
+          TreeIn nodes lid p.2)
+termination_by t => sizeOf t
+decreasing_by
+  · simp_wf; omega
+  · simp_wf; omega
+
+private theorem TreeIn.mono {a b : Array TrieNode} (hab : ArrayExtends a b) :
+    ∀ {id : Nat} {t : PathTrie}, TreeIn a id t → TreeIn b id t
+  | id, .node _ _ cap lits, h => by
+    unfold TreeIn at h ⊢
+    rcases h with ⟨hlt, ⟨ex', ca', ncap, nlits⟩, hn, hex, hca, hcap, hlit⟩
+    dsimp only at hcap hlit
+    refine ⟨Nat.lt_of_lt_of_le hlt hab.1, ⟨ex', ca', ncap, nlits⟩,
+      (hab.2 id hlt).trans hn, hex, hca, ?_, fun seg ↦ ?_⟩
+    · cases hce : cap with
+      | none =>
+        rw [hce] at hcap
+        cases ncap <;> trivial
+      | some ct =>
+        rw [hce] at hcap
+        have _ : sizeOf ct < sizeOf cap := by rw [hce]; simp
+        cases ncap with
+        | none => cases hcap
+        | some cid => exact TreeIn.mono hab hcap
+    · refine ⟨(hlit seg).1, fun p lid hf hm ↦ ?_⟩
+      have _ : sizeOf p.2 < sizeOf lits := sizeOf_snd_lt_of_find? hf
+      exact TreeIn.mono hab ((hlit seg).2 p lid hf hm)
+termination_by _ t => sizeOf t
+decreasing_by
+  · simp_wf; omega
+  · simp_wf; omega
+
+/-- Arena lookup matches staging `PathTrie.lookup` whenever `TreeIn` holds. -/
+theorem lookupAt_of_TreeIn (nodes : Array TrieNode) :
+    ∀ (segs : List String) {id : Nat} {t : PathTrie},
+      TreeIn nodes id t → lookupAt nodes id segs = t.lookup segs
+  | [], _, .node _ _ _ _, h => by
+    unfold TreeIn at h
+    rcases h with ⟨_, _, hn, hex, hca, _, _⟩
+    simp [lookupAt, PathTrie.lookup, hn, hex, hca]
+  | seg :: rest, _, .node _ _ cap lits, h => by
+    unfold TreeIn at h
+    rcases h with ⟨_, ⟨ex', ca', ncap, nlits⟩, hn, _, hca, hcap, hlit⟩
+    dsimp only at hca hcap hlit
+    have hL : (match nlits[seg]? with | some c => lookupAt nodes c rest | none => []) =
+        (match lits.find? (·.1 == seg) with | some (_, c) => c.lookup rest | none => []) := by
+      obtain ⟨hnone, hsome⟩ := hlit seg
+      cases hf : lits.find? (·.1 == seg) with
+      | none => simp [hnone.mp hf]
+      | some p =>
+        cases hm : nlits[seg]? with
+        | none => exact absurd (hnone.mpr hm) (by simp [hf])
+        | some lid => exact lookupAt_of_TreeIn nodes rest (hsome p lid hf hm)
+    cases cap with
+    | none =>
+      cases ncap with
+      | none => simp [lookupAt, PathTrie.lookup, hn, hca, hL]
+      | some _ => cases hcap
+    | some ct =>
+      cases ncap with
+      | none => cases hcap
+      | some cid =>
+        have hC := lookupAt_of_TreeIn nodes rest hcap
+        simp [lookupAt, PathTrie.lookup, hn, hca, hL, hC]
+
+/-- Freeze a `PathTrie` into a flat `Array TrieNode` arena with `Std.HashMap` literal edges. -/
+def freezeAux : PathTrie → Array TrieNode → Nat × Array TrieNode
+  | .node ex ca cap lits, acc =>
+    let (cap?, acc1) := match cap with
+      | none => (none, acc)
+      | some c => let (cid, acc') := freezeAux c acc; (some cid, acc')
+    let (litMap, acc2) := freezeLits lits acc1
+    (acc2.size, acc2.push { exact := ex, catchAll := ca, capture := cap?, literals := litMap })
+where
+  /-- Freeze literal edge association list right-to-left so earlier duplicate keys win. -/
+  freezeLits : List (String × PathTrie) → Array TrieNode → Std.HashMap String Nat × Array TrieNode
+    | [], acc => ({}, acc)
+    | (k, c) :: rest, acc =>
+      let (mp1, acc1) := freezeLits rest acc
+      let (cid, acc2) := freezeAux c acc1
+      (mp1.insert k cid, acc2)
+
+/-- Freeze a `PathTrie` into a `FlatTrie`. -/
+def freeze (t : PathTrie) : FlatTrie :=
+  let (root, nodes) := freezeAux t #[]
+  { nodes, root }
+
+private theorem freezeNode_spec (ex ca : List Nat) (cap : Option PathTrie)
+    (lits : List (String × PathTrie)) (acc acc1 : Array TrieNode) (cap? : Option Nat)
+    (hExt1 : ArrayExtends acc acc1)
+    (hCap : match cap, cap? with
+      | none, none => True
+      | some ct, some cid => TreeIn acc1 cid ct
+      | _, _ => False)
+    (hExt2 : ArrayExtends acc1 (freezeAux.freezeLits lits acc1).2)
+    (hLits : ∀ seg,
+      (lits.find? (·.1 == seg) = none ↔ (freezeAux.freezeLits lits acc1).1[seg]? = none) ∧
+      ∀ p lid, lits.find? (·.1 == seg) = some p →
+        (freezeAux.freezeLits lits acc1).1[seg]? = some lid →
+        TreeIn (freezeAux.freezeLits lits acc1).2 lid p.2) :
+    let litRes := freezeAux.freezeLits lits acc1
+    let node : TrieNode :=
+      { exact := ex, catchAll := ca, capture := cap?, literals := litRes.1 }
+    ArrayExtends acc (litRes.2.push node) ∧
+    TreeIn (litRes.2.push node) litRes.2.size (.node ex ca cap lits) := by
+  dsimp only
+  have hPush := ArrayExtends.push (freezeAux.freezeLits lits acc1).2
+    { exact := ex, catchAll := ca, capture := cap?,
+      literals := (freezeAux.freezeLits lits acc1).1 }
+  refine ⟨(hExt1.trans hExt2).trans hPush, ?_⟩
+  unfold TreeIn
+  refine ⟨by simp [Array.size_push],
+    { exact := ex, catchAll := ca, capture := cap?,
+      literals := (freezeAux.freezeLits lits acc1).1 },
+    by simp, rfl, rfl, ?_, fun seg ↦ ?_⟩
+  · match cap, cap?, hCap with
+    | none, none, _ => trivial
+    | some _, some _, hc => exact TreeIn.mono (hExt2.trans hPush) hc
+  · exact ⟨(hLits seg).1, fun p lid hf hm ↦ TreeIn.mono hPush ((hLits seg).2 p lid hf hm)⟩
+
+mutual
+  private theorem freezeAux_spec :
+      ∀ (t : PathTrie) (acc : Array TrieNode),
+        ArrayExtends acc (freezeAux t acc).2 ∧
+        TreeIn (freezeAux t acc).2 (freezeAux t acc).1 t
+    | .node ex ca cap lits, acc => by
+      cases cap with
+      | none =>
+        dsimp only [freezeAux]
+        have ⟨hE2, hL⟩ := freezeLits_spec lits acc
+        exact freezeNode_spec ex ca none lits acc acc none (ArrayExtends.refl acc) trivial hE2 hL
+      | some c =>
+        dsimp only [freezeAux]
+        have ⟨hE1, hT⟩ := freezeAux_spec c acc
+        have ⟨hE2, hL⟩ := freezeLits_spec lits (freezeAux c acc).2
+        exact freezeNode_spec ex ca (some c) lits acc _ _ hE1 hT hE2 hL
+
+  private theorem freezeLits_spec :
+      ∀ (lits : List (String × PathTrie)) (acc : Array TrieNode),
+        ArrayExtends acc (freezeAux.freezeLits lits acc).2 ∧
+        ∀ seg,
+          (lits.find? (·.1 == seg) = none ↔
+            (freezeAux.freezeLits lits acc).1[seg]? = none) ∧
+          ∀ p lid, lits.find? (·.1 == seg) = some p →
+            (freezeAux.freezeLits lits acc).1[seg]? = some lid →
+            TreeIn (freezeAux.freezeLits lits acc).2 lid p.2
+    | [], acc => ⟨ArrayExtends.refl acc, fun _ ↦ by simp [freezeAux.freezeLits]⟩
+    | (k, c) :: rest, acc => by
+      dsimp only [freezeAux.freezeLits]
+      have ⟨hExt1, hRest⟩ := freezeLits_spec rest acc
+      have ⟨hExt2, hC⟩ := freezeAux_spec c (freezeAux.freezeLits rest acc).2
+      refine ⟨hExt1.trans hExt2, fun seg ↦ ?_⟩
+      rw [Std.HashMap.getElem?_insert]
+      by_cases hk : (k == seg) = true
+      · simp [hk, hC]
+      · have hkf : (k == seg) = false := Bool.eq_false_iff.mpr hk
+        simp only [hkf, Bool.false_eq_true, ↓reduceIte, List.find?_cons]
+        exact ⟨(hRest seg).1, fun p lid hf hm ↦ TreeIn.mono hExt2 ((hRest seg).2 p lid hf hm)⟩
+end
+
+/-- Freezing a `PathTrie` into a `FlatTrie` preserves lookup results identically. -/
+theorem lookup_freeze (t : PathTrie) (segs : List String) :
+    (freeze t).lookup segs = t.lookup segs :=
+  lookupAt_of_TreeIn _ segs (freezeAux_spec t #[]).2
+
+end FlatTrie
+
+/-! ## Compiled `RouteTrie` and parity with `ApiSpec.matchRequestAt` -/
+
+/-- Compiled prefix-trie router pairing an `Array` of compiled routes with a `FlatTrie` index. -/
+structure RouteTrie {S_in S_out : Type} (api : ApiSpec S_in S_out) : Type 1 where
+  /-- Flat array of compiled routes in declaration order. -/
+  routes : Array (CompiledRoute api)
+  /-- Frozen `Type 0` prefix trie storing indices into `routes`. -/
+  trie : FlatTrie
+
+namespace RouteTrie
+
+/-- Compile an `ApiSpec` into a `RouteTrie`. -/
+def compile {S_in S_out : Type} (api : ApiSpec S_in S_out) : RouteTrie api :=
+  let rs := api.compiledRoutes
+  { routes := rs.toArray
+    trie := FlatTrie.freeze (PathTrie.ofList (rs.map CompiledRoute.pathPattern)) }
+
+/-- Fold `MatchResult.orElse` over candidate routes, short-circuiting on `.ok`. -/
 def matchCandidates {S_in S_out : Type} {api : ApiSpec S_in S_out}
     (s : S_in) (req : HttpRequest HttpBody) :
     List (CompiledRoute api) → MatchResult (api.toTransitionSpec.Req s)
@@ -175,708 +507,598 @@ def matchCandidates {S_in S_out : Type} {api : ApiSpec S_in S_out}
     | .ok v => .ok v
     | res => res.orElse (matchCandidates s req rs)
 
-@[simp]
-private theorem matchCandidates_cons {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    (s : S_in) (req : HttpRequest HttpBody) (r : CompiledRoute api)
-    (rs : List (CompiledRoute api)) :
-    matchCandidates s req (r :: rs) = (r.matchAt s req).orElse (matchCandidates s req rs) := by
-  simp only [matchCandidates]
-  cases r.matchAt s req <;> rfl
+private theorem matchCandidates_eq_foldOrElse {S_in S_out : Type} {api : ApiSpec S_in S_out}
+    (s : S_in) (req : HttpRequest HttpBody) (cs : List (CompiledRoute api)) :
+    matchCandidates s req cs = MatchResult.foldOrElse (cs.map (·.matchAt s req)) := by
+  induction cs with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [matchCandidates, List.map_cons, MatchResult.foldOrElse, ← ih]
+    cases r.matchAt s req <;> rfl
 
-/-- Match and decode `req` at state `s` using a compiled prefix trie. -/
+/-- Match and decode `req` at state `s` using a compiled `RouteTrie`. -/
 def matchRequestAt {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    (trie : RouteTrie (CompiledRoute api)) (s : S_in) (req : HttpRequest HttpBody) :
+    (rt : RouteTrie api) (s : S_in) (req : HttpRequest HttpBody) :
     MatchResult (api.toTransitionSpec.Req s) :=
-  matchCandidates s req (trie.lookup req.path)
+  matchCandidates s req ((rt.trie.lookup req.path).filterMap (rt.routes[·]?))
 
-/-! ## Trie lookup completeness and soundness proofs -/
+private theorem foldOrElse_map_notFound {α : Type _} {β : Type} (xs : List α)
+    (f : α → MatchResult β) (hf : ∀ x ∈ xs, f x = MatchResult.notFound) :
+    MatchResult.foldOrElse (xs.map f) = MatchResult.notFound := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.map_cons, MatchResult.foldOrElse, hf x List.mem_cons_self,
+      ih (fun y hy ↦ hf y (List.mem_cons_of_mem _ hy))]
+    rfl
 
-/-- Looking up any path in the empty trie returns `[]`. -/
-@[simp]
-theorem lookup_empty {α : Type 1} (segs : List String) :
-    (empty (α := α)).lookup segs = [] := by
-  cases segs <;> simp [empty, lookup, appendFast_eq, findLiteral]
+private theorem focus_foldOrElse_none {S_in S_out P Q : Type}
+    {inner : ApiSpec S_in S_out} {target : ApiSpec P Q}
+    {p : P → Option S_in} {u : P → S_out → Q}
+    {embed : ∀ s s', p s = some s' →
+      inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s}
+    {s : P} {req : HttpRequest HttpBody} (hp : p s = none) :
+    MatchResult.notFound = MatchResult.foldOrElse
+      (inner.compiledRoutes.map fun x ↦
+        (CompiledRoute.focusRoute p u embed x).matchAt s req) :=
+  (foldOrElse_map_notFound inner.compiledRoutes _ fun _ _ ↦ by
+    simp only [CompiledRoute.focusRoute]
+    split
+    · rfl
+    · next _ h0 => rw [hp] at h0; cases h0).symm
 
-private theorem findLiteral_updateLiteral_eq {α : Type 1} (seg : String)
-    (f : RouteTrie α → RouteTrie α) :
-    ∀ (lits : List (String × RouteTrie α)),
-      findLiteral seg (updateLiteral seg f lits) =
-        some (f ((findLiteral seg lits).getD empty))
-  | [] => by simp [updateLiteral, findLiteral]
-  | (k, c) :: rest => by
-    unfold updateLiteral findLiteral
-    by_cases hk : (k == seg) = true
-    · simp [hk]
-    · simp [hk, findLiteral_updateLiteral_eq seg f rest]
+private theorem foldOrElse_map_eq {α : Type _} {β γ : Type} (xs : List α)
+    (g : α → MatchResult β) (f : β → γ) (h : α → MatchResult γ)
+    (heq : ∀ x ∈ xs, (g x).map f = h x) :
+    (MatchResult.foldOrElse (xs.map g)).map f = MatchResult.foldOrElse (xs.map h) := by
+  rw [← MatchResult.foldOrElse_map, List.map_map]
+  congr 1; exact List.map_congr_left heq
 
-private theorem findLiteral_updateLiteral_ne {α : Type 1} {seg target : String}
-    (hne : seg ≠ target) (f : RouteTrie α → RouteTrie α) :
-    ∀ (lits : List (String × RouteTrie α)),
-      findLiteral target (updateLiteral seg f lits) = findLiteral target lits
-  | [] => by
-    have h : (seg == target) = false := beq_false_of_ne hne
-    simp [updateLiteral, findLiteral, h]
-  | (k, c) :: rest => by
-    unfold updateLiteral
-    by_cases hk : (k == seg) = true
-    · have hk' : k = seg := eq_of_beq hk
-      have hkt : (k == target) = false := beq_false_of_ne (hk' ▸ hne)
-      simp [hk, findLiteral, hkt]
-    · simp only [hk, Bool.false_eq_true, ↓reduceIte, findLiteral]
-      by_cases hkt : (k == target) = true
-      · simp [hkt]
-      · simp [hkt, findLiteral_updateLiteral_ne hne f rest]
+private theorem focus_foldOrElse_some {S_in S_out P Q : Type}
+    {inner : ApiSpec S_in S_out} {target : ApiSpec P Q}
+    {p : P → Option S_in} {u : P → S_out → Q}
+    {embed : ∀ s s', p s = some s' →
+      inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s}
+    {s : P} {s' : S_in} {req : HttpRequest HttpBody} (hp : p s = some s')
+    (ih : inner.matchRequestAt s' req =
+      MatchResult.foldOrElse (inner.compiledRoutes.map (·.matchAt s' req))) :
+    (inner.matchRequestAt s' req).map (embed s s' hp) =
+      MatchResult.foldOrElse
+        (inner.compiledRoutes.map fun x ↦
+          (CompiledRoute.focusRoute p u embed x).matchAt s req) := by
+  rw [ih]
+  refine foldOrElse_map_eq inner.compiledRoutes _ _ _ fun _ _ ↦ ?_
+  simp only [CompiledRoute.focusRoute]
+  split
+  · next h0 => rw [hp] at h0; cases h0
+  · next _ h0 => cases Option.some.inj (h0.symm.trans hp); rfl
 
-/-- Inserting `entry` under `pat` adds `entry` to `lookup segs` iff `pat` matches `segs`,
-leaving every other entry's membership unchanged. -/
-theorem mem_lookup_insert {α : Type 1} (entry : α) :
-    ∀ (pat : List PathSeg) (t : RouteTrie α) (segs : List String) (x : α),
-      x ∈ (insert entry pat t).lookup segs ↔
-        (x = entry ∧ PathPattern.matchesPath pat segs = true) ∨ x ∈ t.lookup segs
-  | [], .node ex ca cap lits, [], x => by
-    simp [insert, lookup, appendFast_eq, PathPattern.matchesPath]
-  | [], .node ex ca cap lits, _ :: _, x => by
-    simp [insert, lookup, appendFast_eq, PathPattern.matchesPath]
-  | [.captureAll _], .node ex ca cap lits, [], x => by
-    simp [insert, lookup, appendFast_eq, PathPattern.matchesPath]; tauto
-  | [.captureAll _], .node ex ca cap lits, _ :: _, x => by
-    simp [insert, lookup, appendFast_eq, PathPattern.matchesPath]; tauto
-  | .captureAll _ :: _ :: _, _, _, _ => by
-    simp [insert, PathPattern.matchesPath]
-  | .capture _ :: _, .node ex ca cap lits, [], x => by
-    simp [insert, lookup, PathPattern.matchesPath]
-  | .capture _ :: prest, .node ex ca cap lits, _ :: rest, x => by
-    simp only [insert, lookup, appendFast_eq, PathPattern.matchesPath, List.mem_append]
-    cases cap with
+/-- Monoid homomorphism relating `ApiSpec.matchRequestAt` directly to `api.compiledRoutes`. -/
+theorem api_matchRequestAt_eq_foldOrElse {S_in S_out : Type} :
+    ∀ (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody),
+      api.matchRequestAt s req = MatchResult.foldOrElse (api.compiledRoutes.map (·.matchAt s req))
+  | .empty, _, _ => rfl
+  | .ep e, _, req => by
+    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.map_cons, List.map_nil,
+      MatchResult.foldOrElse]
+    cases e.matchRequestAt req <;> rfl
+  | .alt l r, s, req => by
+    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.map_append,
+      MatchResult.foldOrElse_append, List.map_map, Function.comp_def, CompiledRoute.mapMatch]
+    rw [api_matchRequestAt_eq_foldOrElse l, api_matchRequestAt_eq_foldOrElse r,
+      ← MatchResult.foldOrElse_map Sum.inl, ← MatchResult.foldOrElse_map Sum.inr]
+    simp only [List.map_map, Function.comp_def]
+    congr 1
+  | .prefixPath segs inner, s, req => by
+    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.map_map, Function.comp_def]
+    cases hs : stripPathPrefix? segs req.path with
     | none =>
-      have ih := mem_lookup_insert entry prest empty rest x
-      simp only [lookup_empty, List.not_mem_nil, or_false] at ih
-      simp only [Option.getD_none, ih, List.not_mem_nil]; tauto
-    | some c =>
-      have ih := mem_lookup_insert entry prest c rest x
-      simp only [Option.getD_some, ih]; tauto
-  | .lit _ :: _, .node ex ca cap lits, [], x => by
-    simp [insert, lookup, PathPattern.matchesPath]
-  | .lit pseg :: prest, .node ex ca cap lits, seg :: rest, x => by
-    simp only [insert, lookup, appendFast_eq, PathPattern.matchesPath, List.mem_append]
-    by_cases hseg : pseg = seg
-    · subst hseg
-      rw [findLiteral_updateLiteral_eq]
-      simp only [beq_self_eq_true, Bool.true_and]
-      cases hf : findLiteral pseg lits with
-      | none =>
-        have ih := mem_lookup_insert entry prest empty rest x
-        simp only [lookup_empty, List.not_mem_nil, or_false] at ih
-        simp only [Option.getD_none, ih, List.not_mem_nil, false_or]; tauto
-      | some c =>
-        have ih := mem_lookup_insert entry prest c rest x
-        simp only [Option.getD_some, ih]; tauto
-    · rw [findLiteral_updateLiteral_ne hseg]
-      have hbeq : (pseg == seg) = false := beq_false_of_ne hseg
-      simp [hbeq]
+      exact (foldOrElse_map_notFound inner.compiledRoutes _ fun _ _ ↦ by
+        simp [CompiledRoute.prependPrefix, hs]).symm
+    | some tail =>
+      have hinner := api_matchRequestAt_eq_foldOrElse inner s { req with path := tail }
+      dsimp only [ApiSpec.toTransitionSpec, CompiledRoute.prependPrefix] at hinner ⊢
+      simpa only [hs] using hinner
+  | .focusOptic p u gp inner, _, req => by
+    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.map_map, Function.comp_def]
+    split
+    · next hp => exact focus_foldOrElse_none hp
+    · next s' hp =>
+      exact focus_foldOrElse_some (target := .focusOptic p u gp inner) (u := u)
+        (embed := fun _ x h r ↦ ⟨⟨x, h⟩, r⟩) hp (api_matchRequestAt_eq_foldOrElse inner s' req)
+  | .focus p u inner, _, req => by
+    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.map_map, Function.comp_def]
+    split
+    · next hp => exact focus_foldOrElse_none hp
+    · next s' hp =>
+      exact focus_foldOrElse_some (target := .focus p u inner) (u := u)
+        (embed := fun _ x h r ↦ ⟨⟨x, h⟩, r⟩) hp (api_matchRequestAt_eq_foldOrElse inner s' req)
 
-/-- `ofList` lookup returns exactly those entries in `entries` whose pattern matches `segs`. -/
-theorem mem_lookup_ofList {α : Type 1} (patOf : α → List PathSeg) :
-    ∀ (entries : List α) (segs : List String) (x : α),
-      x ∈ (ofList patOf entries).lookup segs ↔
-        x ∈ entries ∧ PathPattern.matchesPath (patOf x) segs = true
-  | [], _, _ => by simp [ofList]
-  | e :: es, segs, x => by
-    change x ∈ (insert e (patOf e) (ofList patOf es)).lookup segs ↔ _
-    rw [mem_lookup_insert, mem_lookup_ofList patOf es segs x]
-    constructor
-    · rintro (⟨rfl, hm⟩ | ⟨hx, hm⟩)
-      · exact ⟨by simp, hm⟩
-      · exact ⟨by simp [hx], hm⟩
-    · rintro ⟨hx, hm⟩
-      simp only [List.mem_cons] at hx
-      exact hx.elim (fun h ↦ Or.inl ⟨h, h ▸ hm⟩) (fun h ↦ Or.inr ⟨h, hm⟩)
+private theorem focusRoute_notFound {S_in S_out P Q : Type}
+    {inner : ApiSpec S_in S_out} {target : ApiSpec P Q}
+    {p : P → Option S_in} {u : P → S_out → Q}
+    {embed : ∀ s s', p s = some s' →
+      inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s}
+    {c' : CompiledRoute inner} {s : P} {req : HttpRequest HttpBody}
+    (ih : ∀ s', PathPattern.matchesPath c'.pathPattern req.path = false →
+      c'.matchAt s' req = .notFound)
+    (hnm : PathPattern.matchesPath (CompiledRoute.focusRoute p u embed c').pathPattern req.path =
+      false) :
+    (CompiledRoute.focusRoute p u embed c').matchAt s req = .notFound := by
+  simp only [CompiledRoute.focusRoute]
+  split
+  · rfl
+  · next s' _ => simp [ih s' hnm, MatchResult.map]
 
-/-- Exact membership characterization of `RouteTrie.compile`. -/
-theorem mem_lookup_compile {S_in S_out : Type} (api : ApiSpec S_in S_out)
-    (segs : List String) (r : CompiledRoute api) :
-    r ∈ (compile api).lookup segs ↔
-      r ∈ api.compiledRoutes ∧ PathPattern.matchesPath r.pathPattern segs = true :=
-  mem_lookup_ofList CompiledRoute.pathPattern api.compiledRoutes segs r
+private theorem compiledRoute_notFound_of_not_matches {S_in S_out : Type} :
+    ∀ {api : ApiSpec S_in S_out} {c : CompiledRoute api},
+      c ∈ api.compiledRoutes → ∀ (s : S_in) (req : HttpRequest HttpBody),
+        PathPattern.matchesPath c.pathPattern req.path = false → c.matchAt s req = .notFound
+  | .empty, _, hc, _, _, _ => by cases hc
+  | .ep e, _, hc, _, req, hnm => by
+    simp only [ApiSpec.compiledRoutes, List.mem_singleton] at hc
+    subst hc
+    dsimp only [CompiledRoute.matchAt]
+    unfold Endpoint.matchRequestAt
+    have hf : PathPattern.matchesPath (RequestSpec.pathPattern e.parts) req.path = false := hnm
+    simp [hf]; rfl
+  | .alt _ _, _, hc, s, req, hnm => by
+    simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩ <;>
+      simp [CompiledRoute.mapMatch, compiledRoute_notFound_of_not_matches hc' s req hnm,
+        MatchResult.map]
+  | .prefixPath segs _, _, hc, s, req, hnm => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    simp only [CompiledRoute.prependPrefix]
+    cases hs : stripPathPrefix? segs req.path with
+    | none => rfl
+    | some tail =>
+      have hnm' : PathPattern.matchesPath c'.pathPattern tail = false := by
+        simpa [CompiledRoute.pathPattern, CompiledRoute.prependPrefix,
+          MountedEndpoint.mountPrefix, MountedEndpoint.parts, List.append_assoc,
+          pathPattern_map_lit_append, matchesPath_append_lit, hs] using hnm
+      exact compiledRoute_notFound_of_not_matches hc' s { req with path := tail } hnm'
+  | .focusOptic _ _ _ _, _, hc, _, _, hnm => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    exact focusRoute_notFound (fun s' h ↦ compiledRoute_notFound_of_not_matches hc' s' _ h) hnm
+  | .focus _ _ _, _, hc, _, _, hnm => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    exact focusRoute_notFound (fun s' h ↦ compiledRoute_notFound_of_not_matches hc' s' _ h) hnm
 
-/-! ## Equivalence with `ApiSpec.matchRequestAt` -/
+private theorem focusRoute_match_props {S_in S_out P Q : Type}
+    {inner : ApiSpec S_in S_out} {target : ApiSpec P Q}
+    {p : P → Option S_in} {u : P → S_out → Q}
+    {embed : ∀ s s', p s = some s' →
+      inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s}
+    {c' : CompiledRoute inner} {s : P} {req : HttpRequest HttpBody}
+    (ih : ∀ s', c'.matchAt s' req ≠ .notFound →
+      c'.mounted.isActive s' = true ∧ PathPattern.matchesPath c'.pathPattern req.path = true)
+    (hne : (CompiledRoute.focusRoute p u embed c').matchAt s req ≠ .notFound) :
+    (CompiledRoute.focusRoute p u embed c').mounted.isActive s = true ∧
+      PathPattern.matchesPath (CompiledRoute.focusRoute p u embed c').pathPattern req.path =
+        true := by
+  simp only [CompiledRoute.focusRoute] at hne
+  split at hne
+  · exact absurd rfl hne
+  · next s' hp =>
+    obtain ⟨ha, hpat⟩ := ih s' fun h0 ↦ hne (by simp [h0, MatchResult.map])
+    exact ⟨by simpa [CompiledRoute.focusRoute, MountedEndpoint.isActive,
+      MountedEndpoint.mountFocus, StateOptic.comp, StateOptic.ofPair, hp] using ha, hpat⟩
 
-private theorem matchResult_orElse_eq_ok_iff {α : Type} {x y : MatchResult α} {v : α} :
-    x.orElse y = .ok v ↔ x = .ok v ∨ ((∀ a, x ≠ .ok a) ∧ y = .ok v) := by
-  cases x <;> cases y <;> simp [MatchResult.orElse]
+private theorem compiledRoute_match_props {S_in S_out : Type} :
+    ∀ {api : ApiSpec S_in S_out} {c : CompiledRoute api},
+      c ∈ api.compiledRoutes → ∀ (s : S_in) (req : HttpRequest HttpBody),
+        c.matchAt s req ≠ .notFound →
+        c.mounted.isActive s = true ∧
+          PathPattern.matchesPath c.pathPattern req.path = true
+  | .empty, _, hc, _, _, _ => by cases hc
+  | .ep e, _, hc, _, req, hne => by
+    simp only [ApiSpec.compiledRoutes, List.mem_singleton] at hc
+    subst hc
+    refine ⟨by simp [MountedEndpoint.isActive, StateOptic.id], ?_⟩
+    cases hm : PathPattern.matchesPath (RequestSpec.pathPattern e.parts) req.path
+    · exact absurd
+        (by dsimp only [CompiledRoute.matchAt]; unfold Endpoint.matchRequestAt; simp [hm]; rfl)
+        hne
+    · simpa [CompiledRoute.pathPattern, MountedEndpoint.parts] using hm
+  | .alt _ _, _, hc, s, req, hne => by
+    simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩ <;>
+      exact compiledRoute_match_props hc' s req fun h0 ↦ hne (by
+        simp [CompiledRoute.mapMatch, h0, MatchResult.map])
+  | .prefixPath segs _, _, hc, s, req, hne => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    simp only [CompiledRoute.prependPrefix] at hne
+    cases hs : stripPathPrefix? segs req.path with
+    | none => simp [hs] at hne
+    | some tail =>
+      simp only [hs] at hne
+      obtain ⟨ha, hp⟩ := compiledRoute_match_props hc' s { req with path := tail } hne
+      exact ⟨by simpa [CompiledRoute.prependPrefix, MountedEndpoint.isActive,
+        MountedEndpoint.mountPrefix] using ha,
+        by simpa [CompiledRoute.pathPattern, CompiledRoute.prependPrefix,
+          MountedEndpoint.mountPrefix, MountedEndpoint.parts, List.append_assoc,
+          pathPattern_map_lit_append, matchesPath_append_lit, hs] using hp⟩
+  | .focusOptic _ _ _ _, _, hc, _, _, hne => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    exact focusRoute_match_props (fun s' h ↦ compiledRoute_match_props hc' s' _ h) hne
+  | .focus _ _ _, _, hc, _, _, hne => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    exact focusRoute_match_props (fun s' h ↦ compiledRoute_match_props hc' s' _ h) hne
 
-private theorem matchResult_orElse_eq_notFound_iff {α : Type} {x y : MatchResult α} :
+private theorem focusRoute_ok_props {S_in S_out P Q : Type}
+    {inner : ApiSpec S_in S_out} {target : ApiSpec P Q}
+    {p : P → Option S_in} {u : P → S_out → Q}
+    {embed : ∀ s s', p s = some s' →
+      inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s}
+    {c' : CompiledRoute inner} {s : P} {req : HttpRequest HttpBody}
+    {v : target.toTransitionSpec.Req s}
+    (ih : ∀ s' w, c'.matchAt s' req = .ok w →
+      c'.mounted.isActive s' = true ∧ req.method = c'.mounted.method ∧
+        PathPattern.matchesPath c'.pathPattern req.path = true)
+    (hok : (CompiledRoute.focusRoute p u embed c').matchAt s req = .ok v) :
+    (CompiledRoute.focusRoute p u embed c').mounted.isActive s = true ∧
+      req.method = (CompiledRoute.focusRoute p u embed c').mounted.method ∧
+      PathPattern.matchesPath (CompiledRoute.focusRoute p u embed c').pathPattern req.path =
+        true := by
+  simp only [CompiledRoute.focusRoute] at hok
+  split at hok
+  · cases hok
+  · next s' hp =>
+    cases hm : c'.matchAt s' req <;> simp [hm, MatchResult.map] at hok
+    obtain ⟨ha, hmeth, hpat⟩ := ih s' _ hm
+    exact ⟨by simpa [CompiledRoute.focusRoute, MountedEndpoint.isActive,
+      MountedEndpoint.mountFocus, StateOptic.comp, StateOptic.ofPair, hp] using ha, hmeth, hpat⟩
+
+private theorem compiledRoute_ok_props {S_in S_out : Type} :
+    ∀ {api : ApiSpec S_in S_out} {c : CompiledRoute api},
+      c ∈ api.compiledRoutes → ∀ (s : S_in) (req : HttpRequest HttpBody) (v),
+        c.matchAt s req = .ok v →
+        c.mounted.isActive s = true ∧
+          req.method = c.mounted.method ∧
+          PathPattern.matchesPath c.pathPattern req.path = true
+  | .empty, _, hc, _, _, _, _ => by cases hc
+  | .ep e, _, hc, _, req, _, hok => by
+    simp only [ApiSpec.compiledRoutes, List.mem_singleton] at hc
+    subst hc
+    dsimp only [CompiledRoute.matchAt] at hok
+    unfold Endpoint.matchRequestAt at hok
+    split at hok <;> try cases hok
+    split at hok <;> try cases hok
+    exact ⟨by simp [MountedEndpoint.isActive, StateOptic.id], ‹_›, ‹_›⟩
+  | .alt _ _, _, hc, s, req, _, hok => by
+    simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩ <;>
+      (simp only [CompiledRoute.mapMatch] at hok
+       cases hm : c'.matchAt s req <;> simp [hm, MatchResult.map] at hok
+       exact compiledRoute_ok_props hc' s req _ hm)
+  | .prefixPath segs _, _, hc, s, req, _, hok => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    simp only [CompiledRoute.prependPrefix] at hok
+    cases hs : stripPathPrefix? segs req.path with
+    | none => simp [hs] at hok
+    | some tail =>
+      simp only [hs] at hok
+      obtain ⟨ha, hmeth, hp⟩ := compiledRoute_ok_props hc' s { req with path := tail } _ hok
+      exact ⟨by simpa [CompiledRoute.prependPrefix, MountedEndpoint.isActive,
+        MountedEndpoint.mountPrefix] using ha, hmeth,
+        by simpa [CompiledRoute.pathPattern, CompiledRoute.prependPrefix,
+          MountedEndpoint.mountPrefix, MountedEndpoint.parts, List.append_assoc,
+          pathPattern_map_lit_append, matchesPath_append_lit, hs] using hp⟩
+  | .focusOptic _ _ _ _, _, hc, _, _, _, hok => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    exact focusRoute_ok_props (fun s' _ h ↦ compiledRoute_ok_props hc' s' _ _ h) hok
+  | .focus _ _ _, _, hc, _, _, _, hok => by
+    simp only [ApiSpec.compiledRoutes, List.mem_map] at hc
+    rcases hc with ⟨c', hc', rfl⟩
+    exact focusRoute_ok_props (fun s' _ h ↦ compiledRoute_ok_props hc' s' _ _ h) hok
+
+/-- Trie lookup returns exactly those compiled routes whose path pattern matches `path`. -/
+theorem mem_candidates_iff {S_in S_out : Type} (api : ApiSpec S_in S_out)
+    (path : List String) (c : CompiledRoute api) :
+    let rt := compile api
+    c ∈ (rt.trie.lookup path).filterMap (rt.routes[·]?) ↔
+      c ∈ api.compiledRoutes ∧ PathPattern.matchesPath c.pathPattern path = true := by
+  dsimp only [compile]
+  rw [FlatTrie.lookup_freeze]
+  simp only [List.mem_filterMap, PathTrie.ofList, PathTrie.mem_lookup_ofList_go,
+    List.length_map, List.getElem_map, Nat.zero_add, List.getElem?_toArray]
+  constructor
+  · rintro ⟨_, ⟨j, hj, rfl, hm⟩, hc⟩
+    rw [List.getElem?_eq_getElem hj] at hc
+    cases Option.some.inj hc
+    exact ⟨List.getElem_mem hj, hm⟩
+  · rintro ⟨hmem, hm⟩
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hmem
+    exact ⟨j, ⟨j, hj, rfl, hm⟩, by simp [List.getElem?_eq_getElem hj]⟩
+
+private theorem orElse_eq_notFound_iff {α : Type} (x y : MatchResult α) :
     x.orElse y = .notFound ↔ x = .notFound ∧ y = .notFound := by
   cases x <;> cases y <;> simp [MatchResult.orElse]
 
-private theorem matchResult_map_eq_ok_iff {α β : Type} {f : α → β} {m : MatchResult α} {b : β} :
-    m.map f = .ok b ↔ ∃ a, m = .ok a ∧ f a = b := by
-  cases m <;> simp [MatchResult.map]
+private theorem foldOrElse_eq_notFound_iff {α : Type} (xs : List (MatchResult α)) :
+    MatchResult.foldOrElse xs = .notFound ↔ ∀ x ∈ xs, x = .notFound := by
+  induction xs with
+  | nil => simp [MatchResult.foldOrElse]
+  | cons x xs ih =>
+    simp [MatchResult.foldOrElse, orElse_eq_notFound_iff, ih]
 
-private theorem matchResult_map_eq_notFound_iff {α β : Type} {f : α → β} {m : MatchResult α} :
-    m.map f = .notFound ↔ m = .notFound := by
-  cases m <;> simp [MatchResult.map]
+private theorem orElse_no_ok_iff {α : Type} (x y : MatchResult α) :
+    (∀ v, x.orElse y ≠ .ok v) ↔ (∀ v, x ≠ .ok v) ∧ (∀ v, y ≠ .ok v) := by
+  cases x <;> cases y <;> simp [MatchResult.orElse]
 
-private theorem endpoint_matchRequestAt_ok_props {S_in S_out : Type}
-    {ep : Endpoint S_in S_out} {s : S_in} {req : HttpRequest HttpBody}
-    {x : ep.toTransitionSpec.Req s} (h : ep.matchRequestAt s req = .ok x) :
-    ep.guard.check s = some x.1.val ∧
-      req.method = ep.method ∧
-      PathPattern.matchesPath (RequestSpec.pathPattern ep.parts) req.path = true := by
-  unfold Endpoint.matchRequestAt at h
-  split at h
-  · cases h
-  rename_i c hc
-  split at h
-  · rename_i hp
-    split at h
-    · rename_i hm
-      split at h
-      · cases h; exact ⟨hc, hm, hp⟩
-      · cases h
-    · cases h
-  · cases h
+private theorem foldOrElse_no_ok_iff {α : Type} (xs : List (MatchResult α)) :
+    (∀ v, MatchResult.foldOrElse xs ≠ .ok v) ↔ ∀ x ∈ xs, ∀ v, x ≠ .ok v := by
+  induction xs with
+  | nil => simp [MatchResult.foldOrElse]
+  | cons x xs ih =>
+    constructor
+    · intro h
+      have ⟨hx, hxs⟩ := (orElse_no_ok_iff x _).mp h
+      intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy'
+      · exact hx
+      · exact ih.mp hxs y hy'
+    · intro h
+      exact (orElse_no_ok_iff x _).mpr
+        ⟨h x List.mem_cons_self, ih.mpr fun y hy ↦ h y (List.mem_cons_of_mem _ hy)⟩
 
-private theorem endpoint_matchRequestAt_notFound_of_not_matches {S_in S_out : Type}
-    {ep : Endpoint S_in S_out} {s : S_in} {req : HttpRequest HttpBody}
-    (hnp : PathPattern.matchesPath (RequestSpec.pathPattern ep.parts) req.path = false) :
-    ep.matchRequestAt s req = .notFound := by
-  unfold Endpoint.matchRequestAt
-  split
-  · rfl
-  · simp [hnp]
+private theorem orElse_eq_ok_iff {α : Type} (x y : MatchResult α) (v : α) :
+    x.orElse y = .ok v ↔ x = .ok v ∨ ((∀ w, x ≠ .ok w) ∧ y = .ok v) := by
+  cases x <;> cases y <;> simp [MatchResult.orElse]
 
-private theorem compiledRoute_active {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {c : CompiledRoute api} {s : S_in} {ctx : c.ep.guard.Ctx}
-    (hmem : c ∈ api.compiledRoutes) (hchk : c.ep.guard.check s = some ctx) :
-    c.ep ∈ api.activeEndpoints s := by
-  have hep : c.ep ∈ api.endpoints := by
-    rw [← ApiSpec.map_ep_compiledRoutes api]
-    exact List.mem_map_of_mem hmem
-  simp [ApiSpec.activeEndpoints, hep, hchk]
+private theorem foldOrElse_eq_ok_imp_mem {α : Type} (xs : List (MatchResult α)) (v : α) :
+    MatchResult.foldOrElse xs = .ok v → MatchResult.ok v ∈ xs := by
+  induction xs with
+  | nil => intro h; cases h
+  | cons x xs ih =>
+    intro h
+    rcases (orElse_eq_ok_iff x _ v).mp h with rfl | ⟨_, hy⟩
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (ih hy)
 
-private theorem compiledRoute_matchAt_active_and_pat {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {c : CompiledRoute api} {s : S_in} {req : HttpRequest HttpBody}
-    {v : api.toTransitionSpec.Req s} (hmem : c ∈ api.compiledRoutes)
-    (h : c.matchAt s req = .ok v) :
-    c.ep ∈ api.activeEndpoints s ∧
-      req.method = (RoutePattern.ofEndpoint c.ep).1 ∧
-      PathPattern.matchesPath c.pathPattern req.path = true := by
-  rw [CompiledRoute.matchAt, matchResult_map_eq_ok_iff] at h
-  obtain ⟨x, hx, _⟩ := h
-  obtain ⟨hchk, hm, hp⟩ := endpoint_matchRequestAt_ok_props hx
-  exact ⟨compiledRoute_active hmem hchk, hm, hp⟩
+private theorem mem_ok_imp_foldOrElse_eq_ok {α : Type} (xs : List (MatchResult α)) (v : α)
+    (hmem : MatchResult.ok v ∈ xs) (huniq : ∀ w, MatchResult.ok w ∈ xs → w = v) :
+    MatchResult.foldOrElse xs = .ok v := by
+  induction xs with
+  | nil => cases hmem
+  | cons x xs ih =>
+    rcases List.mem_cons.mp hmem with rfl | hrest
+    · rfl
+    · have hih := ih hrest fun w hw ↦ huniq w (List.mem_cons_of_mem _ hw)
+      cases x with
+      | ok w => cases huniq w List.mem_cons_self; rfl
+      | badRequest _ | methodNotAllowed _ | notFound =>
+        simp [MatchResult.foldOrElse, MatchResult.orElse, hih]
 
-private theorem matchAt_mapInject_ok_iff {S_in S_out : Type} {a b : ApiSpec S_in S_out}
-    (f : ∀ s : S_in, a.toTransitionSpec.Req s → b.toTransitionSpec.Req s)
-    (c : CompiledRoute a) (s : S_in) (req : HttpRequest HttpBody)
-    (v : b.toTransitionSpec.Req s) :
-    (c.mapInject f).matchAt s req = .ok v ↔ ∃ u, c.matchAt s req = .ok u ∧ f s u = v := by
-  simp only [CompiledRoute.matchAt, CompiledRoute.mapInject, matchResult_map_eq_ok_iff]
-  constructor
-  · rintro ⟨x, hx, rfl⟩
-    exact ⟨c.inject s x, ⟨x, hx, rfl⟩, rfl⟩
-  · rintro ⟨_, ⟨x, hx, rfl⟩, rfl⟩
-    exact ⟨x, hx, rfl⟩
+private theorem orElse_exists_bad_iff {α : Type} (x y : MatchResult α) :
+    (∃ d, x.orElse y = .badRequest d) ↔
+      ((∀ v, x ≠ .ok v) ∧ (∀ v, y ≠ .ok v)) ∧
+        ((∃ d, x = .badRequest d) ∨ ∃ d, y = .badRequest d) := by
+  cases x <;> cases y <;> simp [MatchResult.orElse]
 
-private theorem api_matchRequestAt_ok_imp_exists {S_in S_out : Type} :
-    ∀ (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody)
-      (v : api.toTransitionSpec.Req s),
-      api.matchRequestAt s req = .ok v → ∃ c ∈ api.compiledRoutes, c.matchAt s req = .ok v
-  | .empty, _, _, v, _ => nomatch v
-  | .endpoint ep, s, req, v, h => by
-    refine ⟨⟨ep, fun _ r ↦ r⟩, by simp [ApiSpec.compiledRoutes], ?_⟩
-    change MatchResult.map (fun r ↦ r) (ep.matchRequestAt s req) = .ok v
-    exact matchResult_map_eq_ok_iff.mpr ⟨v, h, rfl⟩
-  | .alt l r, s, req, v, h => by
-    let v' : l.toTransitionSpec.Req s ⊕ r.toTransitionSpec.Req s := v
-    have h' : ((l.matchRequestAt s req).map Sum.inl).orElse ((r.matchRequestAt s req).map Sum.inr) =
-        .ok v' := h
-    rw [matchResult_orElse_eq_ok_iff] at h'
-    rcases h' with hl | ⟨_, hr⟩
-    · obtain ⟨u, hu, rfl⟩ := matchResult_map_eq_ok_iff.mp hl
-      obtain ⟨c, hc, hcm⟩ := api_matchRequestAt_ok_imp_exists l s req u hu
-      refine ⟨c.mapInject (fun _ ↦ Sum.inl), ?_, ?_⟩
-      · simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map]
-        exact Or.inl ⟨c, hc, rfl⟩
-      · exact (matchAt_mapInject_ok_iff _ c s req _).mpr ⟨u, hcm, rfl⟩
-    · obtain ⟨u, hu, rfl⟩ := matchResult_map_eq_ok_iff.mp hr
-      obtain ⟨c, hc, hcm⟩ := api_matchRequestAt_ok_imp_exists r s req u hu
-      refine ⟨c.mapInject (fun _ ↦ Sum.inr), ?_, ?_⟩
-      · simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map]
-        exact Or.inr ⟨c, hc, rfl⟩
-      · exact (matchAt_mapInject_ok_iff _ c s req _).mpr ⟨u, hcm, rfl⟩
+private theorem foldOrElse_exists_bad_iff {α : Type} (xs : List (MatchResult α)) :
+    (∃ d, MatchResult.foldOrElse xs = .badRequest d) ↔
+      (∀ v, MatchResult.ok v ∉ xs) ∧ ∃ d, MatchResult.badRequest d ∈ xs := by
+  induction xs with
+  | nil => simp [MatchResult.foldOrElse]
+  | cons x xs ih =>
+    simp only [MatchResult.foldOrElse, orElse_exists_bad_iff, foldOrElse_no_ok_iff, ih]
+    constructor
+    · rintro ⟨⟨hx, hxs⟩, ⟨d, rfl⟩ | ⟨_, d, hd⟩⟩
+      · exact ⟨fun v hv ↦ by
+          rcases List.mem_cons.mp hv with h | hv'
+          · exact hx v h.symm
+          · exact hxs _ hv' v rfl, d, List.mem_cons_self⟩
+      · exact ⟨fun v hv ↦ by
+          rcases List.mem_cons.mp hv with h | hv'
+          · exact hx v h.symm
+          · exact hxs _ hv' v rfl, d, List.mem_cons_of_mem _ hd⟩
+    · rintro ⟨hno, d, hd⟩
+      refine ⟨⟨fun v hx ↦ hno v (hx ▸ List.mem_cons_self),
+        fun y hy v hy' ↦ hno v (List.mem_cons_of_mem _ (hy' ▸ hy))⟩, ?_⟩
+      rcases List.mem_cons.mp hd with rfl | hd'
+      · exact Or.inl ⟨d, rfl⟩
+      · exact Or.inr ⟨fun v hv ↦ hno v (List.mem_cons_of_mem _ hv), d, hd'⟩
 
-private theorem exists_compiledRoute_imp_api_matchRequestAt_ok {S_in S_out : Type} :
-    ∀ (api : ApiSpec S_in S_out) (s : S_in), api.WellFormedAt s = true →
-      ∀ (req : HttpRequest HttpBody) (c : CompiledRoute api) (v : api.toTransitionSpec.Req s),
-        c ∈ api.compiledRoutes → c.matchAt s req = .ok v → api.matchRequestAt s req = .ok v
-  | .empty, _, _, _, _, v, _, _ => nomatch v
-  | .endpoint ep, s, _, req, c, v, hm, hok => by
-    simp only [ApiSpec.compiledRoutes, List.mem_singleton] at hm
-    subst hm
-    change MatchResult.map (fun r ↦ r) (ep.matchRequestAt s req) = .ok v at hok
-    obtain ⟨x, hx, rfl⟩ := matchResult_map_eq_ok_iff.mp hok
-    exact hx
-  | .alt l r, s, hwf, req, c, v, hm, hok => by
-    rw [ApiSpec.wellFormedAt_alt_iff] at hwf
-    simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map] at hm
-    let v' : l.toTransitionSpec.Req s ⊕ r.toTransitionSpec.Req s := v
-    change ((l.matchRequestAt s req).map Sum.inl).orElse ((r.matchRequestAt s req).map Sum.inr) =
-      .ok v'
-    rw [matchResult_orElse_eq_ok_iff]
-    rcases hm with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩
-    · left
-      obtain ⟨u, hu, rfl⟩ := (matchAt_mapInject_ok_iff _ c' s req v).mp hok
-      have hl := exists_compiledRoute_imp_api_matchRequestAt_ok l s hwf.1 req c' u hc' hu
-      exact matchResult_map_eq_ok_iff.mpr ⟨u, hl, rfl⟩
-    · right
-      obtain ⟨u, hu, rfl⟩ := (matchAt_mapInject_ok_iff _ c' s req v).mp hok
-      have ⟨hactR, hmR, hpR⟩ := compiledRoute_matchAt_active_and_pat hc' hu
-      refine ⟨?_, ?_⟩
-      · intro a ha
-        obtain ⟨u', hu', _⟩ := matchResult_map_eq_ok_iff.mp ha
-        obtain ⟨cL, hcL, hcmL⟩ := api_matchRequestAt_ok_imp_exists l s req u' hu'
-        have ⟨hactL, hmL, hpL⟩ := compiledRoute_matchAt_active_and_pat hcL hcmL
-        have hdisj := hwf.2.2 cL.ep hactL c'.ep hactR
-        simp only [RoutePattern.disjoint, Bool.or_eq_true, decide_eq_true_eq] at hdisj
-        rcases hdisj with hne | hpd
-        · exact hne (hmL.symm.trans hmR)
-        · exact Bool.false_ne_true
-            ((PathPattern.not_matches_of_disjoint hpd hpL).symm.trans hpR)
-      · have hr := exists_compiledRoute_imp_api_matchRequestAt_ok r s hwf.2.1 req c' u hc' hu
-        exact matchResult_map_eq_ok_iff.mpr ⟨u, hr, rfl⟩
+private theorem orElse_mna_mem_iff {α : Type} (x y : MatchResult α) (m : Std.Http.Method) :
+    (∃ ms, x.orElse y = .methodNotAllowed ms ∧ m ∈ ms) ↔
+      (∀ v, x ≠ .ok v) ∧ (∀ v, y ≠ .ok v) ∧
+      (∀ d, x ≠ .badRequest d) ∧ (∀ d, y ≠ .badRequest d) ∧
+      ((∃ ms, x = .methodNotAllowed ms ∧ m ∈ ms) ∨
+        ∃ ms, y = .methodNotAllowed ms ∧ m ∈ ms) := by
+  cases x <;> cases y <;> simp [MatchResult.orElse]
 
-private theorem api_matchRequestAt_ok_iff {S_in S_out : Type}
-    (api : ApiSpec S_in S_out) (s : S_in) (hwf : api.WellFormedAt s = true)
-    (req : HttpRequest HttpBody) (v : api.toTransitionSpec.Req s) :
-    api.matchRequestAt s req = .ok v ↔ ∃ c ∈ api.compiledRoutes, c.matchAt s req = .ok v :=
-  ⟨api_matchRequestAt_ok_imp_exists api s req v,
-    fun ⟨c, hm, hok⟩ ↦ exists_compiledRoute_imp_api_matchRequestAt_ok api s hwf req c v hm hok⟩
+private theorem foldOrElse_methodNotAllowed_iff {α : Type} (xs : List (MatchResult α))
+    (m : Std.Http.Method) :
+    (∃ ms, MatchResult.foldOrElse xs = .methodNotAllowed ms ∧ m ∈ ms) ↔
+      (∀ v, MatchResult.ok v ∉ xs) ∧ (∀ d, MatchResult.badRequest d ∉ xs) ∧
+      ∃ ms, MatchResult.methodNotAllowed ms ∈ xs ∧ m ∈ ms := by
+  induction xs with
+  | nil => simp [MatchResult.foldOrElse]
+  | cons x xs ih =>
+    have hnoB_iff : (∀ d, MatchResult.foldOrElse xs ≠ .badRequest d) ↔
+        (∀ v, MatchResult.ok v ∉ xs) → ∀ d, MatchResult.badRequest d ∉ xs := by
+      constructor
+      · intro h hno d hd
+        rcases (foldOrElse_exists_bad_iff xs).mpr ⟨hno, d, hd⟩ with ⟨d', hd'⟩
+        exact h d' hd'
+      · intro h d hd
+        rcases (foldOrElse_exists_bad_iff xs).mp ⟨d, hd⟩ with ⟨hno, d', hd'⟩
+        exact h hno d' hd'
+    simp only [MatchResult.foldOrElse, orElse_mna_mem_iff, foldOrElse_no_ok_iff, ih]
+    constructor
+    · rintro ⟨hxO, hxsO, hxB, hxsB, hdisj⟩
+      have hnoO : ∀ v, MatchResult.ok v ∉ x :: xs := fun v hv ↦ by
+        rcases List.mem_cons.mp hv with h | hv'
+        · exact hxO v h.symm
+        · exact hxsO _ hv' v rfl
+      have hnoOT : ∀ v, MatchResult.ok v ∉ xs := fun v hv ↦ hnoO v (List.mem_cons_of_mem _ hv)
+      have hnoB : ∀ d, MatchResult.badRequest d ∉ x :: xs := fun d hd ↦ by
+        rcases List.mem_cons.mp hd with h | hd'
+        · exact hxB d h.symm
+        · exact hnoB_iff.mp hxsB hnoOT d hd'
+      rcases hdisj with ⟨ms, rfl, hm⟩ | ⟨_, _, ms, hms, hm⟩
+      · exact ⟨hnoO, hnoB, ms, List.mem_cons_self, hm⟩
+      · exact ⟨hnoO, hnoB, ms, List.mem_cons_of_mem _ hms, hm⟩
+    · rintro ⟨hnoO, hnoB, ms, hms, hm⟩
+      have hnoOT : ∀ v, MatchResult.ok v ∉ xs := fun v hv ↦ hnoO v (List.mem_cons_of_mem _ hv)
+      have hnoBT : ∀ d, MatchResult.badRequest d ∉ xs :=
+        fun d hd ↦ hnoB d (List.mem_cons_of_mem _ hd)
+      refine ⟨fun v hx ↦ hnoO v (hx ▸ List.mem_cons_self),
+        fun y hy v hy' ↦ hnoO v (List.mem_cons_of_mem _ (hy' ▸ hy)),
+        fun d hx ↦ hnoB d (hx ▸ List.mem_cons_self),
+        hnoB_iff.mpr fun _ ↦ hnoBT, ?_⟩
+      rcases List.mem_cons.mp hms with rfl | hms'
+      · exact Or.inl ⟨ms, rfl, hm⟩
+      · exact Or.inr ⟨hnoOT, hnoBT, ms, hms', hm⟩
 
-private theorem compiledRoute_matchAt_unique {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {s : S_in} (hwf : api.WellFormedAt s = true) {req : HttpRequest HttpBody}
-    {c₁ c₂ : CompiledRoute api} (hm₁ : c₁ ∈ api.compiledRoutes) (hm₂ : c₂ ∈ api.compiledRoutes)
-    {v₁ v₂ : api.toTransitionSpec.Req s}
-    (h₁ : c₁.matchAt s req = .ok v₁) (h₂ : c₂.matchAt s req = .ok v₂) :
-    v₁ = v₂ := by
-  have heq₁ := exists_compiledRoute_imp_api_matchRequestAt_ok api s hwf req c₁ v₁ hm₁ h₁
-  have heq₂ := exists_compiledRoute_imp_api_matchRequestAt_ok api s hwf req c₂ v₂ hm₂ h₂
-  exact MatchResult.ok.inj (heq₁.symm.trans heq₂)
+private theorem pairwise_disjoint_getElem {S_in S_out : Type} {api : ApiSpec S_in S_out}
+    (s : S_in) : ∀ (xs : List (CompiledRoute api)),
+      ((xs.map (·.mounted)).filter (·.isActive s) |>.map RoutePattern.ofMounted).Pairwise
+        (fun a b ↦ RoutePattern.disjoint a b) →
+      ∀ (i j : Nat) (hi : i < xs.length) (hj : j < xs.length), i ≠ j →
+        xs[i].mounted.isActive s = true → xs[j].mounted.isActive s = true →
+        RoutePattern.disjoint (RoutePattern.ofMounted xs[i].mounted)
+          (RoutePattern.ofMounted xs[j].mounted) = true
+  | [], _, _, _, hi, _, _, _, _ => by cases hi
+  | x :: rest, hp, 0, 0, _, _, hne, _, _ => absurd rfl hne
+  | x :: rest, hp, 0, j' + 1, _, hj, _, hai, haj => by
+    have hj' : j' < rest.length := Nat.lt_of_succ_lt_succ hj
+    have hai' : x.mounted.isActive s = true := hai
+    simp only [List.map_cons, List.filter_cons, hai', ↓reduceIte, List.pairwise_cons] at hp
+    exact hp.1 _ (List.mem_map.mpr ⟨rest[j']'hj' |>.mounted,
+      List.mem_filter.mpr ⟨List.mem_map.mpr ⟨rest[j']'hj', List.getElem_mem hj', rfl⟩, haj⟩, rfl⟩)
+  | x :: rest, hp, i' + 1, 0, hi, _, _, hai, haj => by
+    have hi' : i' < rest.length := Nat.lt_of_succ_lt_succ hi
+    have haj' : x.mounted.isActive s = true := haj
+    simp only [List.map_cons, List.filter_cons, haj', ↓reduceIte, List.pairwise_cons] at hp
+    have hd := hp.1 _ (List.mem_map.mpr ⟨rest[i']'hi' |>.mounted,
+      List.mem_filter.mpr ⟨List.mem_map.mpr ⟨rest[i']'hi', List.getElem_mem hi', rfl⟩, hai⟩, rfl⟩)
+    exact (RoutePattern.disjoint_symm _ _).symm ▸ hd
+  | x :: rest, hp, i' + 1, j' + 1, hi, hj, hne, hai, haj => by
+    have hp' : ((rest.map (·.mounted)).filter (·.isActive s) |>.map
+        RoutePattern.ofMounted).Pairwise (fun a b ↦ RoutePattern.disjoint a b) := by
+      cases hxa : x.mounted.isActive s <;>
+        simp only [List.map_cons, List.filter_cons, hxa, ↓reduceIte,
+          Bool.false_eq_true, List.pairwise_cons] at hp
+      · exact hp
+      · exact hp.2
+    exact pairwise_disjoint_getElem s rest hp' i' j'
+      (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hj) (by omega) hai haj
 
-private theorem matchCandidates_eq_ok_imp {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {s : S_in} {req : HttpRequest HttpBody} :
-    ∀ {cs : List (CompiledRoute api)} {v : api.toTransitionSpec.Req s},
-      matchCandidates s req cs = .ok v → ∃ r ∈ cs, r.matchAt s req = .ok v
-  | [], _, h => by simp [matchCandidates] at h
-  | r :: rs, v, h => by
-    rw [matchCandidates_cons, matchResult_orElse_eq_ok_iff] at h
-    rcases h with h1 | ⟨_, h2⟩
-    · exact ⟨r, by simp, h1⟩
-    · obtain ⟨r', hm, hr'⟩ := matchCandidates_eq_ok_imp h2
-      exact ⟨r', by simp [hm], hr'⟩
-
-private theorem exists_imp_matchCandidates_eq_ok {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {s : S_in} {req : HttpRequest HttpBody} :
-    ∀ {cs : List (CompiledRoute api)} {r : CompiledRoute api} {v : api.toTransitionSpec.Req s},
-      r ∈ cs → r.matchAt s req = .ok v →
-      (∀ r' ∈ cs, ∀ w, r'.matchAt s req = .ok w → w = v) →
-      matchCandidates s req cs = .ok v
-  | [], _, _, hm, _, _ => nomatch hm
-  | c :: cs, r, v, hm, hok, huniq => by
-    rw [matchCandidates_cons, matchResult_orElse_eq_ok_iff]
-    cases hc : c.matchAt s req with
-    | ok w => exact Or.inl (congrArg MatchResult.ok (huniq c (by simp) w hc))
-    | badRequest _ | methodNotAllowed _ | notFound =>
-      refine Or.inr ⟨by simp, ?_⟩
-      simp only [List.mem_cons] at hm
-      rcases hm with rfl | hmem
-      · simp [hc] at hok
-      · exact exists_imp_matchCandidates_eq_ok hmem hok
-          (fun r' hr' w hw ↦ huniq r' (by simp [hr']) w hw)
-
-private theorem matchCandidates_eq_notFound_iff {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {s : S_in} {req : HttpRequest HttpBody} :
-    ∀ {cs : List (CompiledRoute api)},
-      matchCandidates s req cs = .notFound ↔ ∀ c ∈ cs, c.ep.matchRequestAt s req = .notFound
-  | [] => by simp [matchCandidates]
-  | c :: cs => by
-    rw [matchCandidates_cons, matchResult_orElse_eq_notFound_iff, CompiledRoute.matchAt,
-      matchResult_map_eq_notFound_iff, matchCandidates_eq_notFound_iff]
-    simp
-
-private theorem api_matchRequestAt_eq_notFound_iff {S_in S_out : Type} :
-    ∀ (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody),
-      api.matchRequestAt s req = .notFound ↔
-        ∀ c ∈ api.compiledRoutes, c.ep.matchRequestAt s req = .notFound
-  | .empty, _, _ => by simp [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes]
-  | .endpoint ep, s, req => by
-    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.mem_singleton, forall_eq]
-    rfl
-  | .alt l r, s, req => by
-    change ((l.matchRequestAt s req).map Sum.inl).orElse ((r.matchRequestAt s req).map Sum.inr) =
-      .notFound ↔ _
-    rw [matchResult_orElse_eq_notFound_iff,
-      matchResult_map_eq_notFound_iff, matchResult_map_eq_notFound_iff,
-      api_matchRequestAt_eq_notFound_iff l, api_matchRequestAt_eq_notFound_iff r]
-    simp [ApiSpec.compiledRoutes, CompiledRoute.mapInject, or_imp, forall_and]
-
-/-- **Equivalence theorem.** For any `api` well-formed at state `s`, the compiled prefix trie
-accepts the exact same typed requests as `ApiSpec.matchRequestAt`. -/
+/-- Under `api.WellFormedAt s = true`, `RouteTrie` matching accepts the exact same typed
+requests as `ApiSpec.matchRequestAt`. -/
 theorem matchRequestAt_compile_ok_iff {S_in S_out : Type}
     (api : ApiSpec S_in S_out) (s : S_in) (hwf : api.WellFormedAt s = true)
     (req : HttpRequest HttpBody) (v : api.toTransitionSpec.Req s) :
     (compile api).matchRequestAt s req = .ok v ↔ api.matchRequestAt s req = .ok v := by
-  rw [matchRequestAt, api_matchRequestAt_ok_iff api s hwf req v]
+  rw [matchRequestAt, matchCandidates_eq_foldOrElse, api_matchRequestAt_eq_foldOrElse]
+  have hmem_ok : ∀ w,
+      MatchResult.ok w ∈ (((compile api).trie.lookup req.path).filterMap
+        ((compile api).routes[·]?)).map (·.matchAt s req) ↔
+      MatchResult.ok w ∈ api.compiledRoutes.map (·.matchAt s req) := fun w ↦ by
+    simp only [List.mem_map, mem_candidates_iff]
+    exact ⟨fun ⟨c, ⟨hc, _⟩, hok⟩ ↦ ⟨c, hc, hok⟩,
+      fun ⟨c, hc, hok⟩ ↦ ⟨c, ⟨hc, (compiledRoute_ok_props hc s req w hok).2.2⟩, hok⟩⟩
+  have huniq : ∀ w₁ w₂,
+      MatchResult.ok w₁ ∈ api.compiledRoutes.map (·.matchAt s req) →
+      MatchResult.ok w₂ ∈ api.compiledRoutes.map (·.matchAt s req) → w₁ = w₂ := by
+    intro w₁ w₂ h1 h2
+    simp only [List.mem_map] at h1 h2
+    rcases h1 with ⟨c₁, hc₁, hok₁⟩; rcases h2 with ⟨c₂, hc₂, hok₂⟩
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hc₁
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hc₂
+    by_cases hij : i = j
+    · subst hij; exact MatchResult.ok.inj (hok₁.symm.trans hok₂)
+    · obtain ⟨ha₁, hm₁, hp₁⟩ := compiledRoute_ok_props (List.getElem_mem hi) s req w₁ hok₁
+      obtain ⟨ha₂, hm₂, hp₂⟩ := compiledRoute_ok_props (List.getElem_mem hj) s req w₂ hok₂
+      have hpw : ((api.compiledRoutes.map (·.mounted)).filter (·.isActive s) |>.map
+          RoutePattern.ofMounted).Pairwise (fun a b ↦ RoutePattern.disjoint a b) := by
+        simp only [ApiSpec.WellFormedAt, ApiSpec.endpointsWF, ApiSpec.activeEndpoints,
+          Bool.and_eq_true] at hwf
+        rw [ApiSpec.map_mounted_compiledRoutes]
+        exact of_decide_eq_true hwf.2
+      have hdisj := pairwise_disjoint_getElem s api.compiledRoutes hpw i j hi hj hij ha₁ ha₂
+      simp only [RoutePattern.disjoint, RoutePattern.ofMounted, MountedEndpoint.routePattern,
+        Bool.or_eq_true] at hdisj
+      rcases hdisj with hmne | hpd
+      · exact absurd (hm₁.symm.trans hm₂) (of_decide_eq_true hmne)
+      · dsimp only [CompiledRoute.pathPattern] at hp₁ hp₂
+        exact absurd hp₂ (by rw [PathPattern.not_matches_of_disjoint hpd hp₁]; decide)
   constructor
   · intro h
-    obtain ⟨c, hc, hcm⟩ := matchCandidates_eq_ok_imp h
-    exact ⟨c, ((mem_lookup_compile api req.path c).mp hc).1, hcm⟩
-  · rintro ⟨c, hc, hcm⟩
-    have hpat := (compiledRoute_matchAt_active_and_pat hc hcm).2.2
-    have hmemTrie := (mem_lookup_compile api req.path c).mpr ⟨hc, hpat⟩
-    refine exists_imp_matchCandidates_eq_ok hmemTrie hcm fun c' hc' w hw ↦ ?_
-    exact compiledRoute_matchAt_unique hwf ((mem_lookup_compile api req.path c').mp hc').1 hc hw hcm
+    have hmem := (hmem_ok v).mp (foldOrElse_eq_ok_imp_mem _ v h)
+    exact mem_ok_imp_foldOrElse_eq_ok _ v hmem fun w hw ↦ huniq w v hw hmem
+  · intro h
+    have hmem := foldOrElse_eq_ok_imp_mem _ v h
+    have hmemT := (hmem_ok v).mpr hmem
+    exact mem_ok_imp_foldOrElse_eq_ok _ v hmemT fun w hw ↦ huniq w v ((hmem_ok w).mp hw) hmem
 
-/-- **404 equivalence.** Trie and linear matching agree unconditionally on `.notFound`. -/
+/-- `RouteTrie` and linear matching agree unconditionally on `404 Not Found`. -/
 theorem matchRequestAt_compile_notFound_iff {S_in S_out : Type}
     (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody) :
     (compile api).matchRequestAt s req = .notFound ↔ api.matchRequestAt s req = .notFound := by
-  rw [matchRequestAt, matchCandidates_eq_notFound_iff, api_matchRequestAt_eq_notFound_iff]
+  rw [matchRequestAt, matchCandidates_eq_foldOrElse, api_matchRequestAt_eq_foldOrElse,
+    foldOrElse_eq_notFound_iff, foldOrElse_eq_notFound_iff]
+  simp only [List.mem_map, mem_candidates_iff]
   constructor
-  · intro h c hc
-    cases hpat : PathPattern.matchesPath c.pathPattern req.path with
-    | false => exact endpoint_matchRequestAt_notFound_of_not_matches hpat
-    | true => exact h c ((mem_lookup_compile api req.path c).mpr ⟨hc, hpat⟩)
-  · intro h c hc
-    exact h c ((mem_lookup_compile api req.path c).mp hc).1
+  · intro h _ hmem
+    rcases hmem with ⟨c, hc, rfl⟩
+    cases hm : PathPattern.matchesPath c.pathPattern req.path
+    · exact compiledRoute_notFound_of_not_matches hc s req hm
+    · exact h _ ⟨c, ⟨hc, hm⟩, rfl⟩
+  · intro h _ hmem
+    rcases hmem with ⟨c, ⟨hc, _⟩, rfl⟩
+    exact h _ ⟨c, hc, rfl⟩
 
-private theorem matchResult_orElse_isBadRequest_iff {α : Type} {x y : MatchResult α} :
-    (∃ d, x.orElse y = .badRequest d) ↔
-      (∀ a, x ≠ .ok a) ∧ (∀ b, y ≠ .ok b) ∧
-        ((∃ d, x = .badRequest d) ∨ (∃ d, y = .badRequest d)) := by
-  cases x <;> cases y <;> simp [MatchResult.orElse]
-
-private theorem matchResult_map_isBadRequest_iff {α β : Type} {f : α → β} {m : MatchResult α} :
-    (∃ d, m.map f = .badRequest d) ↔ ∃ d, m = .badRequest d := by
-  cases m <;> simp [MatchResult.map]
-
-private theorem matchResult_map_isOk_iff {α β : Type} {f : α → β} {m : MatchResult α} :
-    (∀ b, m.map f ≠ .ok b) ↔ ∀ a, m ≠ .ok a := by
-  cases m <;> simp [MatchResult.map]
-
-private theorem matchCandidates_no_ok_iff {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {s : S_in} {req : HttpRequest HttpBody} :
-    ∀ {cs : List (CompiledRoute api)},
-      (∀ v, matchCandidates s req cs ≠ .ok v) ↔
-        ∀ c ∈ cs, ∀ x, c.ep.matchRequestAt s req ≠ .ok x
-  | [] => by simp [matchCandidates]
-  | c :: cs => by
-    rw [matchCandidates_cons]
-    have h1 : (∀ v, ((c.matchAt s req).orElse (matchCandidates s req cs)) ≠ .ok v) ↔
-        (∀ v, c.matchAt s req ≠ .ok v) ∧ (∀ v, matchCandidates s req cs ≠ .ok v) := by
-      cases c.matchAt s req <;> cases matchCandidates s req cs <;> simp [MatchResult.orElse]
-    rw [h1, CompiledRoute.matchAt, matchResult_map_isOk_iff, matchCandidates_no_ok_iff]
-    simp
-
-private theorem api_matchRequestAt_no_ok_iff {S_in S_out : Type} :
-    ∀ (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody),
-      (∀ v, api.matchRequestAt s req ≠ .ok v) ↔
-        ∀ c ∈ api.compiledRoutes, ∀ x, c.ep.matchRequestAt s req ≠ .ok x
-  | .empty, _, _ => by simp [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes]
-  | .endpoint ep, s, req => by
-    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.mem_singleton, forall_eq]
-    rfl
-  | .alt l r, s, req => by
-    have h1 : (∀ v : l.toTransitionSpec.Req s ⊕ r.toTransitionSpec.Req s,
-          ((l.matchRequestAt s req).map Sum.inl).orElse
-            ((r.matchRequestAt s req).map Sum.inr) ≠ .ok v) ↔
-        (∀ v : l.toTransitionSpec.Req s ⊕ r.toTransitionSpec.Req s,
-          (l.matchRequestAt s req).map Sum.inl ≠ .ok v) ∧
-        (∀ v : l.toTransitionSpec.Req s ⊕ r.toTransitionSpec.Req s,
-          (r.matchRequestAt s req).map Sum.inr ≠ .ok v) := by
-      cases l.matchRequestAt s req <;> cases r.matchRequestAt s req <;>
-        simp [MatchResult.orElse, MatchResult.map]
-    change (∀ v : l.toTransitionSpec.Req s ⊕ r.toTransitionSpec.Req s,
-        ((l.matchRequestAt s req).map Sum.inl).orElse
-          ((r.matchRequestAt s req).map Sum.inr) ≠ .ok v) ↔ _
-    rw [h1, matchResult_map_isOk_iff, matchResult_map_isOk_iff,
-      api_matchRequestAt_no_ok_iff l, api_matchRequestAt_no_ok_iff r]
-    simp [ApiSpec.compiledRoutes, CompiledRoute.mapInject, or_imp, forall_and]
-
-private theorem matchCandidates_exists_bad_iff {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {s : S_in} {req : HttpRequest HttpBody} :
-    ∀ {cs : List (CompiledRoute api)},
-      (∃ d, matchCandidates s req cs = .badRequest d) ↔
-        (∀ c ∈ cs, ∀ x, c.ep.matchRequestAt s req ≠ .ok x) ∧
-          ∃ c ∈ cs, ∃ d, c.ep.matchRequestAt s req = .badRequest d
-  | [] => by simp [matchCandidates]
-  | c :: cs => by
-    rw [matchCandidates_cons, matchResult_orElse_isBadRequest_iff, CompiledRoute.matchAt,
-      matchResult_map_isOk_iff, matchResult_map_isBadRequest_iff, matchCandidates_no_ok_iff,
-      matchCandidates_exists_bad_iff]
-    constructor
-    · rintro ⟨hnc, hncs, hc | ⟨_, hcs⟩⟩
-      · exact ⟨fun c' h' ↦ (List.mem_cons.mp h').elim (fun h ↦ h ▸ hnc) (hncs c'),
-          ⟨c, List.mem_cons_self, hc⟩⟩
-      · exact ⟨fun c' h' ↦ (List.mem_cons.mp h').elim (fun h ↦ h ▸ hnc) (hncs c'),
-          let ⟨c', hm, hd⟩ := hcs; ⟨c', List.mem_cons_of_mem _ hm, hd⟩⟩
-    · rintro ⟨hall, ⟨c', hm, hd⟩⟩
-      refine ⟨hall c List.mem_cons_self, fun y hy ↦ hall y (List.mem_cons_of_mem _ hy), ?_⟩
-      rcases List.mem_cons.mp hm with rfl | hmem
-      · exact Or.inl hd
-      · exact Or.inr ⟨fun y hy ↦ hall y (List.mem_cons_of_mem _ hy), ⟨c', hmem, hd⟩⟩
-
-private theorem api_matchRequestAt_exists_bad_iff {S_in S_out : Type} :
-    ∀ (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody),
-      (∃ d, api.matchRequestAt s req = .badRequest d) ↔
-        (∀ c ∈ api.compiledRoutes, ∀ x, c.ep.matchRequestAt s req ≠ .ok x) ∧
-          ∃ c ∈ api.compiledRoutes, ∃ d, c.ep.matchRequestAt s req = .badRequest d
-  | .empty, _, _ => by simp [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes]
-  | .endpoint ep, s, req => by
-    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.mem_singleton, forall_eq,
-      exists_eq_left]
-    constructor
-    · rintro ⟨d, hd⟩
-      exact ⟨(fun x hx ↦ by rw [hd] at hx; cases hx), d, hd⟩
-    · exact And.right
-  | .alt l r, s, req => by
-    change (∃ d, ((l.matchRequestAt s req).map Sum.inl).orElse
-        ((r.matchRequestAt s req).map Sum.inr) = .badRequest d) ↔ _
-    rw [matchResult_orElse_isBadRequest_iff,
-      matchResult_map_isOk_iff, matchResult_map_isOk_iff,
-      matchResult_map_isBadRequest_iff, matchResult_map_isBadRequest_iff,
-      api_matchRequestAt_no_ok_iff l, api_matchRequestAt_no_ok_iff r,
-      api_matchRequestAt_exists_bad_iff l, api_matchRequestAt_exists_bad_iff r]
-    simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map, CompiledRoute.mapInject]
-    constructor
-    · rintro ⟨hnl, hnr, ⟨_, ⟨c, hc, hd⟩⟩ | ⟨_, ⟨c, hc, hd⟩⟩⟩
-      · refine ⟨fun y hy ↦ ?_, ⟨c.mapInject _, Or.inl ⟨c, hc, rfl⟩, hd⟩⟩
-        rcases hy with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩
-        · exact hnl c' hc'
-        · exact hnr c' hc'
-      · refine ⟨fun y hy ↦ ?_, ⟨c.mapInject _, Or.inr ⟨c, hc, rfl⟩, hd⟩⟩
-        rcases hy with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩
-        · exact hnl c' hc'
-        · exact hnr c' hc'
-    · rintro ⟨hall, ⟨_, (⟨c, hc, rfl⟩ | ⟨c, hc, rfl⟩), hd⟩⟩
-      · refine ⟨fun c' hc' ↦ hall _ (Or.inl ⟨c', hc', rfl⟩),
-          fun c' hc' ↦ hall _ (Or.inr ⟨c', hc', rfl⟩),
-          Or.inl ⟨fun c' hc' ↦ hall _ (Or.inl ⟨c', hc', rfl⟩), ⟨c, hc, hd⟩⟩⟩
-      · refine ⟨fun c' hc' ↦ hall _ (Or.inl ⟨c', hc', rfl⟩),
-          fun c' hc' ↦ hall _ (Or.inr ⟨c', hc', rfl⟩),
-          Or.inr ⟨fun c' hc' ↦ hall _ (Or.inr ⟨c', hc', rfl⟩), ⟨c, hc, hd⟩⟩⟩
-
-private theorem endpoint_matchRequestAt_not_notFound_imp_path {S_in S_out : Type}
-    {ep : Endpoint S_in S_out} {s : S_in} {req : HttpRequest HttpBody}
-    (hne : ep.matchRequestAt s req ≠ .notFound) :
-    PathPattern.matchesPath (RequestSpec.pathPattern ep.parts) req.path = true := by
-  cases h : PathPattern.matchesPath (RequestSpec.pathPattern ep.parts) req.path with
-  | true => rfl
-  | false => exact absurd (endpoint_matchRequestAt_notFound_of_not_matches h) hne
-
-/-- **400 equivalence.** Trie and linear matching agree unconditionally on returning
-`.badRequest` (specific error detail order may differ if `api` is not well-formed). -/
+/-- `RouteTrie` and linear matching agree unconditionally on `400 Bad Request`. -/
 theorem matchRequestAt_compile_badRequest_iff {S_in S_out : Type}
     (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody) :
     (∃ d, (compile api).matchRequestAt s req = .badRequest d) ↔
       ∃ d, api.matchRequestAt s req = .badRequest d := by
-  rw [matchRequestAt, matchCandidates_exists_bad_iff, api_matchRequestAt_exists_bad_iff]
-  constructor
-  · rintro ⟨hno, ⟨c, hc, d, hd⟩⟩
-    refine ⟨fun c' hc' x hx ↦ ?_, ⟨c, ((mem_lookup_compile api req.path c).mp hc).1, d, hd⟩⟩
-    have hpat := (endpoint_matchRequestAt_ok_props hx).2.2
-    exact hno c' ((mem_lookup_compile api req.path c').mpr ⟨hc', hpat⟩) x hx
-  · rintro ⟨hno, ⟨c, hc, d, hd⟩⟩
-    have hpat := endpoint_matchRequestAt_not_notFound_imp_path (by rw [hd]; simp)
-    exact ⟨fun c' hc' ↦ hno c' ((mem_lookup_compile api req.path c').mp hc').1,
-      ⟨c, (mem_lookup_compile api req.path c).mpr ⟨hc, hpat⟩, d, hd⟩⟩
+  rw [matchRequestAt, matchCandidates_eq_foldOrElse, api_matchRequestAt_eq_foldOrElse,
+    foldOrElse_exists_bad_iff, foldOrElse_exists_bad_iff]
+  have hnon : ∀ (r : MatchResult (api.toTransitionSpec.Req s)),
+      r ≠ .notFound → ∀ c ∈ api.compiledRoutes, c.matchAt s req = r →
+      PathPattern.matchesPath c.pathPattern req.path = true :=
+    fun _ hne _ hc heq ↦ (compiledRoute_match_props hc s req (heq.symm ▸ hne)).2
+  simp only [List.mem_map, mem_candidates_iff]
+  constructor <;> rintro ⟨hno, d, c, hcm, hd⟩
+  · exact ⟨fun v ⟨c2, hc2, hok⟩ ↦ hno v ⟨c2, ⟨hc2, hnon (.ok v) (by simp) c2 hc2 hok⟩, hok⟩,
+      d, c, hcm.1, hd⟩
+  · exact ⟨fun v ⟨c2, hcm2, hok⟩ ↦ hno v ⟨c2, hcm2.1, hok⟩,
+      d, c, ⟨hcm, hnon (.badRequest d) (by simp) c hcm hd⟩, hd⟩
 
-private theorem mem_eraseDupsBy_loop_eq {α : Type} [DecidableEq α] :
-    ∀ (xs acc : List α) (m : α),
-      m ∈ List.eraseDupsBy.loop (fun a b ↦ decide (a = b)) xs acc ↔ m ∈ xs ∨ m ∈ acc
-  | [], acc, m => by simp [List.eraseDupsBy.loop]
-  | x :: xs, acc, m => by
-    rw [List.eraseDupsBy.loop]
-    cases hmem : acc.any (fun a ↦ decide (x = a)) with
-    | true =>
-      dsimp only [Bool.cond_true]
-      rw [mem_eraseDupsBy_loop_eq]
-      have hx : x ∈ acc := by
-        obtain ⟨a, ha, heq⟩ := List.any_eq_true.mp hmem
-        exact (of_decide_eq_true heq) ▸ ha
-      constructor
-      · rintro (h | h)
-        · exact Or.inl (List.mem_cons_of_mem _ h)
-        · exact Or.inr h
-      · rintro (h | h)
-        · rcases List.mem_cons.mp h with rfl | h'
-          · exact Or.inr hx
-          · exact Or.inl h'
-        · exact Or.inr h
-    | false =>
-      dsimp only [Bool.cond_false]
-      rw [mem_eraseDupsBy_loop_eq]
-      simp only [List.mem_cons]
-      tauto
-
-private theorem mem_eraseDupsBy_eq_iff {α : Type} [DecidableEq α] (xs : List α) (m : α) :
-    m ∈ xs.eraseDupsBy (fun a b ↦ decide (a = b)) ↔ m ∈ xs := by
-  simp [List.eraseDupsBy, mem_eraseDupsBy_loop_eq]
-
-private theorem matchResult_orElse_methodNotAllowed_iff {α : Type} {x y : MatchResult α}
-    {m : Std.Http.Method} :
-    (∃ ms, x.orElse y = .methodNotAllowed ms ∧ m ∈ ms) ↔
-      (∀ a, x ≠ .ok a) ∧ (∀ b, y ≠ .ok b) ∧
-      (∀ d, x ≠ .badRequest d) ∧ (∀ d, y ≠ .badRequest d) ∧
-      ((∃ ms, x = .methodNotAllowed ms ∧ m ∈ ms) ∨
-        (∃ ms, y = .methodNotAllowed ms ∧ m ∈ ms)) := by
-  cases x <;> cases y <;>
-    simp only [MatchResult.orElse, ne_eq, reduceCtorEq, not_false_eq_true, implies_true,
-      MatchResult.methodNotAllowed.injEq, exists_eq_left', true_and, false_and, and_false,
-      exists_false, or_false, false_or, mem_eraseDupsBy_eq_iff, List.mem_append] <;>
-    tauto
-
-private theorem matchResult_map_methodNotAllowed_iff {α β : Type} {f : α → β}
-    {r : MatchResult α} {m : Std.Http.Method} :
-    (∃ ms, r.map f = .methodNotAllowed ms ∧ m ∈ ms) ↔
-      ∃ ms, r = .methodNotAllowed ms ∧ m ∈ ms := by
-  cases r <;> simp [MatchResult.map]
-
-private theorem matchResult_map_no_bad_iff {α β : Type} {f : α → β} {r : MatchResult α} :
-    (∀ d, r.map f ≠ .badRequest d) ↔ ∀ d, r ≠ .badRequest d := by
-  cases r <;> simp [MatchResult.map]
-
-private theorem matchCandidates_no_bad_iff {S_in S_out : Type} {api : ApiSpec S_in S_out}
-    {s : S_in} {req : HttpRequest HttpBody} :
-    ∀ {cs : List (CompiledRoute api)},
-      (∀ d, matchCandidates s req cs ≠ .badRequest d) ↔
-        ¬∃ d, matchCandidates s req cs = .badRequest d := by
-  intro cs
-  simp
-
-private theorem matchCandidates_methodNotAllowed_iff {S_in S_out : Type}
-    {api : ApiSpec S_in S_out} {s : S_in} {req : HttpRequest HttpBody}
-    {m : Std.Http.Method} :
-    ∀ {cs : List (CompiledRoute api)},
-      (∃ ms, matchCandidates s req cs = .methodNotAllowed ms ∧ m ∈ ms) ↔
-        (∀ c ∈ cs, ∀ x, c.ep.matchRequestAt s req ≠ .ok x) ∧
-        (∀ c ∈ cs, ∀ d, c.ep.matchRequestAt s req ≠ .badRequest d) ∧
-        ∃ c ∈ cs, ∃ ms, c.ep.matchRequestAt s req = .methodNotAllowed ms ∧ m ∈ ms
-  | [] => by simp [matchCandidates]
-  | c :: cs => by
-    rw [matchCandidates_cons, matchResult_orElse_methodNotAllowed_iff, CompiledRoute.matchAt,
-      matchResult_map_isOk_iff, matchResult_map_no_bad_iff, matchResult_map_methodNotAllowed_iff,
-      matchCandidates_no_ok_iff, matchCandidates_no_bad_iff, matchCandidates_exists_bad_iff,
-      matchCandidates_methodNotAllowed_iff]
-    constructor
-    · rintro ⟨hnc, hncs, hbc, hbcs, hm | ⟨_, _, hms⟩⟩
-      · refine ⟨fun y hy ↦ (List.mem_cons.mp hy).elim (fun h ↦ h ▸ hnc) (hncs y),
-          fun y hy ↦ (List.mem_cons.mp hy).elim (fun h ↦ h ▸ hbc) (fun hy' d hd ↦
-            hbcs ⟨hncs, y, hy', d, hd⟩),
-          ⟨c, List.mem_cons_self, hm⟩⟩
-      · obtain ⟨y, hy, hmy⟩ := hms
-        refine ⟨fun z hz ↦ (List.mem_cons.mp hz).elim (fun h ↦ h ▸ hnc) (hncs z),
-          fun z hz ↦ (List.mem_cons.mp hz).elim (fun h ↦ h ▸ hbc) (fun hz' d hd ↦
-            hbcs ⟨hncs, z, hz', d, hd⟩),
-          ⟨y, List.mem_cons_of_mem _ hy, hmy⟩⟩
-    · rintro ⟨hno, hnb, ⟨y, hy, hmy⟩⟩
-      have hncs : ∀ z ∈ cs, ∀ x, z.ep.matchRequestAt s req ≠ .ok x :=
-        fun z hz ↦ hno z (List.mem_cons_of_mem _ hz)
-      refine ⟨hno c List.mem_cons_self, hncs, hnb c List.mem_cons_self,
-        fun ⟨_, z, hz, d, hd⟩ ↦ hnb z (List.mem_cons_of_mem _ hz) d hd, ?_⟩
-      rcases List.mem_cons.mp hy with rfl | hmem
-      · exact Or.inl hmy
-      · exact Or.inr ⟨hncs, fun z hz ↦ hnb z (List.mem_cons_of_mem _ hz), ⟨y, hmem, hmy⟩⟩
-
-private theorem api_matchRequestAt_methodNotAllowed_iff {S_in S_out : Type}
-    {m : Std.Http.Method} :
-    ∀ (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody),
-      (∃ ms, api.matchRequestAt s req = .methodNotAllowed ms ∧ m ∈ ms) ↔
-        (∀ c ∈ api.compiledRoutes, ∀ x, c.ep.matchRequestAt s req ≠ .ok x) ∧
-        (∀ c ∈ api.compiledRoutes, ∀ d, c.ep.matchRequestAt s req ≠ .badRequest d) ∧
-        ∃ c ∈ api.compiledRoutes, ∃ ms, c.ep.matchRequestAt s req = .methodNotAllowed ms ∧ m ∈ ms
-  | .empty, _, _ => by simp [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes]
-  | .endpoint ep, s, req => by
-    simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.mem_singleton, forall_eq,
-      exists_eq_left]
-    constructor
-    · rintro ⟨ms, hm, hmem⟩
-      exact ⟨(fun x hx ↦ by rw [hm] at hx; cases hx),
-        (fun d hd ↦ by rw [hm] at hd; cases hd), ms, hm, hmem⟩
-    · exact fun ⟨_, _, h⟩ ↦ h
-  | .alt l r, s, req => by
-    change (∃ ms, ((l.matchRequestAt s req).map Sum.inl).orElse
-        ((r.matchRequestAt s req).map Sum.inr) = .methodNotAllowed ms ∧ m ∈ ms) ↔ _
-    have hnbL : (∀ d, l.matchRequestAt s req ≠ .badRequest d) ↔
-        ¬∃ d, l.matchRequestAt s req = .badRequest d := by simp
-    have hnbR : (∀ d, r.matchRequestAt s req ≠ .badRequest d) ↔
-        ¬∃ d, r.matchRequestAt s req = .badRequest d := by simp
-    rw [matchResult_orElse_methodNotAllowed_iff,
-      matchResult_map_isOk_iff, matchResult_map_isOk_iff,
-      matchResult_map_no_bad_iff, matchResult_map_no_bad_iff,
-      matchResult_map_methodNotAllowed_iff, matchResult_map_methodNotAllowed_iff,
-      api_matchRequestAt_no_ok_iff l, api_matchRequestAt_no_ok_iff r,
-      hnbL, hnbR,
-      api_matchRequestAt_exists_bad_iff l, api_matchRequestAt_exists_bad_iff r,
-      api_matchRequestAt_methodNotAllowed_iff l, api_matchRequestAt_methodNotAllowed_iff r]
-    simp only [ApiSpec.compiledRoutes, List.mem_append, List.mem_map, CompiledRoute.mapInject]
-    constructor
-    · rintro ⟨hnl, hnr, hbl, hbr, ⟨_, _, ⟨c, hc, hmc⟩⟩ | ⟨_, _, ⟨c, hc, hmc⟩⟩⟩
-      · refine ⟨fun y hy ↦ ?_, fun y hy d hd ↦ ?_,
-          ⟨c.mapInject _, Or.inl ⟨c, hc, rfl⟩, hmc⟩⟩
-        · rcases hy with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩
-          · exact hnl c' hc'
-          · exact hnr c' hc'
-        · rcases hy with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩
-          · exact hbl ⟨hnl, c', hc', d, hd⟩
-          · exact hbr ⟨hnr, c', hc', d, hd⟩
-      · refine ⟨fun y hy ↦ ?_, fun y hy d hd ↦ ?_,
-          ⟨c.mapInject _, Or.inr ⟨c, hc, rfl⟩, hmc⟩⟩
-        · rcases hy with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩
-          · exact hnl c' hc'
-          · exact hnr c' hc'
-        · rcases hy with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩
-          · exact hbl ⟨hnl, c', hc', d, hd⟩
-          · exact hbr ⟨hnr, c', hc', d, hd⟩
-    · rintro ⟨hno, hnb, ⟨_, (⟨c, hc, rfl⟩ | ⟨c, hc, rfl⟩), hmc⟩⟩
-      · refine ⟨fun c' hc' ↦ hno _ (Or.inl ⟨c', hc', rfl⟩),
-          fun c' hc' ↦ hno _ (Or.inr ⟨c', hc', rfl⟩),
-          fun ⟨_, c', hc', d, hd⟩ ↦ hnb _ (Or.inl ⟨c', hc', rfl⟩) d hd,
-          fun ⟨_, c', hc', d, hd⟩ ↦ hnb _ (Or.inr ⟨c', hc', rfl⟩) d hd,
-          Or.inl ⟨fun c' hc' ↦ hno _ (Or.inl ⟨c', hc', rfl⟩),
-            fun c' hc' ↦ hnb _ (Or.inl ⟨c', hc', rfl⟩), ⟨c, hc, hmc⟩⟩⟩
-      · refine ⟨fun c' hc' ↦ hno _ (Or.inl ⟨c', hc', rfl⟩),
-          fun c' hc' ↦ hno _ (Or.inr ⟨c', hc', rfl⟩),
-          fun ⟨_, c', hc', d, hd⟩ ↦ hnb _ (Or.inl ⟨c', hc', rfl⟩) d hd,
-          fun ⟨_, c', hc', d, hd⟩ ↦ hnb _ (Or.inr ⟨c', hc', rfl⟩) d hd,
-          Or.inr ⟨fun c' hc' ↦ hno _ (Or.inr ⟨c', hc', rfl⟩),
-            fun c' hc' ↦ hnb _ (Or.inr ⟨c', hc', rfl⟩), ⟨c, hc, hmc⟩⟩⟩
-
-/-- **405 equivalence.** Trie and linear matching agree unconditionally on `.methodNotAllowed`
-and the exact set of allowed HTTP methods (header order may differ from declaration order). -/
+/-- `RouteTrie` and linear matching agree unconditionally on the `405 Allow` method set. -/
 theorem matchRequestAt_compile_methodNotAllowed_iff {S_in S_out : Type}
     (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody) (m : Std.Http.Method) :
     (∃ ms, (compile api).matchRequestAt s req = .methodNotAllowed ms ∧ m ∈ ms) ↔
       ∃ ms, api.matchRequestAt s req = .methodNotAllowed ms ∧ m ∈ ms := by
-  rw [matchRequestAt, matchCandidates_methodNotAllowed_iff,
-    api_matchRequestAt_methodNotAllowed_iff]
-  constructor
-  · rintro ⟨hno, hnb, ⟨c, hc, ms, hm, hmem⟩⟩
-    refine ⟨fun c' hc' x hx ↦ ?_, fun c' hc' d hd ↦ ?_,
-      ⟨c, ((mem_lookup_compile api req.path c).mp hc).1, ms, hm, hmem⟩⟩
-    · exact hno c' ((mem_lookup_compile api req.path c').mpr
-        ⟨hc', (endpoint_matchRequestAt_ok_props hx).2.2⟩) x hx
-    · exact hnb c' ((mem_lookup_compile api req.path c').mpr
-        ⟨hc', endpoint_matchRequestAt_not_notFound_imp_path (by rw [hd]; simp)⟩) d hd
-  · rintro ⟨hno, hnb, ⟨c, hc, ms, hm, hmem⟩⟩
-    have hpat := endpoint_matchRequestAt_not_notFound_imp_path (by rw [hm]; simp)
-    exact ⟨fun c' hc' ↦ hno c' ((mem_lookup_compile api req.path c').mp hc').1,
-      fun c' hc' ↦ hnb c' ((mem_lookup_compile api req.path c').mp hc').1,
-      ⟨c, (mem_lookup_compile api req.path c).mpr ⟨hc, hpat⟩, ms, hm, hmem⟩⟩
+  rw [matchRequestAt, matchCandidates_eq_foldOrElse, api_matchRequestAt_eq_foldOrElse,
+    foldOrElse_methodNotAllowed_iff, foldOrElse_methodNotAllowed_iff]
+  have hnon : ∀ (r : MatchResult (api.toTransitionSpec.Req s)),
+      r ≠ .notFound → ∀ c ∈ api.compiledRoutes, c.matchAt s req = r →
+      PathPattern.matchesPath c.pathPattern req.path = true :=
+    fun _ hne _ hc heq ↦ (compiledRoute_match_props hc s req (heq.symm ▸ hne)).2
+  simp only [List.mem_map, mem_candidates_iff]
+  constructor <;> rintro ⟨hnoO, hnoB, ms, ⟨c, hcm, hms⟩, hm⟩
+  · exact ⟨fun v ⟨c2, hc2, hok⟩ ↦ hnoO v ⟨c2, ⟨hc2, hnon (.ok v) (by simp) c2 hc2 hok⟩, hok⟩,
+      fun d ⟨c2, hc2, hb⟩ ↦ hnoB d ⟨c2, ⟨hc2, hnon (.badRequest d) (by simp) c2 hc2 hb⟩, hb⟩,
+      ms, ⟨c, hcm.1, hms⟩, hm⟩
+  · exact ⟨fun v ⟨c2, hcm2, hok⟩ ↦ hnoO v ⟨c2, hcm2.1, hok⟩,
+      fun d ⟨c2, hcm2, hb⟩ ↦ hnoB d ⟨c2, hcm2.1, hb⟩,
+      ms, ⟨c, ⟨hcm, hnon (.methodNotAllowed ms) (by simp) c hcm hms⟩, hms⟩, hm⟩
 
-/-- Matching an encoded request at state `s` via the compiled prefix trie always recovers
-the exact typed request whenever `api` is lawful and well-formed at `s`. -/
+/-- Round-trip matching theorem for a compiled `RouteTrie`. -/
 theorem matchRequestAt_compile_encodeRequestAt {S_in S_out : Type}
     (api : ApiSpec S_in S_out) (hl : api.Lawful) (s : S_in) (hwf : api.WellFormedAt s = true)
     (req : api.toTransitionSpec.Req s) :
@@ -885,93 +1107,5 @@ theorem matchRequestAt_compile_encodeRequestAt {S_in S_out : Type}
     (ApiSpec.matchRequestAt_encodeRequestAt api hl s hwf req)
 
 end RouteTrie
-
-/-! ## Stateless trie-backed HTTP server middleware -/
-
-/-- Server routing middleware backed by a prefix trie compiled once at construction time. -/
-@[simps]
-def httpServerFast (api : ApiSpec PUnit PUnit) :
-    Middleware (HttpWire HttpBody) api.toPFunctor :=
-  let trie := RouteTrie.compile api
-  { toFun := fun req ↦
-      match (trie.matchRequestAt PUnit.unit req).toExcept with
-      | .error err => FreeM.pure err.toHttpResponse
-      | .ok typedReq =>
-        FreeM.liftBind (P := api.toPFunctor) typedReq fun resp ↦
-          FreeM.pure (api.encodeResponseAt PUnit.unit typedReq resp) }
-
-/-- Trie-backed server routing middleware for handlers that may short-circuit with `HttpError`. -/
-@[simps]
-def httpServerFastExcept (api : ApiSpec PUnit PUnit) :
-    Middleware (HttpWire HttpBody) (api.toPFunctor.withExcept HttpError) :=
-  let trie := RouteTrie.compile api
-  { toFun := fun req ↦
-      match (trie.matchRequestAt PUnit.unit req).toExcept with
-      | .error err => FreeM.pure err.toHttpResponse
-      | .ok typedReq =>
-        FreeM.liftBind (P := api.toPFunctor.withExcept HttpError) typedReq fun
-          | .error httpErr => FreeM.pure httpErr.toHttpResponse
-          | .ok resp => FreeM.pure (api.encodeResponseAt PUnit.unit typedReq resp) }
-
-/-- `httpServerFast` invokes the underlying typed API handler at most once per HTTP request. -/
-theorem httpServerFast_withinCharge (api : ApiSpec PUnit PUnit) :
-    (httpServerFast api).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
-  intro req
-  cases h : ((RouteTrie.compile api).matchRequestAt PUnit.unit req).toExcept with
-  | error _ => simp [httpServerFast_apply, h]
-  | ok _ =>
-    simp only [httpServerFast_apply, h]
-    exact ⟨Nat.le_refl _, fun _ ↦ Nat.le_refl _⟩
-
-/-- `httpServerFastExcept` invokes the underlying handler at most once per HTTP request. -/
-theorem httpServerFastExcept_withinCharge (api : ApiSpec PUnit PUnit) :
-    (httpServerFastExcept api).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
-  intro req
-  cases h : ((RouteTrie.compile api).matchRequestAt PUnit.unit req).toExcept with
-  | error _ => simp [httpServerFastExcept_apply, h]
-  | ok _ =>
-    simp only [httpServerFastExcept_apply, h]
-    exact ⟨Nat.le_refl _, fun
-      | .error _ => Nat.le_refl _
-      | .ok _ => Nat.le_refl _⟩
-
-/-- **End-to-end trie-backed HTTP round-trip theorem.** -/
-theorem httpClient_apply_httpServerFast {m : Type → Type v} [Monad m] [LawfulMonad m]
-    (api : ApiSpec PUnit PUnit) (hl : api.Lawful) (hwf : api.WellFormedAt PUnit.unit = true)
-    (srv : Handler m api.toPFunctor) (req : api.toPFunctor.A) :
-    ((httpClient api).andThen (httpServerFast api)).apply srv req = Except.ok <$> srv req := by
-  rw [Middleware.apply_andThen]
-  simp only [Middleware.apply, Handler.comp_apply, httpClient_apply, httpServerFast_apply,
-    freeM_liftM_liftBind, bind_assoc,
-    RouteTrie.matchRequestAt_compile_encodeRequestAt api hl PUnit.unit hwf req,
-    MatchResult.toExcept]
-  rw [← bind_pure_comp]
-  congr 1
-  funext x
-  simp [ApiSpec.decodeResponseAt_encodeResponseAt api hl PUnit.unit req x]
-
-/-- End-to-end round-trip for `httpServerFastExcept` when the handler succeeds (`Except.ok`). -/
-theorem httpClient_apply_httpServerFastExcept_ok {m : Type → Type v} [Monad m] [LawfulMonad m]
-    (api : ApiSpec PUnit PUnit) (hl : api.Lawful) (hwf : api.WellFormedAt PUnit.unit = true)
-    (srv : Handler m (api.toPFunctor.withExcept HttpError)) (req : api.toPFunctor.A)
-    (val : api.toPFunctor.B req) (hok : srv req = pure (.ok val)) :
-    ((httpClient api).andThen (httpServerFastExcept api)).apply srv req = pure (.ok val) := by
-  rw [Middleware.apply_andThen]
-  simp [Middleware.apply, Handler.comp_apply, httpClient_apply, httpServerFastExcept_apply,
-    RouteTrie.matchRequestAt_compile_encodeRequestAt api hl PUnit.unit hwf req,
-    MatchResult.toExcept, hok, ApiSpec.decodeResponseAt_encodeResponseAt api hl PUnit.unit req val]
-
-/-- Compile a stateless `ApiGroup.Server` into a trie-backed HTTP wire handler. -/
-def ApiGroup.toHttpServerFast {G : Type 1} [ApiGroup.{v} G PUnit PUnit]
-    {m : Type → Type v} [Monad m] {g : G} (srv : ApiGroup.Server m g) :
-    Handler m (HttpWire HttpBody) :=
-  (httpServerFast (HasApiSpec.toApiSpec g)).apply (ApiGroup.toPFunctorHandler srv)
-
-/-- Compile a stateless `ApiGroup.ServerExcept` into a trie-backed HTTP wire handler. -/
-def ApiGroup.toHttpServerFastExcept {G : Type 1} [ApiGroup.{v} G PUnit PUnit]
-    {m : Type → Type v} [Monad m] {g : G} (srv : ApiGroup.ServerExcept m g) :
-    Handler m (HttpWire HttpBody) :=
-  (httpServerFastExcept (HasApiSpec.toApiSpec g)).apply
-    (Handler.exceptAnswers (ApiGroup.toPFunctorHandler srv))
 
 end PolyFunServer.Api

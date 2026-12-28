@@ -88,7 +88,7 @@ structure WithHeader (name : String) (α : Type) [HasAtom α] (resp : Type) wher
   headerVal : α
   /-- Underlying response payload. -/
   body : resp
-  deriving Repr
+  deriving DecidableEq, BEq, Repr
 
 /-- `204 No Content` empty response codec for `Unit`. -/
 instance instHttpResponseCodecNoContentUnit : HttpResponseCodec .noContent Unit where
@@ -230,7 +230,7 @@ structure WithSetCookie (name : String) (α : Type) [HasAtom α]
   cookieVal : α
   /-- Underlying response payload. -/
   body : resp
-  deriving Repr
+  deriving DecidableEq, BEq, Repr
 
 /-- Proof witness that a cookie name satisfies `validCookieName`. -/
 class ValidCookieName (name : String) : Prop where
@@ -290,124 +290,120 @@ instance instPreservesStatusWithHeader (status : Std.Http.Status)
     PreservesStatus status (WithHeader name α resp) where
   status_eq w := ps.status_eq w.body
 
-/-! ## Wire representation erasure and refinement (`WireRep`) -/
+/-! ## Response refinement and unified status/dependent response specs -/
 
-/-- Relates a refined domain response type `Refined` (such as a dependent subtype
-`{ x : α // P x }` or `Except E { x : α // P x }`) to its static wire type `Raw`,
-allowing dependent endpoints to infer `RawResp`, `encodeResp`, and `decodeResp`
-automatically.
+/-- Refine an `HttpResponseCodec status α` by a decidable predicate `P : α → Prop`, keeping the
+static wire `ResponseSchema` unchanged and validating `P` on decode. -/
+@[instance_reducible] def HttpResponseCodec.refine {status : Std.Http.Status} {α : Type}
+    (base : HttpResponseCodec status α) (P : α → Prop) [DecidablePred P] :
+    HttpResponseCodec status { x : α // P x } where
+  encodeResp x := base.encodeResp x.val
+  decodeResp resp := do
+    let a ← base.decodeResp resp
+    if h : P a then pure ⟨a, h⟩
+    else .error (.parseError "refinement" "predicate not satisfied")
+  describe := base.describe
 
-Note: the low-priority `instWireRepId` fallback matches any type with `Raw = Refined`, so
-forgetting a `[DecidablePred P]` instance on a subtype falls back to `Raw = { x // P x }`
-and surfaces a missing `HttpResponseCodec` error for the subtype. -/
-class WireRep (Refined : Type) (Raw : outParam Type) where
-  /-- Erase a refined value to its static wire type. -/
-  toRaw : Refined → Raw
-  /-- Validate and reconstruct a refined value from a decoded wire value. -/
-  ofRaw : Raw → Except DecodeError Refined
+/-- Lawfulness of `HttpResponseCodec.refine`. -/
+theorem LawfulHttpResponseCodec.refine {status : Std.Http.Status} {α : Type}
+    (base : HttpResponseCodec status α) (hl : @LawfulHttpResponseCodec status α base)
+    (P : α → Prop) [DecidablePred P] :
+    @LawfulHttpResponseCodec status { x : α // P x } (base.refine P) :=
+  @LawfulHttpResponseCodec.mk status { x : α // P x } (base.refine P) fun x ↦ by
+    simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp,
+      hl.decode_encode, x.property, bind, Except.bind, pure, Except.pure]
 
-/-- Lawfulness witness that `ofRaw ∘ toRaw = .ok`. -/
-class LawfulWireRep (Refined : Type) {Raw : Type} [inst : WireRep Refined Raw] : Prop where
-  /-- Reconstructing an erased value always recovers the original refined value. -/
-  ofRaw_toRaw : ∀ r : Refined, inst.ofRaw (inst.toRaw r) = .ok r
+instance instLawfulHttpResponseCodecRefine {status : Std.Http.Status} {α : Type}
+    (base : HttpResponseCodec status α) [hl : @LawfulHttpResponseCodec status α base]
+    (P : α → Prop) [DecidablePred P] :
+    @LawfulHttpResponseCodec status { x : α // P x } (base.refine P) :=
+  LawfulHttpResponseCodec.refine base hl P
 
-attribute [simp] LawfulWireRep.ofRaw_toRaw
+/-- Tags a static or state-dependent response specification with a non-default HTTP status code. -/
+structure StatusSpec (status : Std.Http.Status) (Spec : Type 1) : Type 1 where
+  /-- Wrapped response type or state-indexed response family. -/
+  spec : Spec
 
-/-- Low-priority identity wire representation for unrefined response types. -/
-instance (priority := low) instWireRepId (α : Type) : WireRep α α where
-  toRaw a := a
-  ofRaw a := .ok a
+/-- Attach an explicit HTTP `status` to a static or state-dependent response specification. -/
+abbrev WithStatus (st : Std.Http.Status) {Spec : Type 1} (spec : Spec) : StatusSpec st Spec :=
+  ⟨spec⟩
 
-instance (priority := low) instLawfulWireRepId (α : Type) : LawfulWireRep α where
-  ofRaw_toRaw _ := rfl
+/-- `201 Created` status wrapper for static or state-dependent response specifications. -/
+abbrev Created {Spec : Type 1} (spec : Spec) : StatusSpec .created Spec := ⟨spec⟩
 
-/-- Wire representation for any decidable subtype `{ x : α // P x }`, composing with
-an inner `WireRep α Raw`. -/
-instance instWireRepSubtype {α Raw : Type} (P : α → Prop) [DecidablePred P]
-    [inner : WireRep α Raw] : WireRep { x : α // P x } Raw where
-  toRaw x := inner.toRaw x.val
-  ofRaw raw := do
-    let a ← inner.ofRaw raw
-    if h : P a then
-      pure ⟨a, h⟩
-    else
-      .error (.parseError "refinement" "predicate not satisfied")
+/-- `202 Accepted` status wrapper for static or state-dependent response specifications. -/
+abbrev Accepted {Spec : Type 1} (spec : Spec) : StatusSpec .accepted Spec := ⟨spec⟩
 
-instance instLawfulWireRepSubtype {α Raw : Type} (P : α → Prop) [DecidablePred P]
-    [inner : WireRep α Raw] [LawfulWireRep α] : LawfulWireRep { x : α // P x } where
-  ofRaw_toRaw x := by
-    simp [WireRep.toRaw, WireRep.ofRaw, x.property, bind, Except.bind, pure, Except.pure]
+/-- `204 No Content` status wrapper (defaults to `Unit`). -/
+abbrev NoContent (α : Type := Unit) : StatusSpec .noContent Type := ⟨α⟩
 
-/-- Wire representation lifting a refined payload through `Option ·`. -/
-instance instWireRepOption {Refined Raw : Type} [inner : WireRep Refined Raw] :
-    WireRep (Option Refined) (Option Raw) where
-  toRaw o := o.map inner.toRaw
-  ofRaw
-    | none => .ok none
-    | some raw => (inner.ofRaw raw).map some
+/-- Uniform resolution from a verb's response argument (static `α`, dependent `S → Type`, or
+`StatusSpec`-wrapped variant) to its state-indexed response family, static `ResponseSchema`,
+and HTTP response codecs. -/
+class EndpointResp (S : Type) {Spec : Type 1} (spec : Spec)
+    (status : outParam Std.Http.Status) where
+  /-- Response type indexed by input state `s : S`. -/
+  Resp : S → Type
+  /-- Static wire schema descriptor for introspection. -/
+  respSchema : ResponseSchema
+  /-- HTTP response codec for each input state `s : S`. -/
+  codec : ∀ s : S, HttpResponseCodec status (Resp s)
 
-instance instLawfulWireRepOption {Refined Raw : Type} [inner : WireRep Refined Raw]
-    [LawfulWireRep Refined] : LawfulWireRep (Option Refined) where
-  ofRaw_toRaw
-    | none => rfl
-    | some r => by simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+attribute [reducible] EndpointResp.Resp
 
-/-- Wire representation lifting a refined element type through `List ·`. -/
-instance instWireRepList {Refined Raw : Type} [inner : WireRep Refined Raw] :
-    WireRep (List Refined) (List Raw) where
-  toRaw xs := xs.map inner.toRaw
-  ofRaw xs := xs.mapM inner.ofRaw
+/-- Lawfulness witness for every state-indexed codec produced by an `EndpointResp`. -/
+class LawfulEndpointResp (S : Type) {Spec : Type 1} (spec : Spec) {status : Std.Http.Status}
+    [r : EndpointResp S spec status] : Prop where
+  /-- Every state's HTTP response codec is lawful. -/
+  lawful : ∀ s : S, @LawfulHttpResponseCodec status (r.Resp s) (r.codec s)
 
-instance instLawfulWireRepList {Refined Raw : Type} [inner : WireRep Refined Raw]
-    [LawfulWireRep Refined] : LawfulWireRep (List Refined) where
-  ofRaw_toRaw xs := by
-    induction xs with
-    | nil => rfl
-    | cons x rest ih =>
-      simp only [WireRep.toRaw, WireRep.ofRaw, List.map_cons, List.mapM_cons] at ih ⊢
-      simp [ih, bind, Except.bind, pure, Except.pure]
+/-- Static `200 OK` response specification `α`. -/
+@[reducible] instance instEndpointRespStatic (S : Type) (α : Type) [c : HttpResponseCodec .ok α] :
+    EndpointResp S α .ok where
+  Resp _ := α
+  respSchema := c.describe
+  codec _ := c
 
-/-- Wire representation lifting a refined success payload through `Except E ·`. -/
-instance instWireRepExcept {E Refined Raw : Type}
-    [inner : WireRep Refined Raw] : WireRep (Except E Refined) (Except E Raw) where
-  toRaw
-    | .error e => .error e
-    | .ok r => .ok (inner.toRaw r)
-  ofRaw
-    | .error e => .ok (.error e)
-    | .ok raw => (inner.ofRaw raw).map .ok
+instance instLawfulEndpointRespStatic (S : Type) (α : Type) [HttpResponseCodec .ok α]
+    [l : LawfulHttpResponseCodec .ok α] : LawfulEndpointResp S α where
+  lawful _ := l
 
-instance instLawfulWireRepExcept {E Refined Raw : Type}
-    [inner : WireRep Refined Raw] [LawfulWireRep Refined] :
-    LawfulWireRep (Except E Refined) where
-  ofRaw_toRaw
-    | .error _ => rfl
-    | .ok r => by simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+/-- State-dependent `200 OK` response specification `F : S → Type`. -/
+@[reducible] instance instEndpointRespDep (S : Type) [Inhabited S] (F : S → Type)
+    [c : ∀ s, HttpResponseCodec .ok (F s)] : EndpointResp S F .ok where
+  Resp := F
+  respSchema := (c default).describe
+  codec := c
 
-/-- Wire representation lifting a refined body through `WithHeader name α ·`. -/
-instance instWireRepWithHeader {name : String} {α Refined Raw : Type}
-    [HasAtom α] [inner : WireRep Refined Raw] :
-    WireRep (WithHeader name α Refined) (WithHeader name α Raw) where
-  toRaw w := ⟨w.headerVal, inner.toRaw w.body⟩
-  ofRaw w := (inner.ofRaw w.body).map (WithHeader.mk w.headerVal)
+instance instLawfulEndpointRespDep (S : Type) [Inhabited S] (F : S → Type)
+    [∀ s, HttpResponseCodec .ok (F s)] [l : ∀ s, LawfulHttpResponseCodec .ok (F s)] :
+    LawfulEndpointResp S F where
+  lawful := l
 
-instance instLawfulWireRepWithHeader {name : String} {α Refined Raw : Type}
-    [HasAtom α] [inner : WireRep Refined Raw] [LawfulWireRep Refined] :
-    LawfulWireRep (WithHeader name α Refined) where
-  ofRaw_toRaw w := by
-    simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+/-- Static response specification wrapped in `StatusSpec st α`. -/
+@[reducible] instance instEndpointRespStatusStatic (S : Type) (st : Std.Http.Status) (α : Type)
+    [c : HttpResponseCodec st α] : EndpointResp S (@StatusSpec.mk st Type α) st where
+  Resp _ := α
+  respSchema := c.describe
+  codec _ := c
 
-/-- Wire representation lifting a refined body through `WithSetCookie name α attrs ·`. -/
-instance instWireRepWithSetCookie {name : String} {α Refined Raw : Type}
-    [HasAtom α] {attrs : CookieAttrs} [inner : WireRep Refined Raw] :
-    WireRep (WithSetCookie name α attrs Refined) (WithSetCookie name α attrs Raw) where
-  toRaw w := ⟨w.cookieVal, inner.toRaw w.body⟩
-  ofRaw w := (inner.ofRaw w.body).map (WithSetCookie.mk w.cookieVal)
+instance instLawfulEndpointRespStatusStatic (S : Type) (st : Std.Http.Status) (α : Type)
+    [HttpResponseCodec st α] [l : LawfulHttpResponseCodec st α] :
+    LawfulEndpointResp S (@StatusSpec.mk st Type α) where
+  lawful _ := l
 
-instance instLawfulWireRepWithSetCookie {name : String} {α Refined Raw : Type}
-    [HasAtom α] {attrs : CookieAttrs} [inner : WireRep Refined Raw] [LawfulWireRep Refined] :
-    LawfulWireRep (WithSetCookie name α attrs Refined) where
-  ofRaw_toRaw w := by
-    simp [WireRep.toRaw, WireRep.ofRaw, Except.map]
+/-- State-dependent response specification wrapped in `StatusSpec st F`. -/
+@[reducible] instance instEndpointRespStatusDep (S : Type) [Inhabited S] (st : Std.Http.Status)
+    (F : S → Type) [c : ∀ s, HttpResponseCodec st (F s)] :
+    EndpointResp S (@StatusSpec.mk st (S → Type) F) st where
+  Resp := F
+  respSchema := (c default).describe
+  codec := c
+
+instance instLawfulEndpointRespStatusDep (S : Type) [Inhabited S] (st : Std.Http.Status)
+    (F : S → Type) [∀ s, HttpResponseCodec st (F s)]
+    [l : ∀ s, LawfulHttpResponseCodec st (F s)] :
+    LawfulEndpointResp S (@StatusSpec.mk st (S → Type) F) where
+  lawful := l
 
 end PolyFunServer.Api

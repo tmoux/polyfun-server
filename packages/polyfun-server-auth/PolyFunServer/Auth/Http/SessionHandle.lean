@@ -5,26 +5,19 @@ public import PolyFunServer.Auth.Http.SessionClient
 /-!
 # Compile-time state-tracked session client handles (`SessionHandle`)
 
-Tracks the statically expected protocol state of an opaque wire token in client code with
-zero call-site guard annotations:
+Tracks the statically expected protocol state of an opaque wire token in client code through
+composed `StateOptic`s with zero proof obligations in `HandleResp`:
 
 * `SessionHandle Tok s`: wraps `token : Option Tok` at statically known state `s`.
-* `Endpoint.callHandle`: checks `hValid : (ep.guard.check s).isSome = true := by rfl`,
-  computes the guard context automatically from `(ep, s)`, and returns the typed response paired
-  with a `SessionHandle Tok (ep.next ...)` carrying the rotated token.
-* `Endpoint.callHandleRecover`: preserves any rotated token returned by the server as
-  `Except (err × Option Tok) _` even if response decoding fails after a `.consume` transition
-  burned the old token.
-* `Endpoint.callBorrowHandle`: read-only specialization requiring `ep.usage c p = .borrow`
-  (preventing accidental use on `.consume` or `.spawn` endpoints).
-* `Endpoint.callHandle_bearerServer_ok`: end-to-end round-trip law over `bearerServerMiddleware`.
-* `Endpoint.HandleClientT`, `Endpoint.HandleClientFlatT`, `ApiGroup.HandleClient`,
-  `ApiGroup.HandleClientFlat`, `ApiGroup.toHandleClientWith`, `ApiGroup.toHandleClient`,
-  `ApiGroup.toHandleClientFlat`: named record-backed state-tracked client bundles.
-
-Note: Lean values are non-linear, so client code could still reuse an old `SessionHandle` value
-at runtime (the server enforces revocation and replay rejection), and `SessionHandle.ofToken`
-trusts the caller's state annotation.
+* `Endpoint.callOpticHandle` / `Endpoint.callOpticHandleRecover`: focuses outer state `s` via
+  `optic : StateOptic S_in S_out A B`, checks `hValid : (optic.focus s).isSome = true := by rfl`,
+  and returns `(resp, SessionHandle Tok (put (ep.transition.next a p r)))`.
+* `Endpoint.callHandle` / `Endpoint.callHandleRecover`: single-endpoint specializations with
+  `StateOptic.id`.
+* `Endpoint.callBorrowHandle`: read-only specialization requiring `ep.transition.usage = .borrow`
+  and returning `m (Except err (ep.Resp s p))`.
+* `ApiGroup.HandleClient`, `ApiGroup.HandleClientFlat`, `ApiGroup.toHandleClientWith`,
+  `ApiGroup.toHandleClient`, `ApiGroup.toHandleClientFlat`: named state-tracked client bundles.
 -/
 
 @[expose] public section
@@ -57,104 +50,97 @@ def ofToken {S Tok : Type} (s : S) (tok : Tok) : SessionHandle Tok s := ⟨some 
 
 end SessionHandle
 
-/-- Helper computing the `(response, nextHandle)` sigma type from an already-evaluated
-`ep.guard.check s` result, keeping proof arguments out of the return type. -/
-abbrev _root_.PolyFunServer.Api.Endpoint.HandleRespAux {S_in S_out : Type}
-    (ep : Endpoint S_in S_out) (Tok : Type) (s : S_in) (p : RequestSpec.Params ep.parts) :
-    (o : Option ep.guard.Ctx) → ep.guard.check s = o → Type
-  | none, _ => PEmpty
-  | some c, hc => (r : ep.Resp c p) × SessionHandle Tok (ep.next s c hc p r)
-
-/-- Response-and-next-handle type for invoking `ep` at state `s` with parameters `p`. -/
-abbrev _root_.PolyFunServer.Api.Endpoint.HandleResp {S_in S_out : Type}
-    (ep : Endpoint S_in S_out) (Tok : Type) (s : S_in) (p : RequestSpec.Params ep.parts) :
-    Type :=
-  ep.HandleRespAux Tok s p (ep.guard.check s) rfl
-
-/-- Helper computing the response type of a `.borrow` endpoint from `ep.guard.check s`. -/
-abbrev _root_.PolyFunServer.Api.Endpoint.BorrowRespAux {S_in S_out : Type}
-    (ep : Endpoint S_in S_out) (p : RequestSpec.Params ep.parts) :
-    Option ep.guard.Ctx → Type
+/-- Helper computing the `(response, nextHandle)` sigma type from an evaluated
+`optic.focus s` result with no proof arguments in the return type. -/
+abbrev _root_.PolyFunServer.Api.Endpoint.HandleRespAux {A B : Type}
+    (ep : Endpoint A B) (Tok : Type) {S_out : Type}
+    (p : RequestSpec.Params ep.parts) : Option (A × (B → S_out)) → Type
   | none => PEmpty
-  | some c => ep.Resp c p
+  | some (a, put) => (r : ep.Resp a p) × SessionHandle Tok (put (ep.transition.next a p r))
 
-/-- Response type for invoking a `.borrow` endpoint `ep` at state `s` with parameters `p`. -/
-abbrev _root_.PolyFunServer.Api.Endpoint.BorrowResp {S_in S_out : Type}
-    (ep : Endpoint S_in S_out) (s : S_in) (p : RequestSpec.Params ep.parts) : Type :=
-  ep.BorrowRespAux p (ep.guard.check s)
+/-- Response-and-next-handle type for invoking `ep` through `optic` at state `s`. -/
+abbrev _root_.PolyFunServer.Api.Endpoint.HandleResp {S_in S_out A B : Type}
+    (ep : Endpoint A B) (Tok : Type) (optic : StateOptic S_in S_out A B)
+    (s : S_in) (p : RequestSpec.Params ep.parts) : Type :=
+  ep.HandleRespAux Tok p (optic.focus s)
 
-/-- Auxiliary worker for `Endpoint.callHandleRecover` dispatching on `ep.guard.check s`. -/
-def _root_.PolyFunServer.Api.Endpoint.callHandleRecoverAux {S_in S_out Tok err : Type}
-    {m : Type → Type v} [Monad m]
-    (ep : Endpoint S_in S_out)
+/-- Auxiliary worker for `Endpoint.callOpticHandleRecover` dispatching on `optic.focus s`. -/
+def _root_.PolyFunServer.Api.Endpoint.callOpticHandleRecoverAux
+    {S_in S_out A B Tok err : Type} {m : Type → Type v} [Monad m]
+    (ep : Endpoint A B)
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (sessClient : Handler m
       (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
-    {s : S_in} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts) :
-    (o : Option ep.guard.Ctx) → (ho : ep.guard.check s = o) → o.isSome = true →
-    m (Except (err × Option Tok) (ep.HandleRespAux Tok s p o ho))
-  | none, _, hv => nomatch hv
-  | some c, _, _ => do
-    let (res, nextTok?) ← ep.callSession onAuth onDecode sessClient h.token c p
+    (pfx : List String) {s : S_in} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts) :
+    (o : Option (A × (B → S_out))) → o.isSome = true →
+    m (Except (err × Option Tok) (ep.HandleRespAux Tok p o))
+  | none, hv => nomatch hv
+  | some (a, _put), _ => do
+    let (res, nextTok?) ← ep.callSession onAuth onDecode sessClient h.token a p pfx
     match res with
     | .error e => pure (.error (e, nextTok?))
     | .ok r => pure (.ok ⟨r, ⟨nextTok?⟩⟩)
 
-/-- Invoke a stateful endpoint on a `SessionHandle Tok s`, preserving any rotated token returned
-by the server in `.error (err, nextTok?)` even if response decoding fails after a `.consume`
-burn. -/
-def _root_.PolyFunServer.Api.Endpoint.callHandleRecover {S_in S_out Tok err : Type}
-    {m : Type → Type v} [Monad m]
+/-- Invoke a mounted endpoint through `optic` on a `SessionHandle Tok s`, preserving any rotated
+token returned by the server in `.error (err, nextTok?)` even if response decoding fails. -/
+def _root_.PolyFunServer.Api.Endpoint.callOpticHandleRecover
+    {S_in S_out A B Tok err : Type} {m : Type → Type v} [Monad m]
+    (ep : Endpoint A B) (optic : StateOptic S_in S_out A B)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    {s : S_in} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts)
+    (pfx : List String := []) (hValid : (optic.focus s).isSome = true := by rfl) :
+    m (Except (err × Option Tok) (ep.HandleResp Tok optic s p)) :=
+  ep.callOpticHandleRecoverAux onAuth onDecode sessClient pfx h p (optic.focus s) hValid
+
+/-- Invoke a mounted endpoint through `optic` on a `SessionHandle Tok s`, returning the typed
+response paired with a successor handle. -/
+def _root_.PolyFunServer.Api.Endpoint.callOpticHandle
+    {S_in S_out A B Tok err : Type} {m : Type → Type v} [Monad m]
+    (ep : Endpoint A B) (optic : StateOptic S_in S_out A B)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    {s : S_in} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts)
+    (pfx : List String := []) (hValid : (optic.focus s).isSome = true := by rfl) :
+    m (Except err (ep.HandleResp Tok optic s p)) :=
+  (·.mapError Prod.fst) <$>
+    ep.callOpticHandleRecover optic onAuth onDecode sessClient h p pfx hValid
+
+/-- Invoke a single endpoint on a `SessionHandle Tok s`, preserving rotated tokens on decode
+failure. -/
+def _root_.PolyFunServer.Api.Endpoint.callHandleRecover
+    {S_in S_out Tok err : Type} {m : Type → Type v} [Monad m]
     (ep : Endpoint S_in S_out)
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (sessClient : Handler m
       (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
-    {s : S_in} (h : SessionHandle Tok s)
-    (p : RequestSpec.Params ep.parts)
-    (hValid : (ep.guard.check s).isSome = true := by rfl) :
-    m (Except (err × Option Tok) (ep.HandleResp Tok s p)) :=
-  ep.callHandleRecoverAux onAuth onDecode sessClient h p (ep.guard.check s) rfl hValid
+    {s : S_in} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts)
+    (pfx : List String := []) :
+    m (Except (err × Option Tok) (ep.HandleResp Tok StateOptic.id s p)) :=
+  ep.callOpticHandleRecover StateOptic.id onAuth onDecode sessClient h p pfx rfl
 
-/-- Invoke a stateful endpoint using a compile-time state-tracked `SessionHandle Tok s`.
-Checks `hValid : (ep.guard.check s).isSome = true` (discharged automatically by `rfl` on concrete
-states with no explicit `(c := ...)` annotation) and returns the typed response paired with a
-successor handle at `ep.next`. Use `Endpoint.callHandleRecover` when post-burn recovery across
-decode errors is required. -/
-def _root_.PolyFunServer.Api.Endpoint.callHandle {S_in S_out Tok err : Type}
-    {m : Type → Type v} [Monad m]
+/-- Invoke a single endpoint using a compile-time state-tracked `SessionHandle Tok s`. -/
+def _root_.PolyFunServer.Api.Endpoint.callHandle
+    {S_in S_out Tok err : Type} {m : Type → Type v} [Monad m]
     (ep : Endpoint S_in S_out)
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (sessClient : Handler m
       (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
-    {s : S_in} (h : SessionHandle Tok s)
-    (p : RequestSpec.Params ep.parts)
-    (hValid : (ep.guard.check s).isSome = true := by rfl) :
-    m (Except err (ep.HandleResp Tok s p)) :=
-  (·.mapError Prod.fst) <$> ep.callHandleRecover onAuth onDecode sessClient h p hValid
-
-/-- Auxiliary worker for `Endpoint.callBorrowHandle` dispatching on `ep.guard.check s`. -/
-def _root_.PolyFunServer.Api.Endpoint.callBorrowHandleAux {S Tok err : Type}
-    {m : Type → Type v} [Monad m]
-    (ep : Endpoint S S)
-    (onAuth : AuthError String RouteError → err)
-    (onDecode : Std.Http.Status → DecodeError → err)
-    (sessClient : Handler m
-      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
-    {s : S} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts) :
-    (o : Option ep.guard.Ctx) →
-    o.map (fun c ↦ ep.usage c p) = some .borrow →
-    m (Except err (ep.BorrowRespAux p o))
-  | none, hb => nomatch hb
-  | some c, _ => do
-    let (res, _) ← ep.callSession onAuth onDecode sessClient h.token c p
-    pure res
+    {s : S_in} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts)
+    (pfx : List String := []) :
+    m (Except err (ep.HandleResp Tok StateOptic.id s p)) :=
+  (·.mapError Prod.fst) <$> ep.callHandleRecover onAuth onDecode sessClient h p pfx
 
 /-- Invoke a strictly read-only (`.borrow`) endpoint on a `SessionHandle Tok s` without changing
 the handle's statically tracked state. Rejects `.consume` and `.spawn` endpoints at compile time
-via `hBorrow`. Any server-emitted rotated token header (if present) is ignored. -/
+via `hBorrow`. -/
 def _root_.PolyFunServer.Api.Endpoint.callBorrowHandle {S Tok err : Type}
     {m : Type → Type v} [Monad m]
     (ep : Endpoint S S)
@@ -162,11 +148,12 @@ def _root_.PolyFunServer.Api.Endpoint.callBorrowHandle {S Tok err : Type}
     (onDecode : Std.Http.Status → DecodeError → err)
     (sessClient : Handler m
       (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
-    {s : S} (h : SessionHandle Tok s)
-    (p : RequestSpec.Params ep.parts)
-    (hBorrow : (ep.guard.check s).map (fun c ↦ ep.usage c p) = some .borrow := by rfl) :
-    m (Except err (ep.BorrowResp s p)) :=
-  ep.callBorrowHandleAux onAuth onDecode sessClient h p (ep.guard.check s) hBorrow
+    {s : S} (h : SessionHandle Tok s) (p : RequestSpec.Params ep.parts)
+    (pfx : List String := []) (hBorrow : ep.transition.usage = .borrow := by rfl) :
+    m (Except err (ep.Resp s p)) := do
+  let _ := hBorrow
+  let (res, _) ← ep.callSession onAuth onDecode sessClient h.token s p pfx
+  pure res
 
 /-- **End-to-end `SessionHandle` round-trip over `bearerServerMiddleware`.** -/
 theorem _root_.PolyFunServer.Api.Endpoint.callHandle_bearerServer_ok
@@ -179,63 +166,84 @@ theorem _root_.PolyFunServer.Api.Endpoint.callHandle_bearerServer_ok
     (srv : Handler m (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
       TokErr RouteError))
     {s : S_in} (h : SessionHandle Tok s) (newTok? : Option Tok)
-    (c : ep.guard.Ctx) (hc : ep.guard.check s = some c)
-    (p : RequestSpec.Params ep.parts) (resp : ep.Resp c p)
-    (hNoAuth : lookupHeader (ep.encodeRequest p).headers cfg.authHeader = none)
+    (p : RequestSpec.Params ep.parts) (resp : ep.Resp s p) (pfx : List String := [])
+    (hNoAuth : lookupHeader (ep.encodeRequestWithPrefix pfx p).headers cfg.authHeader = none)
     (hNoLeadSp : ∀ t, h.token = some t → (tokCodec.toText t).toList.head? ≠ some ' ')
     (hNoErr : lookupHeader (ep.encodeResponse resp).headers cfg.authErrorHeader = none)
     (hNoTok : lookupHeader (ep.encodeResponse resp).headers cfg.newTokenHeader = none)
-    (hok : srv ⟨h.token, ep.encodeRequest p⟩ = pure (.ok ⟨ep.encodeResponse resp, newTok?⟩)) :
-    ep.callHandleRecoverAux onAuth onDecode
+    (hok : srv ⟨h.token, ep.encodeRequestWithPrefix pfx p⟩ =
+      pure (.ok ⟨ep.encodeResponse resp, newTok?⟩)) :
+    ep.callHandleRecover onAuth onDecode
         ((bearerClientMiddleware cfg tokCodec).apply
           ((bearerServerMiddleware api cfg tokCodec).apply srv))
-        h p (some c) hc rfl =
+        h p pfx =
       pure (.ok ⟨resp, ⟨newTok?.or h.token⟩⟩) := by
   have hcall : ep.callSession onAuth onDecode
       ((bearerClientMiddleware cfg tokCodec).apply
         ((bearerServerMiddleware api cfg tokCodec).apply srv))
-      h.token c p = pure (.ok resp, newTok?.or h.token) := by
-    apply ep.callSession_ok onAuth onDecode _ h.token newTok? c p resp
+      h.token s p pfx = pure (.ok resp, newTok?.or h.token) := by
+    apply ep.callSession_ok onAuth onDecode _ h.token newTok? s p resp pfx
     rw [← Middleware.apply_andThen]
     exact bearerClient_apply_bearerServer_ok api cfg tokCodec hDistinct srv
-      ⟨h.token, ep.encodeRequest p⟩ ⟨ep.encodeResponse resp, newTok?⟩
+      ⟨h.token, ep.encodeRequestWithPrefix pfx p⟩ ⟨ep.encodeResponse resp, newTok?⟩
       hNoAuth hNoLeadSp hNoErr hNoTok hok
-  simp [Endpoint.callHandleRecoverAux, hcall]
+  simp [Endpoint.callHandleRecover, Endpoint.callOpticHandleRecover,
+    Endpoint.callOpticHandleRecoverAux, StateOptic.id, hcall]
 
-/-- State-tracked client function type for a single endpoint `ep` operating on
-`SessionHandle Tok s` with zero call-site guard annotations. -/
-@[reducible] def _root_.PolyFunServer.Api.Endpoint.HandleClientT {S_in S_out : Type}
+/-- Optic-indexed state-tracked client function type for a mounted endpoint `ep`. -/
+@[reducible] def _root_.PolyFunServer.Api.Endpoint.HandleClientT
     (m : Type → Type v) (Tok : Type) (err : Type := SessionClientError)
-    (ep : Endpoint S_in S_out) : Type v :=
+    {S_in S_out A B : Type} (optic : StateOptic S_in S_out A B) (ep : Endpoint A B) : Type v :=
   ∀ {s : S_in} (_ : SessionHandle Tok s) (p : RequestSpec.Params ep.parts)
-    (_ : (ep.guard.check s).isSome = true := by rfl),
-    m (Except err (ep.HandleResp Tok s p))
+    (_ : (optic.focus s).isSome = true := by rfl),
+    m (Except err (ep.HandleRespAux Tok p (optic.focus s)))
 
-/-- Flattened state-tracked client function type returning `ExceptT err m` directly (avoiding
-double `Except err` wrapping when the wire handler runs in `ExceptT err m`). Note: decode failures
-drop any rotated token returned by the server; use `Endpoint.callHandleRecover` when post-burn
-recovery is required. -/
-@[reducible] def _root_.PolyFunServer.Api.Endpoint.HandleClientFlatT {S_in S_out : Type}
+/-- Flattened optic-indexed state-tracked client function type returning `ExceptT err m`. -/
+@[reducible] def _root_.PolyFunServer.Api.Endpoint.HandleClientFlatT
     (m : Type → Type v) (Tok : Type) (err : Type := SessionClientError)
-    (ep : Endpoint S_in S_out) : Type v :=
+    {S_in S_out A B : Type} (optic : StateOptic S_in S_out A B) (ep : Endpoint A B) : Type v :=
   ∀ {s : S_in} (_ : SessionHandle Tok s) (p : RequestSpec.Params ep.parts)
-    (_ : (ep.guard.check s).isSome = true := by rfl),
-    ExceptT err m (ep.HandleResp Tok s p)
+    (_ : (optic.focus s).isSome = true := by rfl),
+    ExceptT err m (ep.HandleRespAux Tok p (optic.focus s))
 
-/-- Named state-tracked client record for a route group `g`. Note: decode failures drop any rotated
-token returned by the server; use `Endpoint.callHandleRecover` for post-burn recovery. -/
+/-- Named state-tracked client record for a route group `g`. -/
 abbrev _root_.PolyFunServer.Api.ApiGroup.HandleClient {G : Type 1} {S_in S_out : Type}
     [inst : ApiGroup.{v} G S_in S_out]
     (m : Type → Type v) (Tok : Type) (err : Type := SessionClientError) (g : G) : Type v :=
   inst.Record g (Endpoint.HandleClientT m Tok err)
 
-/-- Named flattened state-tracked client record returning `ExceptT err m` directly. Note: decode
-failures drop any rotated token returned by the server; use `Endpoint.callHandleRecover` for
-post-burn recovery. -/
+/-- Named flattened state-tracked client record returning `ExceptT err m` directly. -/
 abbrev _root_.PolyFunServer.Api.ApiGroup.HandleClientFlat {G : Type 1} {S_in S_out : Type}
     [inst : ApiGroup.{v} G S_in S_out]
     (m : Type → Type v) (Tok : Type) (err : Type := SessionClientError) (g : G) : Type v :=
   inst.Record g (Endpoint.HandleClientFlatT m Tok err)
+
+/-- Derive a `MapAlt`-shaped state-tracked client tree using a polymorphic optic transformer
+`tr` so nested `focusOptic` / `focus` nodes compose definitionally with `MapAlt`. -/
+def _root_.PolyFunServer.Api.ApiSpec.toHandleClientAux
+    {P Q Tok err : Type} {m : Type → Type v} [Monad m]
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler m
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)) :
+    ∀ {S_in S_out : Type} (api : ApiSpec S_in S_out)
+      (tr : ∀ {A B : Type}, StateOptic S_in S_out A B → StateOptic P Q A B),
+      List String →
+      api.MapAlt fun o e ↦ Endpoint.HandleClientT m Tok err (tr o) e
+  | _, _, .empty, _, _ => PUnit.unit
+  | _, _, .ep e, tr, pfx => fun h p hValid ↦
+    e.callOpticHandle (tr StateOptic.id) onAuth onDecode sessClient h p pfx hValid
+  | _, _, .alt l r, tr, pfx =>
+    ⟨l.toHandleClientAux onAuth onDecode sessClient tr pfx,
+     r.toHandleClientAux onAuth onDecode sessClient tr pfx⟩
+  | _, _, .prefixPath segs inner, tr, pfx =>
+    inner.toHandleClientAux onAuth onDecode sessClient tr (pfx ++ segs)
+  | _, _, .focusOptic p u _ inner, tr, pfx =>
+    inner.toHandleClientAux onAuth onDecode sessClient
+      (fun o ↦ tr (StateOptic.comp (StateOptic.ofPair p u) o)) pfx
+  | _, _, .focus p u inner, tr, pfx =>
+    inner.toHandleClientAux onAuth onDecode sessClient
+      (fun o ↦ tr (StateOptic.comp (StateOptic.ofPair p u) o)) pfx
 
 /-- Derive a `MapAlt`-shaped state-tracked client tree from a `StatelessF` client handler. -/
 def _root_.PolyFunServer.Api.ApiSpec.toHandleClientOfStateless
@@ -246,12 +254,36 @@ def _root_.PolyFunServer.Api.ApiSpec.toHandleClientOfStateless
     (sessClient : Handler m
       (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)) :
     api.MapAlt (Endpoint.HandleClientT m Tok err) :=
-  match api with
-  | .empty => PUnit.unit
-  | .endpoint ep => fun h p hValid ↦ ep.callHandle onAuth onDecode sessClient h p hValid
-  | .alt l r =>
-    ⟨l.toHandleClientOfStateless onAuth onDecode sessClient,
-     r.toHandleClientOfStateless onAuth onDecode sessClient⟩
+  api.toHandleClientAux onAuth onDecode sessClient id []
+
+/-- Derive a `MapAlt`-shaped flattened state-tracked client tree using a polymorphic optic
+transformer `tr`. -/
+def _root_.PolyFunServer.Api.ApiSpec.toHandleClientFlatAux
+    {P Q Tok err : Type} {m : Type → Type v} [Monad m]
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (sessClient : Handler (ExceptT err m)
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)) :
+    ∀ {S_in S_out : Type} (api : ApiSpec S_in S_out)
+      (tr : ∀ {A B : Type}, StateOptic S_in S_out A B → StateOptic P Q A B),
+      List String →
+      api.MapAlt fun o e ↦ Endpoint.HandleClientFlatT m Tok err (tr o) e
+  | _, _, .empty, _, _ => PUnit.unit
+  | _, _, .ep e, tr, pfx => fun h p hValid ↦ do
+    match ← e.callOpticHandle (tr StateOptic.id) onAuth onDecode sessClient h p pfx hValid with
+    | .error errVal => throw errVal
+    | .ok res => pure res
+  | _, _, .alt l r, tr, pfx =>
+    ⟨l.toHandleClientFlatAux onAuth onDecode sessClient tr pfx,
+     r.toHandleClientFlatAux onAuth onDecode sessClient tr pfx⟩
+  | _, _, .prefixPath segs inner, tr, pfx =>
+    inner.toHandleClientFlatAux onAuth onDecode sessClient tr (pfx ++ segs)
+  | _, _, .focusOptic p u _ inner, tr, pfx =>
+    inner.toHandleClientFlatAux onAuth onDecode sessClient
+      (fun o ↦ tr (StateOptic.comp (StateOptic.ofPair p u) o)) pfx
+  | _, _, .focus p u inner, tr, pfx =>
+    inner.toHandleClientFlatAux onAuth onDecode sessClient
+      (fun o ↦ tr (StateOptic.comp (StateOptic.ofPair p u) o)) pfx
 
 /-- Derive a `MapAlt`-shaped flattened state-tracked client tree from a `StatelessF` handler in
 `ExceptT err m`. -/
@@ -263,19 +295,9 @@ def _root_.PolyFunServer.Api.ApiSpec.toHandleClientFlatOfStateless
     (sessClient : Handler (ExceptT err m)
       (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)) :
     api.MapAlt (Endpoint.HandleClientFlatT m Tok err) :=
-  match api with
-  | .empty => PUnit.unit
-  | .endpoint ep => fun h p hValid ↦ do
-    match ← ep.callHandle onAuth onDecode sessClient h p hValid with
-    | .error e => throw e
-    | .ok res => pure res
-  | .alt l r =>
-    ⟨l.toHandleClientFlatOfStateless onAuth onDecode sessClient,
-     r.toHandleClientFlatOfStateless onAuth onDecode sessClient⟩
+  api.toHandleClientFlatAux onAuth onDecode sessClient id []
 
-/-- Derive a named `ApiGroup.HandleClient` from a wire handler with custom error mappers. Note:
-decode failures drop any rotated token returned by the server; use `Endpoint.callHandleRecover`
-for post-burn recovery. -/
+/-- Derive a named `ApiGroup.HandleClient` from a wire handler with custom error mappers. -/
 def _root_.PolyFunServer.Api.ApiGroup.toHandleClientWith
     {G : Type 1} {S_in S_out Tok err : Type}
     [inst : ApiGroup.{v} G S_in S_out] {m : Type → Type v} [Monad m]
@@ -287,9 +309,7 @@ def _root_.PolyFunServer.Api.ApiGroup.toHandleClientWith
   inst.ofAlt ((HasApiSpec.toApiSpec g).toHandleClientOfStateless onAuth onDecode
     ((bearerClientMiddleware cfg tokCodec).apply wire))
 
-/-- Derive a named flattened `ApiGroup.HandleClientFlat` from a wire handler in `ExceptT err m`,
-eliminating double `Except err` wrapping at call sites. Note: decode failures drop any rotated
-token returned by the server; use `Endpoint.callHandleRecover` for post-burn recovery. -/
+/-- Derive a named flattened `ApiGroup.HandleClientFlat` from a wire handler in `ExceptT err m`. -/
 def _root_.PolyFunServer.Api.ApiGroup.toHandleClientFlat
     {G : Type 1} {S_in S_out Tok err : Type}
     [inst : ApiGroup.{v} G S_in S_out] {m : Type → Type v} [Monad m]
@@ -301,9 +321,7 @@ def _root_.PolyFunServer.Api.ApiGroup.toHandleClientFlat
   inst.ofAlt ((HasApiSpec.toApiSpec g).toHandleClientFlatOfStateless onAuth onDecode
     ((bearerClientMiddleware cfg tokCodec).apply wire))
 
-/-- Derive a named `ApiGroup.HandleClient` using `SessionClientError`. Note: decode failures drop
-any rotated token returned by the server; use `Endpoint.callHandleRecover` for post-burn
-recovery. -/
+/-- Derive a named `ApiGroup.HandleClient` using `SessionClientError`. -/
 def _root_.PolyFunServer.Api.ApiGroup.toHandleClient
     {G : Type 1} {S_in S_out Tok : Type}
     [inst : ApiGroup.{v} G S_in S_out] {m : Type → Type v} [Monad m]

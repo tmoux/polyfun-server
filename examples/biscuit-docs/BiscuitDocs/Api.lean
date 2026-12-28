@@ -9,7 +9,7 @@ Defines composable, named `ApiGroup` route records:
   and `POST /auth/register`.
 * `VerifierPublicRoutes` / `verifierPublicApi`: stateless `GET /health` for the
   public-key-only verifier microservice.
-* `AuthRoutes`: `/auth/login` (`.consumeOnOk`), `/auth/delegate` (`.spawn`), and
+* `AuthRoutes`: `/auth/login` (`.consumeOnOk?`), `/auth/delegate` (`.spawn`), and
   `/auth/logout` (`.consume`).
 * `DocsRoutes`: `/docs` CRUD written directly over `(userId, role)` with strictly `.borrow`
   usage and ownership-refined `OwnedDoc` / `OwnedDocList` responses.
@@ -23,11 +23,12 @@ namespace BiscuitDocs
 open PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Auth
 open scoped PolyFunServer.Api.Notation
 
-/-! ## Composite guards -/
+/-! ## Composite preview -/
 
-/-- Guard matching any authenticated session state (`.active uid role`), returning `(uid, role)`. -/
-abbrev activeCtxGuard : StateGuard DocSessionState :=
-  DocSessionState.activeGuard
+/-- Preview matching any authenticated session state (`.active uid role`), returning
+`(uid, role)`. -/
+abbrev activeCtxPreview : DocSessionState → Option (String × Role) :=
+  DocSessionState.activePreview
 
 /-! ## Public stateless APIs -/
 
@@ -41,7 +42,7 @@ abbrev publicKeysEp : Endpoint :=
 
 /-- `POST /auth/register` creating a new workspace account (`201 Created` or `DocError`). -/
 abbrev registerEp : Endpoint :=
-  "auth" :> "register" :> ReqBody RegisterReq :> PostCreated (Except DocError RegisterResp)
+  "auth" :> "register" :> Body RegisterReq :> Post (Created (Except DocError RegisterResp))
 
 /-- Named public route group for the full BiscuitDocs server. -/
 structure PublicRoutes where
@@ -75,60 +76,61 @@ abbrev verifierPublicApi : ApiSpec :=
 
 /-! ## Authentication sub-API (`/auth/*`) -/
 
-/-- `POST /auth/login` (in `.unauth`, `.consumeOnOk`): authenticates credentials and mints a
+/-- `POST /auth/login` (in `.unauth`, `.consumeOnOk?`): authenticates credentials and mints a
 root-signed Ed25519 Biscuit token carrying `.active r.userId r.role`. -/
-abbrev loginEp : Endpoint DocSessionState :=
-  "login" :> ReqBody LoginReq :> Post (Except DocError LoginResp) DocSessionState.unauthGuard
-    |>.consumeOnOk fun _ r ↦ .active r.userId r.role
+abbrev loginEp : ApiSpec DocSessionState :=
+  ApiSpec.whenStay DocSessionState.unauthPred (.ep <|
+    "login" :> Body LoginReq :> Post (Except DocError LoginResp)
+      |>.consumeOnOk? fun _ r ↦ .active r.userId r.role)
 
 /-- `POST /auth/delegate` (in `.active uid role`, `.spawn`): mints an independent, revocable
 child Biscuit token with the same `(uid, role)` without invalidating the caller's session.
 Clients can attenuate the returned child token offline (e.g. read-only, single-doc, expiring)
 and revoke it later without terminating their primary session. -/
-abbrev delegateEp : Endpoint DocSessionState :=
-  "delegate" :> PostDep activeCtxGuard (fun _ ↦ DelegateResp)
-    |>.spawn fun (uid, role) _ ↦ .active uid role
+abbrev delegateEp : ApiSpec DocSessionState :=
+  ApiSpec.guard activeCtxPreview (.ep <|
+    "delegate" :> Post (fun (_ : String × Role) ↦ DelegateResp)
+      |>.spawn fun (uid, role) _ ↦ .active uid role)
 
 /-- `POST /auth/logout` (in `.active uid role`, `.consume`): burns the session token nullifier
 and transitions to `.closed`. -/
-abbrev logoutEp : Endpoint DocSessionState :=
-  "logout" :> PostNoContent Unit activeCtxGuard
-    |>.consume fun _ _ ↦ .closed
+abbrev logoutEp : ApiSpec DocSessionState :=
+  ApiSpec.guard activeCtxPreview (.ep <|
+    "logout" :> Post (NoContent)
+      |>.consume fun _ _ ↦ .closed)
 
 /-- Named authentication and delegation route group mounted under `/auth`. -/
 structure AuthRoutes where
   /-- `POST /auth/login`. -/
-  login : Endpoint DocSessionState := loginEp
+  login : ApiSpec DocSessionState := loginEp
   /-- `POST /auth/delegate`. -/
-  delegate : Endpoint DocSessionState := delegateEp
+  delegate : ApiSpec DocSessionState := delegateEp
   /-- `POST /auth/logout`. -/
-  logout : Endpoint DocSessionState := logoutEp
+  logout : ApiSpec DocSessionState := logoutEp
   deriving ApiGroup
 
 /-! ## Document CRUD sub-API (`/docs/*`) -/
 
 /-- `GET /docs` (`.borrow`): lists document summaries statically proven owned by `ctx.1`. -/
 abbrev listDocsEp : Endpoint (String × Role) :=
-  GetDep (StateGuard.id (String × Role)) (fun ctx ↦ OwnedDocList ctx.1)
+  Get (fun ctx : String × Role ↦ OwnedDocList ctx.1)
 
 /-- `POST /docs` (`201 Created`, `.borrow`): creates a document owned by `ctx.1`. -/
 abbrev createDocEp : Endpoint (String × Role) :=
-  ReqBody CreateDocReq :>
-    PostCreatedDep (StateGuard.id (String × Role)) (fun ctx ↦ Except DocError (OwnedDoc ctx.1))
+  Body CreateDocReq :> Post (Created (fun ctx : String × Role ↦ Except DocError (OwnedDoc ctx.1)))
 
 /-- `GET /docs/:id` (`.borrow`): fetches a single document owned by `ctx.1`. -/
 abbrev getDocEp : Endpoint (String × Role) :=
-  Capture "id" Nat :>
-    GetDep (StateGuard.id (String × Role)) (fun ctx ↦ Except DocError (OwnedDoc ctx.1))
+  Capture "id" Nat :> Get (fun ctx : String × Role ↦ Except DocError (OwnedDoc ctx.1))
 
 /-- `PUT /docs/:id` (`.borrow`): updates a document owned by `ctx.1` with optimistic locking. -/
 abbrev updateDocEp : Endpoint (String × Role) :=
-  Capture "id" Nat :> ReqBody UpdateDocReq :>
-    PutDep (StateGuard.id (String × Role)) (fun ctx ↦ Except DocError (OwnedDoc ctx.1))
+  Capture "id" Nat :> Body UpdateDocReq :>
+    Put (fun ctx : String × Role ↦ Except DocError (OwnedDoc ctx.1))
 
 /-- `DELETE /docs/:id` (`204 No Content`, `.borrow`): deletes a document owned by `ctx.1`. -/
 abbrev deleteDocEp : Endpoint (String × Role) :=
-  Capture "id" Nat :> DeleteNoContent (Except DocError Unit) (StateGuard.id (String × Role))
+  Capture "id" Nat :> Delete (NoContent (Except DocError Unit))
 
 /-- Named document CRUD route group written over `(userId, role)`. -/
 structure DocsRoutes where
@@ -151,9 +153,8 @@ structure DocShareRoutes where
   /-- Authentication and delegation endpoints mounted under `/auth`. -/
   auth : PrefixedPath AuthRoutes := ⟨["auth"], {}⟩
   /-- Document CRUD endpoints scoped to `.active uid role` under `/docs`. -/
-  docs : PrefixedPath
-      (Focused (String × Role) (String × Role) DocSessionState DocSessionState DocsRoutes) :=
-    ⟨["docs"], Focused.guardBorrow activeCtxGuard {}⟩
+  docs : PrefixedPath (FocusedBorrow (String × Role) DocSessionState DocsRoutes) :=
+    ⟨["docs"], ⟨activeCtxPreview, {}⟩⟩
   deriving ApiGroup
 
 /-- Default full workspace route-group instance. -/
@@ -166,9 +167,8 @@ abbrev docShareApi : ApiSpec DocSessionState :=
 /-- Named route group for the public-key-only verifier microservice (`/docs/*` only). -/
 structure DocsVerifierRoutes where
   /-- Document CRUD endpoints scoped to `.active uid role` under `/docs`. -/
-  docs : PrefixedPath
-      (Focused (String × Role) (String × Role) DocSessionState DocSessionState DocsRoutes) :=
-    ⟨["docs"], Focused.guardBorrow activeCtxGuard {}⟩
+  docs : PrefixedPath (FocusedBorrow (String × Role) DocSessionState DocsRoutes) :=
+    ⟨["docs"], ⟨activeCtxPreview, {}⟩⟩
   deriving ApiGroup
 
 /-- Default verifier route-group instance. -/

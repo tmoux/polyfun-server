@@ -47,12 +47,12 @@ abbrev rootEp : Endpoint PUnit PUnit :=
 
 /-- `GET /notes/:id?tag=<String>&full` with optional header and typed error response. -/
 abbrev getNoteEp : Endpoint PUnit PUnit :=
-  "notes" :> Capture "id" Nat :> QueryParam "tag" String :> QueryFlag "full" :>
-    Header "x-req" String :> Get (WithHeader "x-echo" String (Except NoteErr Note))
+  "notes" :> Capture "id" Nat :> Query "tag" (Option String) :> Query "full" Bool :>
+    Header "x-req" (Option String) :> Get (WithHeader "x-echo" String (Except NoteErr Note))
 
 /-- `POST /notes` accepting JSON and returning `201 Created`. -/
 abbrev createNoteEp : Endpoint PUnit PUnit :=
-  "notes" :> ReqBody Note :> PostCreated Note
+  "notes" :> Body Note :> Post (Created Note)
 
 /-- `POST /raw` accepting raw octet-stream bytes. -/
 abbrev rawEchoEp : Endpoint PUnit PUnit :=
@@ -64,7 +64,7 @@ abbrev pathEchoEp : Endpoint PUnit PUnit :=
 
 /-- `DELETE /notes/:id` returning `204 No Content`. -/
 abbrev deleteNoteEp : Endpoint PUnit PUnit :=
-  "notes" :> Capture "id" Nat :> DeleteNoContent
+  "notes" :> Capture "id" Nat :> Delete (NoContent)
 
 /-- Combined loopback test API. -/
 abbrev testApi : ApiSpec PUnit PUnit :=
@@ -72,17 +72,17 @@ abbrev testApi : ApiSpec PUnit PUnit :=
 
 /-- Pure `IO` handlers for `testApi`. -/
 def testHandlers : testApi.ServerT IO :=
-  ⟨pure (PlainText.mk "alive"),
-   fun id tag full hdr ↦ do
+  (pure (PlainText.mk "alive") : IO PlainText) :<|>
+  (fun id tag full hdr ↦ do
      if id == 1 then
        let suffix := tag.getD "none" ++ (if full then ":full" else "")
        pure ⟨hdr.getD "missing", .ok ⟨1, s!"note-{suffix}"⟩⟩
      else
-       pure ⟨hdr.getD "missing", .error .notFound⟩,
-   fun note ↦ pure ⟨note.id + 100, note.text⟩,
-   fun bytes ↦ pure (PlainText.mk s!"bytes:{bytes.size}"),
-   fun seg ↦ pure (PlainText.mk (if seg == "empty" then "" else seg)),
-   fun _id ↦ pure ()⟩
+       pure ⟨hdr.getD "missing", .error .notFound⟩) :<|>
+  (fun note ↦ pure ⟨note.id + 100, note.text⟩) :<|>
+  (fun bytes ↦ pure (PlainText.mk s!"bytes:{bytes.size}")) :<|>
+  (fun seg ↦ pure (PlainText.mk (if seg == "empty" then "" else seg))) :<|>
+  (fun _id ↦ pure ())
 
 /-- Assert a boolean condition with a clear failure message. -/
 def assertEq {α : Type} [BEq α] [Repr α] (label : String) (actual expected : α) : IO Unit := do

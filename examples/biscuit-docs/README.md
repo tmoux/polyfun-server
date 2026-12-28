@@ -152,7 +152,7 @@ Full Server (docshare_server)                  Verifier Microservice (--verifier
 
 Layers from innermost to outermost:
 
-1. **Trie router (`httpServerFast`):** Dispatches public routes before session routes.
+1. **Trie router (`httpServer`):** Dispatches public routes before session routes.
 2. **Bearer + session layer (`bearerServerMiddleware` ∘ `Auth.compile`):** Parses
    `Authorization: Bearer`, verifies Ed25519 signature chain and authority-block-0 claims via
    `private verifyBiscuitClaimsHandler`, enforces session state transitions, and checks/burns

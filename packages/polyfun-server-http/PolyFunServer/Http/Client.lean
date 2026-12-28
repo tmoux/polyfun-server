@@ -354,8 +354,9 @@ def tcpHttpClient (config : ClientConfig) :
 
 /-- Derive a curried typed HTTP client for any stateless `ApiSpec PUnit PUnit` backed by
 `tcpHttpClient`. -/
-def apiClient (api : ApiSpec PUnit PUnit) (config : ClientConfig) :
+def apiClient (api : ApiSpec PUnit PUnit) (config : ClientConfig)
+    (hff : api.isFocusFree = true := by rfl) :
     api.ClientT (ExceptT TransportError IO) ClientError :=
-  api.toClient ((httpClient api).apply (tcpHttpClient config))
+  api.toClient ((httpClient api).apply (tcpHttpClient config)) hff
 
 end PolyFunServer.Http

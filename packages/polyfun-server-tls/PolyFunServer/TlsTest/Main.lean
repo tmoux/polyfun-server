@@ -25,7 +25,7 @@ structure EchoMsg where
 
 /-- Echo endpoint API used for loopback HTTPS tests. -/
 private abbrev echoApi : ApiSpec PUnit PUnit :=
-  .endpoint ("echo" :> ReqBody EchoMsg :> Post EchoMsg)
+  .ep ("echo" :> Body EchoMsg :> Post EchoMsg)
 
 /-- Assert equality in `IO` tests with a descriptive error message. -/
 private def checkEq {α : Type} [BEq α] [Repr α] (label : String) (actual expected : α) :

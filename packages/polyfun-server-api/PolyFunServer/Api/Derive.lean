@@ -7,12 +7,13 @@ public import PolyFunServer.Api.Group
 /-!
 # Deriving handlers for `StateGuards` and `ApiGroup`, and inline `when%` / `prism%` macros
 
-* `deriving StateGuards`: generates per-constructor `<Type>.<ctor>Guard : StateGuard <Type>`
-  abbreviations for any non-indexed `Type 0` inductive state type:
-  * 0 explicit `Type 0` fields → `StateGuard.when`.
-  * 1 explicit `Type 0` field → `StateGuard.ofPrism` extracting that field directly.
-  * Multiple non-dependent explicit `Type 0` fields → `StateGuard.ofPrism` with right-nested `×`.
-  * Multiple dependent explicit `Type 0` fields → `StateGuard.ofPrism` with right-nested `Sigma`.
+* `deriving StateGuards`: generates per-constructor `<Type>.<ctor>Pred : S → Bool` or
+  `<Type>.<ctor>Preview : S → Option C` abbreviations for any non-indexed `Type 0` inductive
+  state type:
+  * 0 explicit `Type 0` fields → `<Type>.<ctor>Pred : S → Bool`.
+  * 1 explicit `Type 0` field → `<Type>.<ctor>Preview : S → Option Field`.
+  * Multiple non-dependent explicit `Type 0` fields → right-nested `×` preview.
+  * Multiple dependent explicit `Type 0` fields → right-nested `Sigma` preview.
 * `deriving ApiGroup`: generates `@[api_spec_simp]`-tagged `<Struct>.toApiSpec`,
   `<Struct>.Record.{v}`, and `instance : ApiGroup.{v} <Struct> S_in S_out` for any non-indexed,
   monomorphic structure (optionally parameterized) whose fields are `Endpoint S_in S_out` or
@@ -24,8 +25,8 @@ public import PolyFunServer.Api.Group
 
 namespace PolyFunServer.Api
 
-/-- Marker class for `deriving StateGuards`, generating `<Type>.<ctor>Guard : StateGuard <Type>`
-for each constructor of an inductive state type. -/
+/-- Marker class for `deriving StateGuards`, generating `<Type>.<ctor>Pred : S → Bool` or
+`<Type>.<ctor>Preview : S → Option C` for each constructor of an inductive state type. -/
 class StateGuards (S : Type) : Prop where
 
 /-- Inline predicate guard matching one or more patterns, automatically appending `| _ => false`
@@ -152,14 +153,12 @@ def elabWhenGuard : TermElab := fun stx expectedType? => do
     for pat in pats do
       alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $pat => true))
     let altsWithCatchAll := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => false))
-    let withCatchAll ←
-      `(PolyFunServer.Api.StateGuard.when fun s ↦ match s with $altsWithCatchAll:matchAlt*)
-    let withoutCatchAll ←
-      `(PolyFunServer.Api.StateGuard.when fun s ↦ match s with $alts:matchAlt*)
+    let withCatchAll ← `(fun s ↦ match s with $altsWithCatchAll:matchAlt*)
+    let withoutCatchAll ← `(fun s ↦ match s with $alts:matchAlt*)
     elabGuardMatch withCatchAll withoutCatchAll expectedType?
   | _ => throwUnsupportedSyntax
 
-/-- Term elaborator for `prism% | pat => rhs ...` prism state guards. -/
+/-- Term elaborator for `prism% | pat => rhs ...` prism state functions (`S → Option C`). -/
 @[term_elab PolyFunServer.Api.prismGuard]
 def elabPrismGuard : TermElab := fun stx expectedType? => do
   match stx with
@@ -170,17 +169,15 @@ def elabPrismGuard : TermElab := fun stx expectedType? => do
       for pat in pats[i]! do
         alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $pat => some ($rhs)))
     let altsWithCatchAll := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => none))
-    let withCatchAll ←
-      `(PolyFunServer.Api.StateGuard.ofPrism fun s ↦ match s with $altsWithCatchAll:matchAlt*)
-    let withoutCatchAll ←
-      `(PolyFunServer.Api.StateGuard.ofPrism fun s ↦ match s with $alts:matchAlt*)
+    let withCatchAll ← `(fun s ↦ match s with $altsWithCatchAll:matchAlt*)
+    let withoutCatchAll ← `(fun s ↦ match s with $alts:matchAlt*)
     elabGuardMatch withCatchAll withoutCatchAll expectedType?
   | _ => throwUnsupportedSyntax
 
 /-! ## `deriving StateGuards` -/
 
-/-- Generate `<Type>.<ctor>Guard` abbreviations (with docstrings) and a `StateGuards` marker
-instance for `indVal`. -/
+/-- Generate `<Type>.<ctor>Pred` or `<Type>.<ctor>Preview` abbreviations (with docstrings) and a
+`StateGuards` marker instance for `indVal`. -/
 private def mkStateGuardsCmds (indVal : InductiveVal) :
     TermElabM (Array (Command × Array (Name × String))) := do
   forallTelescopeReducing indVal.type fun params _ => do
@@ -230,10 +227,8 @@ private def mkStateGuardsCmds (indVal : InductiveVal) :
         let ctorName := indVal.ctors[cIdx]!
         let ctorInfo ← getConstInfoCtor ctorName
         let ctorLeaf := nameLeafStr ctorName.eraseMacroScopes s!"ctor{cIdx}"
-        let guardName := userIndName ++ Name.mkSimple (ctorLeaf ++ "Guard")
-        let rootGuardIdent := mkIdent (`_root_ ++ guardName)
         let ctorType ← instantiateForall ctorInfo.type paramFVars
-        let guardBody ← forallTelescopeReducing ctorType fun fields _ => do
+        let (guardBody, isPred, ctxTy?) ← forallTelescopeReducing ctorType fun fields _ => do
           let mut patVars : Array Ident := #[]
           let mut dataFVars : Array FVarId := #[]
           let mut dataVars : Array Ident := #[]
@@ -257,7 +252,7 @@ private def mkStateGuardsCmds (indVal : InductiveVal) :
               if decl.type.hasAnyFVar (fun id => nonDataFVars.contains id) then
                 throwError "deriving StateGuards: constructor '{ctorName}' has data field \
                   '{decl.userName}' depending on a non-data (implicit/Prop) field; \
-                  define its prism guard manually"
+                  define its prism manually"
               if decl.type.hasAnyFVar (fun id => dataFVars.contains id) then
                 hasDep := true
               dataFVars := dataFVars.push fvar.fvarId!
@@ -277,35 +272,53 @@ private def mkStateGuardsCmds (indVal : InductiveVal) :
             if needCatchAll then
               alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => false))
             let matchTerm ← `(match $sId:term with $alts:matchAlt*)
-            `(PolyFunServer.Api.StateGuard.when fun $sId ↦ $matchTerm)
+            pure (← `(fun $sId ↦ $matchTerm), true, none)
           else
-            let payload ←
+            let (payload, ctxTy) ←
               if hasDep then
                 withLCtx fieldLctx (← getLocalInstances) do
                   let dataTerms ← dataExprs.mapM exprToTerm
-                  mkRightSigma dataVars dataTerms
+                  let p ← mkRightSigma dataVars dataTerms
+                  let last := dataVars.size - 1
+                  let mut tyAcc : Term := dataTerms[last]!
+                  for i in [:dataVars.size - 1] do
+                    let idx := last - 1 - i
+                    let v := dataVars[idx]!
+                    let ty := dataTerms[idx]!
+                    tyAcc ← `(Sigma fun ($v : $ty) ↦ $tyAcc)
+                  pure (p, tyAcc)
               else
-                mkRightTuple (dataVars.map fun v => (v : Term))
+                let dataTerms ← withLCtx fieldLctx (← getLocalInstances) do
+                  dataExprs.mapM exprToTerm
+                let mut tyAcc : Term := dataTerms[dataTerms.size - 1]!
+                for i in [:dataTerms.size - 1] do
+                  let ty := dataTerms[dataTerms.size - 2 - i]!
+                  tyAcc ← `($ty × $tyAcc)
+                pure (← mkRightTuple (dataVars.map fun v => (v : Term)), tyAcc)
             let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[
               ← `(Lean.Parser.Term.matchAltExpr| | $ctorPat => some $payload)
             ]
             if needCatchAll then
               alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => none))
             let matchTerm ← `(match $sId:term with $alts:matchAlt*)
-            `(PolyFunServer.Api.StateGuard.ofPrism fun $sId ↦ $matchTerm)
+            pure (← `(fun $sId ↦ $matchTerm), false, some ctxTy)
+        let suffix := if isPred then "Pred" else "Preview"
+        let gName := userIndName ++ Name.mkSimple (ctorLeaf ++ suffix)
+        let rGuardIdent := mkIdent (`_root_ ++ gName)
+        let retTy ← match ctxTy? with
+          | none => `(Bool)
+          | some ct => `(Option $ct)
         let cmd ←
           if isPriv then
-            `(private abbrev $rootGuardIdent $paramBinders:bracketedBinder* :
-                PolyFunServer.Api.StateGuard $targetTy :=
-              $guardBody)
+            `(private abbrev $rGuardIdent $paramBinders:bracketedBinder* :
+                $targetTy → $retTy := $guardBody)
           else
-            `(abbrev $rootGuardIdent $paramBinders:bracketedBinder* :
-                PolyFunServer.Api.StateGuard $targetTy :=
-              $guardBody)
+            `(abbrev $rGuardIdent $paramBinders:bracketedBinder* :
+                $targetTy → $retTy := $guardBody)
         let userCtorName :=
           (if isPrivateName ctorName then privateToUserName ctorName else ctorName).eraseMacroScopes
-        let doc := s!"State guard matching `{userCtorName}` (derived by `StateGuards`)."
-        cmds := cmds.push (cmd, #[(guardName, doc)])
+        let doc := s!"State guard function matching `{userCtorName}` (derived by `StateGuards`)."
+        cmds := cmds.push (cmd, #[(gName, doc)])
       let instCmd ←
         if isPriv then
           `(private instance $paramBinders:bracketedBinder* :
@@ -433,10 +446,16 @@ private def buildApiGroupCommands (ctx : ApiGroupCtx) :
   let ofAltToAltBody ←
     if fieldNames.isEmpty then
       `(fun r ↦ by cases r; rfl)
-    else
-      `(fun r ↦ by
+    else if fieldNames.size == 1 then
+      `(fun {$gId _} r ↦ by
         cases r
-        simp only [PolyFunServer.Api.ApiGroup.ofAlt_toAlt])
+        dsimp only
+        exact congrArg _ (PolyFunServer.Api.ApiGroup.ofAlt_toAlt _))
+    else
+      `(fun {$gId _} r ↦ by
+        cases r
+        dsimp only
+        congr <;> exact PolyFunServer.Api.ApiGroup.ofAlt_toAlt _)
   let recordApplied ←
     if ctx.argTerms.isEmpty then `($rootRecord.{$vId})
     else `(@$rootRecord.{$vId} $(ctx.argTerms)*)
@@ -471,12 +490,14 @@ private def buildApiGroupCommands (ctx : ApiGroupCtx) :
     if ctx.isPriv then
       `(universe $vId in
         private structure $rootRecord $pb:bracketedBinder* ($gId : $targetTy)
-          ($fId : PolyFunServer.Api.Endpoint $sInTerm $sOutTerm → Type $vId) : Type $vId where
+          ($fId : ∀ {A B : Type}, PolyFunServer.Api.StateOptic $sInTerm $sOutTerm A B →
+            PolyFunServer.Api.Endpoint A B → Type $vId) : Type $vId where
         $[$recFields]*)
     else
       `(universe $vId in
         structure $rootRecord $pb:bracketedBinder* ($gId : $targetTy)
-          ($fId : PolyFunServer.Api.Endpoint $sInTerm $sOutTerm → Type $vId) : Type $vId where
+          ($fId : ∀ {A B : Type}, PolyFunServer.Api.StateOptic $sInTerm $sOutTerm A B →
+            PolyFunServer.Api.Endpoint A B → Type $vId) : Type $vId where
         $[$recFields]*)
   let instCmd ←
     if ctx.isPriv then

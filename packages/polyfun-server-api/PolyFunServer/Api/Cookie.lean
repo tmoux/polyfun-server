@@ -1,6 +1,5 @@
 module
 
-public import Std.Http.Internal.Char
 public import PolyFunServer.Api.Error
 public import PolyFunServer.Schema.Soundness
 
@@ -45,6 +44,7 @@ def ofAttrString? (s : String) : Option SameSite :=
   | "none" => some .none
   | _ => Option.none
 
+/-- Parsing a formatted `SameSite` attribute recovers the original value. -/
 @[simp] theorem ofAttrString_toAttrString (s : SameSite) :
     ofAttrString? s.toAttrString = some s := by
   cases s <;> decide
@@ -78,8 +78,8 @@ structure SetCookie where
   deriving DecidableEq, BEq, Repr
 
 /-- Validate a cookie name: non-empty and consisting solely of RFC 9110 `tchar` characters. -/
-def validCookieName (name : String) : Bool :=
-  !name.isEmpty && name.toList.all Std.Http.Internal.Char.tchar
+abbrev validCookieName : String → Bool :=
+  validHttpToken
 
 /-- Validated non-empty RFC 9110 `tchar` cookie name. Synthesizes lawful `HasAtom` and
 `HasSchema` instances automatically via the generic subtype instances. -/
@@ -321,7 +321,7 @@ private theorem no_ws_percentEncode (s : String) :
 
 private theorem validCookieName_props {name : String} (h : validCookieName name = true) :
     ∀ c ∈ name.toList, c ≠ '=' ∧ c ≠ ';' ∧ c ≠ ' ' ∧ c ≠ '\t' ∧ c ≠ '\r' ∧ c ≠ '\n' := by
-  simp only [validCookieName, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [validCookieName, validHttpToken, Bool.and_eq_true, List.all_eq_true] at h
   intro c hc
   have hch := h.2 c hc
   have hne : ∀ x : Char, Std.Http.Internal.Char.tchar x = false → c ≠ x :=
@@ -368,7 +368,8 @@ theorem parseCookieHeader_single {name val : String} (hn : validCookieName name 
   simp only [List.filterMap_cons, List.filterMap_nil,
     String.ofList_toList, parseCookiePair?_cookie_line hn]
 
-private theorem norm_cookie : normalizeHeaderName "cookie" = "cookie" := by decide
+/-- `"cookie"` is already a normalized lowercase header name. -/
+theorem norm_cookie : normalizeHeaderName "cookie" = "cookie" := by decide
 
 /-- Looking up `name` at the head of a formatted `cookie` header returns its encoded value. -/
 theorem lookupCookie_cons_cookie_self {name val : String} (hn : validCookieName name = true)
