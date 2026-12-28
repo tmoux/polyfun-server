@@ -4,38 +4,20 @@ import PolyFunServer.Throttle.Http
 import PolyFunServer.Biscuit
 import PolyFunServer.Biscuit.Http
 import BiscuitDocs.Store
-import BiscuitDocs.Proofs
+import BiscuitDocs.Api
 
 /-!
 # Layered HTTP server assembly for BiscuitDocs
 
-Assembles both the full issuer+workspace server (`buildDocShareHandler`) and the
-split-key public-key-only verifier microservice (`buildDocsVerifierHandler`):
-
-1. **Configuration & policies**: `DocShareServerConfig` (holds `BiscuitKeyRing`),
-   `DocsVerifierConfig` (holds **only** `BiscuitPublicKeyRing`), `docShareAuthConfig`
-   (`checkRevocationOnBorrow := true`), `docShareThrottleConfig`.
-2. **Application handlers**: `publicHandlers`, `verifierPublicHandlers`, `docShareHandlers`,
-   `docsOnlyHandlers`.
-3. **Infrastructure backends**: `docShareAuthInfra` (issues + verifies Ed25519 Biscuits),
-   `docsVerifierAuthInfra` (public-key-only verify + read-only revocation; fail-closed `issue`
-   is statically unreachable by `docsVerifierApi_allBorrow`).
-4. **HTTP middleware layers** (innermost to outermost):
-   - Layer 1 — `publicHttpHandler` / `verifierPublicHttpHandler` (`httpServer` trie router).
-   - Layer 2 — `sessionHttpHandler` / `verifierSessionHttpHandler`
-     (`withBiscuitSession` over `Auth.compile`): verifies Ed25519 signatures and Datalog
-     policies once against live HTTP/route/`current_time` facts and forwards `VerifiedBiscuit`
-     into `Auth.compile` so denied tokens return `403` without burning nullifiers.
-   - Layer 3 — `mountedHttpHandler`: `mountPublicAndSession`.
-   - Layer 4 — `withOuterGuards`: `httpThrottle` (`429 Retry-After`) + `securityHeadersMiddleware`.
-5. **Lifecycle**: `serveDocShare`, `withDocShareServer`, `serveDocsVerifier`,
-   `withDocsVerifierServer`.
+Composes `DocShareService`, `DocsVerifierService`, `DocStore`, `ThrottlePolicy`,
+`withBiscuitSession`, and `HttpApp` for both the full issuer+workspace server (`docShareApp`) and
+the split-key public-key-only verifier microservice (`docsVerifierApp`).
 -/
 
 namespace BiscuitDocs
 
 open PFunctor PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Auth
-open PolyFunServer.Throttle PolyFunServer.Http PolyFunServer.Biscuit
+open PolyFunServer.Throttle PolyFunServer.Http PolyFunServer.Biscuit PolyFunServer.Crypto
 
 /-! ## Configuration and policies -/
 
@@ -47,6 +29,8 @@ structure DocShareServerConfig where
   dbPath : System.FilePath := "docshare.db"
   /-- Asymmetric Ed25519 Biscuit root key ring (active secret key + retired public keys). -/
   keyRing : BiscuitKeyRing
+  /-- Argon2id password-hashing cost parameters. -/
+  argon2Params : Sodium.Argon2Params := .interactive
   /-- Shared Biscuit configuration (`claimsPredicate`, `extraAuthorityCode`, limits). -/
   biscuit : BiscuitConfig := docShareBiscuitConfig
   /-- Session token TTL in seconds (defaults to 1 hour). -/
@@ -107,29 +91,33 @@ def requestRateCost (authCost : Nat) (req : HttpRequest HttpBody) : Nat :=
   | ["auth", "register"] | ["auth", "login"] => authCost
   | _ => 1
 
-/-- Fixed-window configuration for `limit` units per `windowMs` milliseconds. -/
-def docShareWindowConfig (limit windowMs : Nat) : FixedWindowConfig Nat Nat :=
-  FixedWindowConfig.perMillis limit windowMs
-
-/-- Outer HTTP throttling policy (exempts `GET /health`). -/
-def docShareThrottleConfig (authCost : Nat) : HttpThrottleConfig String Nat :=
-  HttpThrottleConfig.perIp (cost := requestRateCost authCost)
+/-- Outer per-IP HTTP throttling policy (exempts `GET /health`). -/
+def docShareThrottlePolicy (limit windowMs authCost maxKeys : Nat) : ThrottlePolicy :=
+  ThrottlePolicy.perIp limit windowMs (cost := requestRateCost authCost) (maxKeys := maxKeys)
 
 /-! ## Application handlers -/
 
 /-- Named public handlers for the full BiscuitDocs server. -/
 def publicHandlers (store : DocStore) (pkRing : BiscuitPublicKeyRing) :
-    ApiGroup.Server IO publicRoutes :=
+    ApiGroup.Server IO PublicRoutes.routes :=
   { health := (pure (PlainText.mk "ok") : IO PlainText)
     publicKeys := (pure (toPublicKeyRingResp pkRing) : IO PublicKeyRingResp)
     register := store.registerUser }
 
 /-- Named public handlers for the verifier microservice (`GET /health`). -/
-def verifierPublicHandlers : ApiGroup.Server IO verifierPublicRoutes :=
+def verifierPublicHandlers : ApiGroup.Server IO VerifierPublicRoutes.routes :=
   { health := (pure (PlainText.mk "ok") : IO PlainText) }
 
+/-- Shared document CRUD handlers mounted by both full and verifier-only servers. -/
+def docsHandlers (store : DocStore) : ApiGroup.Server IO DocsRoutes.routes :=
+  { list := fun (uid, _role) ↦ store.listDocs uid
+    create := fun (uid, _role) req ↦ store.createDoc uid req
+    get := fun (uid, _role) docId ↦ store.getDoc uid docId
+    update := fun (uid, _role) docId req ↦ store.updateDoc uid docId req
+    delete := fun (uid, _role) docId ↦ store.deleteDoc uid docId }
+
 /-- Named stateful handlers for the full BiscuitDocs server. -/
-def docShareHandlers (store : DocStore) : ApiGroup.Server IO docShareRoutes :=
+def docShareHandlers (store : DocStore) : ApiGroup.Server IO DocShareRoutes.routes :=
   { auth :=
       { login := fun req ↦ do
           match ← store.verifyUser req.username req.password with
@@ -137,26 +125,15 @@ def docShareHandlers (store : DocStore) : ApiGroup.Server IO docShareRoutes :=
           | none => pure (.error .invalidCredentials)
         delegate := fun (uid, role) ↦ (pure (DelegateResp.mk uid role) : IO DelegateResp)
         logout := fun _ctx ↦ (pure () : IO Unit) }
-    docs :=
-      { list := fun (uid, _role) ↦ store.listDocs uid
-        create := fun (uid, _role) req ↦ store.createDoc uid req
-        get := fun (uid, _role) docId ↦ store.getDoc uid docId
-        update := fun (uid, _role) docId req ↦ store.updateDoc uid docId req
-        delete := fun (uid, _role) docId ↦ store.deleteDoc uid docId } }
+    docs := docsHandlers store }
 
 /-- Named stateful handlers for the public-key-only verifier server. -/
-def docsOnlyHandlers (store : DocStore) : ApiGroup.Server IO docsVerifierRoutes :=
-  { docs :=
-      { list := fun (uid, _role) ↦ store.listDocs uid
-        create := fun (uid, _role) req ↦ store.createDoc uid req
-        get := fun (uid, _role) docId ↦ store.getDoc uid docId
-        update := fun (uid, _role) docId req ↦ store.updateDoc uid docId req
-        delete := fun (uid, _role) docId ↦ store.deleteDoc uid docId } }
+def docsOnlyHandlers (store : DocStore) : ApiGroup.Server IO DocsVerifierRoutes.routes :=
+  { docs := docsHandlers store }
 
-/-! ## Infrastructure backends -/
+/-! ## Infrastructure backends and middleware layers -/
 
-/-- Authentication infrastructure for the full issuer + workspace server.
-Uses single-pass `BiscuitSessionToken` verification paired with `withBiscuitSession`. -/
+/-- Authentication infrastructure for the full issuer + workspace server. -/
 private def docShareAuthInfra (store : DocStore) (keyRing : BiscuitKeyRing)
     (biscuitCfg : BiscuitConfig) (wallClockSec : IO Nat) :
     AuthInfra IO DocSessionState Nat Nat BiscuitSessionToken (BiscuitError DecodeError) :=
@@ -165,9 +142,7 @@ private def docShareAuthInfra (store : DocStore) (keyRing : BiscuitKeyRing)
     issue := biscuitSessionIssueHandler keyRing biscuitCfg store.nextTokenId
     verify := biscuitSessionVerifyHandler biscuitCfg }
 
-/-- Authentication infrastructure for the **public-key-only** verifier microservice.
-Takes only read-only revocation checks and signature verification; `IssueE` and `NullifierOp.burn`
-are statically absent from the `VerifierAuthInfra` type. -/
+/-- Public-key-only verification infrastructure: `IssueE` and `NullifierOp.burn` are absent. -/
 private def docsVerifierAuthInfra (store : DocStore)
     (biscuitCfg : BiscuitConfig) (wallClockSec : IO Nat) :
     VerifierAuthInfra IO DocSessionState Nat Nat BiscuitSessionToken (BiscuitError DecodeError) :=
@@ -175,115 +150,80 @@ private def docsVerifierAuthInfra (store : DocStore)
     checkNullifier := store.revocationCheckHandler
     verify := biscuitSessionVerifyHandler biscuitCfg }
 
-/-- Allocate a thread-safe, bounded, evicting fixed-window rate limiter. -/
-def mkDocShareRateLimiter (windowCfg : FixedWindowConfig Nat Nat) (monoClockMs : IO Nat)
-    (maxKeys : Nat := defaultMaxLimiterKeys) :
-    IO (Handler IO (RateLimitE String Nat)) :=
-  mkConcurrentFixedWindow windowCfg monoClockMs delaySecondsFromMillis maxKeys
-
-/-! ## HTTP middleware layers (innermost to outermost) -/
-
-/-- **Layer 1 (full public routes):** Compiled prefix-trie router for `publicApi`. -/
-def publicHttpHandler (store : DocStore) (pkRing : BiscuitPublicKeyRing) :
+/-- Single-pass Biscuit session handler for the full server. -/
+private def sessionHttpHandler (store : DocStore) (cfg : DocShareServerConfig) :
     Handler IO (HttpWire HttpBody) :=
-  (httpServer publicApi).apply (ApiGroup.toPFunctorHandler (publicHandlers store pkRing))
-
-/-- **Layer 1 (verifier public routes):** Compiled prefix-trie router for `verifierPublicApi`. -/
-def verifierPublicHttpHandler : Handler IO (HttpWire HttpBody) :=
-  (httpServer verifierPublicApi).apply (ApiGroup.toPFunctorHandler verifierPublicHandlers)
-
-/-- **Layer 2 (single-pass Biscuit session routes):** Verifies Ed25519 signature chain and
-Datalog policies once against live HTTP/route/`current_time` facts and forwards the resulting
-`VerifiedBiscuit` straight into `Auth.compile`. -/
-private def sessionHttpHandler (store : DocStore) (keyRing : BiscuitKeyRing)
-    (biscuitCfg : BiscuitConfig) (wallClockSec : IO Nat) (tokenTtlSeconds : Nat)
-    (bearer : BearerConfig := {}) : Handler IO (HttpWire HttpBody) :=
   let app := ApiGroup.toServer (docShareHandlers store)
-  let backend := (docShareAuthInfra store keyRing biscuitCfg wallClockSec).withServer app
-  let stateless := (compile (docShareAuthConfig tokenTtlSeconds) docShareCodec).apply backend
-  withBiscuitSession docShareApi keyRing.toPublicKeyRing biscuitCfg bearer
-    (extraFacts := fun _ ↦ do return [currentTimeFact (← wallClockSec)])
+  let backend := (docShareAuthInfra store cfg.keyRing cfg.biscuit cfg.wallClockSec).withServer app
+  let stateless := (compile (docShareAuthConfig cfg.tokenTtlSeconds)
+    DocShareService.toProtocolCodec).apply backend
+  withBiscuitSession DocShareService.sessionApi cfg.keyRing.toPublicKeyRing cfg.biscuit cfg.bearer
+    (extraFacts := fun _ ↦ do return [currentTimeFact (← cfg.wallClockSec)])
     (stateless := stateless)
 
-/-- **Layer 2 (verifier single-pass session routes):** Public-key-only verification narrowed
-statically via `compileVerifier` over `docsVerifierApi_allBorrow`. -/
-private def verifierSessionHttpHandler (store : DocStore) (pkRing : BiscuitPublicKeyRing)
-    (biscuitCfg : BiscuitConfig) (wallClockSec : IO Nat) (tokenTtlSeconds : Nat)
-    (bearer : BearerConfig := {}) : Handler IO (HttpWire HttpBody) :=
+/-- Public-key-only Biscuit session handler statically narrowed via `compileVerifier`. -/
+private def verifierSessionHttpHandler (store : DocStore) (cfg : DocsVerifierConfig) :
+    Handler IO (HttpWire HttpBody) :=
   let app := ApiGroup.toServer (docsOnlyHandlers store)
-  let backend := (docsVerifierAuthInfra store biscuitCfg wallClockSec).withServer app
+  let backend := (docsVerifierAuthInfra store cfg.biscuit cfg.wallClockSec).withServer app
   let stateless :=
-    (compileVerifier docsVerifierApi_allBorrow (docShareAuthConfig tokenTtlSeconds)
-      docsVerifierCodec).apply backend
-  withBiscuitSession docsVerifierApi pkRing biscuitCfg bearer
-    (extraFacts := fun _ ↦ do return [currentTimeFact (← wallClockSec)])
+    (compileVerifier docsVerifierService_allBorrow (docShareAuthConfig cfg.tokenTtlSeconds)
+      DocsVerifierService.toProtocolCodec).apply backend
+  withBiscuitSession DocsVerifierService.sessionApi cfg.publicKeyRing cfg.biscuit cfg.bearer
+    (extraFacts := fun _ ↦ do return [currentTimeFact (← cfg.wallClockSec)])
     (stateless := stateless)
 
-/-- **Layer 3 (route mounting):** Routes public endpoints first, falling through to session. -/
-def mountedHttpHandler (pubApi : ApiSpec) (sessApi : ApiSpec DocSessionState)
-    (publicHandler sessionHandler : Handler IO (HttpWire HttpBody))
-    (bearer : BearerConfig := {}) : Handler IO (HttpWire HttpBody) :=
-  mountPublicAndSession pubApi sessApi publicHandler sessionHandler bearer
+/-! ## `HttpApp` assembly and lifecycle -/
 
-/-- **Layer 4 (outer guards):** Per-IP weighted `httpThrottle` + `securityHeadersMiddleware`. -/
-def withOuterGuards (authCost : Nat) (limiter : Handler IO (RateLimitE String Nat))
-    (inner : Handler IO (HttpWire HttpBody)) : Handler IO (HttpWire HttpBody) :=
-  let throttled :=
-    (httpThrottle (docShareThrottleConfig authCost)).apply (Handler.sum inner limiter)
-  (securityHeadersMiddleware {}).apply throttled
+/-- Build the composable `HttpApp` for the full BiscuitDocs server. -/
+def docShareApp (store : DocStore) (cfg : DocShareServerConfig) : HttpApp :=
+  let pub := (httpServer DocShareService.publicApi).apply
+    (ApiGroup.toPFunctorHandler (publicHandlers store cfg.keyRing.toPublicKeyRing))
+  let sess := sessionHttpHandler store cfg
+  let mounted := mountPublicAndSession DocShareService.publicApi DocShareService.sessionApi
+    pub sess cfg.bearer
+  let policy := docShareThrottlePolicy cfg.rateLimitPerWindow cfg.rateLimitWindowMs
+    cfg.authRequestCost cfg.maxRateLimitKeys
+  (HttpApp.ofHandler mounted)
+    |>.useIO (fun h ↦ do
+      let _ ← store.pruneExpiredNullifiers (← cfg.wallClockSec)
+      pure h)
+    |>.useIO (policy.wrap cfg.monoClockMs)
+    |>.withSecurityHeaders
 
-/-! ## Server assembly and lifecycle -/
+/-- Build the composable `HttpApp` for the public-key-only verifier microservice. -/
+def docsVerifierApp (store : DocStore) (cfg : DocsVerifierConfig) : HttpApp :=
+  let pub := (httpServer DocsVerifierService.publicApi).apply
+    (ApiGroup.toPFunctorHandler verifierPublicHandlers)
+  let sess := verifierSessionHttpHandler store cfg
+  let mounted := mountPublicAndSession DocsVerifierService.publicApi
+    DocsVerifierService.sessionApi pub sess cfg.bearer
+  let policy := docShareThrottlePolicy cfg.rateLimitPerWindow cfg.rateLimitWindowMs 1
+    cfg.maxRateLimitKeys
+  (HttpApp.ofHandler mounted)
+    |>.useIO (policy.wrap cfg.monoClockMs)
+    |>.withSecurityHeaders
 
-/-- Build the full BiscuitDocs HTTP handler from an open `DocStore` and `DocShareServerConfig`. -/
-def buildDocShareHandler (store : DocStore) (cfg : DocShareServerConfig) :
-    IO (Handler IO (HttpWire HttpBody)) := do
-  let nowSec ← cfg.wallClockSec
-  let _ ← store.pruneExpiredNullifiers nowSec
-  let windowCfg := docShareWindowConfig cfg.rateLimitPerWindow cfg.rateLimitWindowMs
-  let limiter ← mkDocShareRateLimiter windowCfg cfg.monoClockMs cfg.maxRateLimitKeys
-  let pkRing := cfg.keyRing.toPublicKeyRing
-  let pub := publicHttpHandler store pkRing
-  let sess := sessionHttpHandler store cfg.keyRing cfg.biscuit cfg.wallClockSec
-    cfg.tokenTtlSeconds cfg.bearer
-  let mounted := mountedHttpHandler publicApi docShareApi pub sess cfg.bearer
-  pure (withOuterGuards cfg.authRequestCost limiter mounted)
-
-/-- Build the public-key-only verifier microservice HTTP handler from an open `DocStore` and
-`DocsVerifierConfig` (no secret key material required). -/
-def buildDocsVerifierHandler (store : DocStore) (cfg : DocsVerifierConfig) :
-    IO (Handler IO (HttpWire HttpBody)) := do
-  let windowCfg := docShareWindowConfig cfg.rateLimitPerWindow cfg.rateLimitWindowMs
-  let limiter ← mkDocShareRateLimiter windowCfg cfg.monoClockMs cfg.maxRateLimitKeys
-  let pub := verifierPublicHttpHandler
-  let sess := verifierSessionHttpHandler store cfg.publicKeyRing cfg.biscuit cfg.wallClockSec
-    cfg.tokenTtlSeconds cfg.bearer
-  let mounted := mountedHttpHandler verifierPublicApi docsVerifierApi pub sess cfg.bearer
-  pure (withOuterGuards 1 limiter mounted)
-
-/-- Open `cfg.dbPath`, build the full BiscuitDocs handler, and serve until shutdown. -/
+/-- Open `cfg.dbPath`, build `docShareApp`, and serve until shutdown. -/
 def serveDocShare (cfg : DocShareServerConfig) : IO Unit := do
-  let store ← DocStore.openDb cfg.dbPath
-  let handler ← buildDocShareHandler store cfg
-  serveBlocking cfg.http handler
+  let store ← DocStore.openDb cfg.dbPath cfg.argon2Params
+  (docShareApp store cfg).serve cfg.http
 
 /-- Open `cfg.dbPath`, start the full BiscuitDocs server, run `action`, and shut down cleanly. -/
 def withDocShareServer {α : Type} (cfg : DocShareServerConfig)
     (action : Std.Http.Server → IO α) : IO α := do
-  let store ← DocStore.openDb cfg.dbPath
-  let handler ← buildDocShareHandler store cfg
-  withServer cfg.http handler action
+  let store ← DocStore.openDb cfg.dbPath cfg.argon2Params
+  (docShareApp store cfg).withServer cfg.http action
 
-/-- Open `cfg.dbPath`, build the public-key-only verifier handler, and serve until shutdown. -/
+/-- Open `cfg.dbPath`, build `docsVerifierApp`, and serve until shutdown. -/
 def serveDocsVerifier (cfg : DocsVerifierConfig) : IO Unit := do
-  let store ← DocStore.openDb cfg.dbPath
-  let handler ← buildDocsVerifierHandler store cfg
-  serveBlocking cfg.http handler
+  let store ← DocStore.openDb cfg.dbPath .testFast
+  (docsVerifierApp store cfg).serve cfg.http
 
 /-- Open `cfg.dbPath`, start the public-key-only verifier server, run `action`, and shut down. -/
 def withDocsVerifierServer {α : Type} (cfg : DocsVerifierConfig)
     (action : Std.Http.Server → IO α) : IO α := do
-  let store ← DocStore.openDb cfg.dbPath
-  let handler ← buildDocsVerifierHandler store cfg
-  withServer cfg.http handler action
+  let store ← DocStore.openDb cfg.dbPath .testFast
+  (docsVerifierApp store cfg).withServer cfg.http action
 
 end BiscuitDocs

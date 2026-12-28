@@ -1,10 +1,11 @@
-name = "polyfun-server-examples"
+name = "password-manager"
 defaultTargets = ["PasswordManager", "vault_server", "vault_cli"]
-packagesDir = "../.lake/packages"
-buildDir = "../.lake/build"
+packagesDir = "../../.lake/packages"
+buildDir = "../../.lake/build"
 testDriver = "password_manager_test"
 lintDriver = "batteries/runLinter"
 lintDriverArgs = ["PasswordManager"]
+moreLinkArgs = ["-lsodium"]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -16,35 +17,43 @@ weak.linter.style.longFile = 1500
 
 [[require]]
 name = "polyfun-server-schema"
-path = "../packages/polyfun-server-schema"
+path = "../../packages/polyfun-server-schema"
 
 [[require]]
 name = "polyfun-server-core"
-path = "../packages/polyfun-server-core"
+path = "../../packages/polyfun-server-core"
 
 [[require]]
 name = "polyfun-server-seal"
-path = "../packages/polyfun-server-seal"
+path = "../../packages/polyfun-server-seal"
+
+[[require]]
+name = "polyfun-server-crypto"
+path = "../../packages/polyfun-server-crypto"
 
 [[require]]
 name = "polyfun-server-api"
-path = "../packages/polyfun-server-api"
+path = "../../packages/polyfun-server-api"
 
 [[require]]
 name = "polyfun-server-http"
-path = "../packages/polyfun-server-http"
+path = "../../packages/polyfun-server-http"
 
 [[require]]
 name = "polyfun-server-auth"
-path = "../packages/polyfun-server-auth"
+path = "../../packages/polyfun-server-auth"
 
 [[require]]
 name = "polyfun-server-throttle"
-path = "../packages/polyfun-server-throttle"
+path = "../../packages/polyfun-server-throttle"
 
 [[require]]
-name = "leansqlite"
-git = "https://github.com/leanprover/leansqlite"
+name = "polyfun-server-sqlite"
+path = "../../packages/polyfun-server-sqlite"
+
+[[require]]
+name = "Cli"
+git = "https://github.com/leanprover/lean4-cli"
 rev = "v4.37.0"
 
 [[lean_lib]]
@@ -56,7 +65,6 @@ globs = [
   "PasswordManager.Crypto",
   "PasswordManager.Store",
   "PasswordManager.Api",
-  "PasswordManager.Proofs",
   "PasswordManager.Server",
   "PasswordManager.Client",
 ]

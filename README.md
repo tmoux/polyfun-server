@@ -16,7 +16,9 @@ polyfun-server-core
 ├── polyfun-server-crypto        (depends on schema, seal + libsodium)
 ├── polyfun-server-tls           (depends on schema, core, api, http + OpenSSL)
 ├── polyfun-server-biscuit       (schema, core, seal, auth + biscuit-lean + libsodium/libcrypto)
-└── examples/                    (schema, core, seal, api, http, auth, throttle + leansqlite)
+├── polyfun-server-sqlite        (schema, core, seal, api, auth + leansqlite)
+└── examples/
+    ├── password-manager/        (schema, core, seal, crypto, api, http, auth, throttle, sqlite + Cli)
     └── biscuit-docs/            (also depends on polyfun-server-biscuit + libsodium/libcrypto)
 ```
 
@@ -159,30 +161,38 @@ polyfun-server-core
     bounded, evicting `Std.Mutex`-backed `mkConcurrentFixedWindow`
     (`BoundedWindowState`, `stepBounded`, `stepBounded_size_le`, once-per-window
     expired-entry scan, fail-closed `maxKeys` bound).
-- `examples/` (`polyfun-server-examples` — `PasswordManager`, `vault_server`,
-  `vault_cli`, `password_manager_test`):
-  - End-to-end persistent concurrent password manager backed by SQLite
-    (`leansqlite`), combining named `ApiGroup` definitions (`PublicRoutes`,
-    `AuthRoutes`, `EntriesRoutes`, `VaultLifecycleRoutes`, `VaultRoutes`),
+- `packages/polyfun-server-sqlite` (`PolyFunServer.Sqlite`):
+  - Persistent WAL-mode SQLite infrastructure (`leansqlite`) providing
+    `SqliteStore`, `withDb`, `withTx`, exception-safe `withStmt`, owner-only
+    `restrictOwnerOnly` (`0600`), input validators (`natToInt64?`, `hasNoNul`,
+    `isValidIdentifier`), atomic monotonic `nextTokenId`, fail-closed
+    `pruneExpiredNullifiers`, and `nullifierHandler` / `revocationCheckHandler` /
+    `issueHandler`.
+- `examples/password-manager/` (`password-manager` — `PasswordManager`,
+  `vault_server`, `vault_cli`, `password_manager_test`):
+  - End-to-end persistent concurrent password manager built on
+    `PolyFunServer.Sqlite.SqliteStore`, `PolyFunServer.Crypto.Sodium` Argon2id
+    password hashing, RFC 6238 TOTP-SHA256 MFA with atomic replay protection,
+    declarative `routes` / `service` DSL (`PublicRoutes`, `AuthRoutes`,
+    `EntriesRoutes`, `VaultLifecycleRoutes`, `VaultRoutes`, `VaultService`),
     ownership-refined dependent response types (`OwnedEntry`, `OwnedEntries`,
     `OwnedExport`), key-rotating `KeyRing` + `KeyedToken` + `ByteCodec.binary`
-    (`Sealer.Lawful`), `AuthInfra` wiring, persistent SQLite nullifier & token
-    counter tables, bounded weighted HTTP rate limiting, compile-time
-    state-tracked `SessionHandle` client over `HttpPool`, kernel-verified
-    protocol proofs (`PasswordManager.Proofs`), CLI client, and live TCP + SQLite
-    integration tests (including zero-downtime key rotation and pruning).
+    (`Sealer.Lawful`), `ThrottlePolicy`, `HttpApp`, `HttpClient` +
+    `ServiceClient` over `HttpPool`, `Cli`-based executables, and live TCP +
+    SQLite integration tests (including zero-downtime key rotation and pruning).
 - `examples/biscuit-docs/` (`biscuit-docs` — `BiscuitDocs`, `docshare_server`,
   `docshare_cli`, `biscuit_docs_test`):
   - Complete zero-trust document workspace demonstrating **Eclipse Biscuit**
     tokens end-to-end: root-signed Ed25519 Biscuit sessions (`BiscuitKeyRing`
     with `rootKeyId` rotation and pruning), offline client-side Datalog
-    attenuation (read-only, single-document, time-bounded, custom checks) and
-    sealing using only the public key fetched from `GET /auth/public-keys`,
-    delegated `.spawn` child tokens with immediate cascading revocation on
-    `.borrow` calls, a split-key public-key-only verifier microservice
-    (`--verifier-only`, proven `docsVerifierApi_allBorrow`), compiled
-    prefix-trie routing, ownership-refined `OwnedDoc` / `OwnedDocList`,
-    persistent SQLite storage (`leansqlite`), and live TCP integration tests.
+    attenuation and sealing using only the public key fetched from
+    `GET /auth/public-keys`, delegated `.spawn` child tokens with immediate
+    cascading revocation on `.borrow` calls, a split-key public-key-only
+    verifier microservice (`--verifier-only`, proven
+    `docsVerifierService_allBorrow`), declarative `routes` / `service` DSL
+    (`DocShareService`, `DocsVerifierService`), `SqliteStore` + Argon2id
+    password hashing, `HttpApp`, `Cli`-based executables, ownership-refined
+    `OwnedDoc` / `OwnedDocList`, and live TCP integration tests.
     See [examples/biscuit-docs/README.md](examples/biscuit-docs/README.md).
 
 ## Security & Trust Boundaries
@@ -241,7 +251,7 @@ lake exe cache get
 ```
 
 Run proof hygiene, pure-Lean boundary checks, builds, tests, and linters across
-all 10 packages and `examples/`:
+all 11 packages and both examples:
 
 ```bash
 ./scripts/validate.sh
@@ -252,12 +262,12 @@ all 10 packages and `examples/`:
 Build the example server and CLI from the repository root:
 
 ```bash
-(cd examples && lake build)
+(cd examples/password-manager && lake build)
 ```
 
 Start the server with a signing secret (>= 16 bytes) or `--ephemeral-secret` for
 local development. Zero-downtime key rotation is supported via `--key-id KID` and
-repeatable `--retired-secret KID:SECRET` flags:
+comma-separated `--retired-secret KID:SECRET,...`:
 
 ```bash
 VAULT_SIGNING_SECRET="replace-with-a-32-byte-random-secret" \
@@ -269,15 +279,15 @@ In a second terminal at the repository root, interact with the server using
 
 ```bash
 CLI=.lake/build/bin/vault_cli
-$CLI --port 8080 health
-$CLI --port 8080 register alice 'master-pass!' 'my-mfa-secret'
-$CLI --port 8080 login alice 'master-pass!'
-$CLI --port 8080 mfa "$($CLI mfa-code 'my-mfa-secret')"
-$CLI --port 8080 add github alice@example.com 'enc:ciphertext-v1'
-$CLI --port 8080 list
-$CLI --port 8080 step-up 'master-pass!'
-$CLI --port 8080 export
-$CLI --port 8080 logout
+$CLI health --port 8080
+$CLI register alice 'master-pass!' 'my-mfa-secret' --port 8080
+$CLI login alice 'master-pass!' --port 8080
+$CLI mfa "$($CLI mfa-code 'my-mfa-secret')" --port 8080
+$CLI add github alice@example.com 'enc:ciphertext-v1' --port 8080
+$CLI list --port 8080
+$CLI step-up 'master-pass!' --port 8080
+$CLI export --port 8080
+$CLI logout --port 8080
 ```
 
 ## Running the BiscuitDocs Example
@@ -288,7 +298,7 @@ Ed25519 sessions with state claims in block 0, offline client-side Datalog
 attenuation (read-only, single-document, time-bounded, custom rules) and sealing
 using only the server's public key, revocable `.spawn` delegate tokens with
 cascading revocation on `.borrow` calls, a split-key `--verifier-only`
-microservice proven `.borrow`-only (`docsVerifierApi_allBorrow`), and
+microservice proven `.borrow`-only (`docsVerifierService_allBorrow`), and
 zero-downtime `rootKeyId` rotation.
 
 Requires `libsodium` and `libcrypto` (provided by `nix develop`):

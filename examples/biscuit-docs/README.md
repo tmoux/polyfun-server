@@ -41,12 +41,12 @@ unauth
                                            └─ POST /auth/logout (.consume) ──▶ closed (burned)
 ```
 
-- `POST /auth/register` hashes passwords with a random per-user salt and iterated HMAC-SHA256
-  (`rounds := 1000` for demo responsiveness; production deployments should use Argon2id/scrypt).
-  Public registration always assigns `.member`; admin elevation is out-of-band via
-  `DocStore.setUserRole`.
-- `POST /auth/login` verifies credentials and mints a root-signed Ed25519 Biscuit with a unique
-  monotonic `token_id` from SQLite (`token_counter`) and an expiry timestamp.
+- `POST /auth/register` hashes passwords with `libsodium` Argon2id (`PolyFunServer.Crypto.Sodium`),
+  storing PHC strings that embed per-user random salts and cost parameters. Public registration
+  always assigns `.member`; admin elevation is out-of-band via `DocStore.setUserRole`.
+- `POST /auth/login` verifies credentials via Argon2id (performing a dummy verification on unknown
+  usernames) and mints a root-signed Ed25519 Biscuit with a unique monotonic `token_id` from
+  SQLite (`token_counter`) and an expiry timestamp.
 - `POST /auth/logout` burns the token's `token_id` in `spent_nullifiers` so it cannot be replayed.
 
 ### 2. Document CRUD, Ownership Isolation & Optimistic Locking
@@ -105,10 +105,10 @@ enabled in `docShareAuthConfig`, every `.borrow` request checks `spent_nullifier
   `BiscuitPublicKeyRing` (never a secret key) and a read-only nullifier handler. Passing
   `--secret-key` or `DOCSHARE_SECRET_KEY` with `--verifier-only` is rejected at startup.
 - **Zero-downtime rotation:** `docshare_server` accepts `--key-id N` for the active signing key
-  and repeatable `--retired-pubkey <id>:<b64url>` flags for previously active public keys. Existing
-  tokens signed by retired keys continue verifying while new logins/delegations mint under the
-  active key; removing a retired flag cleanly prunes old tokens (`401`). Duplicate `rootKeyId`
-  values are rejected on both server and client.
+  and comma-separated `--retired-pubkey <id>:<b64url>,...` (via `Cli`) for previously active public
+  keys. Existing tokens signed by retired keys continue verifying while new logins/delegations mint
+  under the active key; removing a retired key cleanly prunes old tokens (`401`). Duplicate
+  `rootKeyId` values are rejected on both server and client.
 
 ## HTTP API Overview
 
@@ -139,14 +139,14 @@ Client / docshare_cli
               seal / inspect   (uses ONLY public key from GET /auth/public-keys)
 
 Full Server (docshare_server)                  Verifier Microservice (--verifier-only)
-  └─ securityHeadersMiddleware                   └─ securityHeadersMiddleware
-       └─ httpThrottle (429 Retry-After)              └─ httpThrottle (429 Retry-After)
+  └─ HttpApp.withSecurityHeaders                 └─ HttpApp.withSecurityHeaders
+       └─ ThrottlePolicy (429 Retry-After)            └─ ThrottlePolicy (429 Retry-After)
             └─ mountPublicAndSession                       └─ mountPublicAndSession
-                 ├─ publicApi (TrieRouter)                      ├─ GET /health (TrieRouter)
+                 ├─ DocShareService.publicApi                   ├─ GET /health (TrieRouter)
                  └─ withBiscuitSession                          └─ withBiscuitSession
                       └─ Auth.compile (BiscuitKeyRing)               └─ Auth.compileVerifier
-                           └─ SQLite (users, docs,                      (VerifierAuthInfra:
-                              spent_nullifiers, counter)                 no IssueE / no burn)
+                           └─ SqliteStore + users/docs                  (VerifierAuthInfra:
+                              (Argon2id PHC hashes)                      no IssueE / no burn)
 ```
 
 Layers from innermost to outermost:
@@ -159,7 +159,7 @@ Layers from innermost to outermost:
    `403` without burning nullifiers.
 3. **Mount layer (`mountPublicAndSession`):** Dispatches public routes first, falling through to
    the session pipeline.
-4. **Outer guards (`withOuterGuards`):** Bounded, evicting per-IP fixed-window rate limiter
+4. **Outer guards (`HttpApp`):** Bounded, evicting per-IP fixed-window `ThrottlePolicy`
    (higher cost on `/auth/register` and `/auth/login`; `/health` exempt) plus security headers.
 
 > **Security & demo notes:**
@@ -178,43 +178,38 @@ Layers from innermost to outermost:
 ## Codebase Map
 
 - [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState` (derived
-  `StateGuards`), `DocError`, wire records, `OwnedDoc`/`OwnedDocList`, validation, `natToInt64?`.
-- [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): salted HMAC-SHA256 password hashing,
-  `PublicKeyRingResp` parsing/validation, `docShareBiscuitConfig`, and offline
-  attenuate/seal/inspect wrappers (reusing `PolyFunServer.Biscuit` key helpers).
-- [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): named `ApiGroup` route specs (`publicRoutes`,
-  `verifierPublicRoutes`, `authRoutes`, `docsRoutes`, `docShareRoutes`, `docsVerifierRoutes`).
-- [BiscuitDocs/Proofs.lean](BiscuitDocs/Proofs.lean): kernel-verified lawfulness, disjointness,
-  well-formedness, `docsVerifierApi_allBorrow`, `docsVerifier_noIssue`, `docsVerifier_noBurn`,
-  safety, charge-bound, and claim-extraction proofs.
-- [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): WAL SQLite + `Std.Mutex` store (`users`,
-  `docs`, `spent_nullifiers`, `token_counter`), `nullifierHandler`, `revocationCheckHandler`,
-  and out-of-band `setUserRole`.
-- [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): 4-layer HTTP server assembly for both full
-  and public-key-only verifier modes plus lifecycle helpers.
-- [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` over `HttpPool`,
-  `TokenTextCodec.biscuitToken`, and unified `ServiceClient`.
-- [BiscuitDocs/ServerMain.lean](BiscuitDocs/ServerMain.lean): `docshare_server` CLI (full and
-  `--verifier-only` modes, `--print-routes`, `--print-mermaid`).
-- [BiscuitDocs/CliMain.lean](BiscuitDocs/CliMain.lean): `docshare_cli` executable (online
-  workspace commands and offline Biscuit commands).
+  `StateGuards`), `DocError`, wire records, `OwnedDoc`/`OwnedDocList`, and validation delegating
+  to `PolyFunServer.Sqlite`.
+- [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): `PublicKeyRingResp` parsing/validation,
+  `docShareBiscuitConfig`, and offline attenuate/seal/inspect wrappers (reusing
+  `PolyFunServer.Biscuit` key helpers).
+- [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): declarative `routes` and `service` specs
+  (`PublicRoutes`, `VerifierPublicRoutes`, `AuthRoutes`, `DocsRoutes`, `DocShareRoutes`,
+  `DocsVerifierRoutes`, `DocShareService`, `DocsVerifierService`) plus
+  `docsVerifierService_allBorrow`.
+- [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): `DocStore` built on shared
+  `PolyFunServer.Sqlite.SqliteStore` with Argon2id PHC password hashes, exception-safe `withStmt`
+  queries, delegated nullifier/counter handlers, and out-of-band `setUserRole`.
+- [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): `HttpApp` assembly (`docShareApp`,
+  `docsVerifierApp`) sharing `docsHandlers`, `ThrottlePolicy`, and `withBiscuitSession`.
+- [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` over `HttpClient`,
+  `TokenTextCodec.biscuitToken`, `ServiceClient`, and `parseHostAddr` (delegating to
+  `PolyFunServer.Api.parseIpAddr`).
+- [BiscuitDocs/ServerMain.lean](BiscuitDocs/ServerMain.lean): `docshare_server` CLI on `Cli`
+  (full and `--verifier-only` modes, `--print-routes`, `--print-mermaid`).
+- [BiscuitDocs/CliMain.lean](BiscuitDocs/CliMain.lean): `docshare_cli` executable on `Cli`
+  (online workspace commands and offline Biscuit commands).
 - [BiscuitDocsTest/Main.lean](BiscuitDocsTest/Main.lean): live loopback TCP + SQLite + Ed25519
-  test suite (30 checks across 12 scenarios).
+  test suite (12 scenarios).
 
-### Formal Guarantees (`BiscuitDocs/Proofs.lean`)
+### Formal Guarantees
 
-- **Well-formed, lawful, disjoint APIs:** `publicApi_{lawful,wf}`, `verifierPublicApi_{lawful,wf}`,
-  `docShareApi_{borrowStays,lawful,wf}`, `docsVerifierApi_{borrowStays,lawful,wf}`,
-  `publicApi_docShareApi_disjoint`, `verifierPublicApi_docsVerifierApi_disjoint`, and lawful
-  `ProtocolCodec` instances (`docShareCodec`, `docsVerifierCodec`).
-- **Least-privilege verifier:** `docsVerifierApi_allBorrow` proves every endpoint on the
-  public-key-only verifier uses `.borrow`, feeding `compileVerifier`, `docsVerifier_noIssue`, and
-  `docsVerifier_noBurn` so neither minting nor burning exists in the verifier's effect signature.
-- **Safety & resource bounds:** `docShare_atMostOneAppCall`, `docsVerifier_atMostOneAppCall`,
-  `docShare_ideal_run_safe`, `docsVerifier_ideal_run_safe`, and `docShare_throttle_withinCharge`.
-- **Block-0 claim integrity:** `docShare_extractAuthorityClaims_sound` instantiates
-  `extractAuthorityClaims_eq_ok_iff`, proving claims come strictly and uniquely from authority
-  block 0.
+- **Service-level proofs (`service` macro):** `DocShareService` and `DocsVerifierService`
+  automatically discharge codec lawfulness, well-formedness, borrow-safety, and public/session
+  disjointness at elaboration time.
+- **Least-privilege verifier (`BiscuitDocs/Api.lean`):** `docsVerifierService_allBorrow` proves
+  every endpoint on the public-key-only verifier uses `.borrow`, feeding `compileVerifier` so
+  neither `IssueE` nor `NullifierOp.burn` exists in the verifier's effect signature.
 
 ## Build & Test
 
@@ -225,12 +220,12 @@ shell):
 nix develop -c bash -c 'cd examples/biscuit-docs && lake build && lake test && lake lint'
 ```
 
-The test suite runs 30 checks across 12 live TCP + SQLite scenarios: public endpoints and
-validation, login and offline inspection, CRUD / optimistic locking / IDOR / concurrent creates /
-`SessionHandle`, read-only attenuation (confirming denied logout does not burn parent), chained
-doc-scoped attenuation and Datalog injection resistance, time-bounded attenuation, sealing,
-`.spawn` delegation, split-key verifier enforcement, cascading revocation, zero-downtime key
-rotation and pruning, rate limiting (`429 Retry-After`), and static route/manifest/Mermaid export.
+The test suite exercises 12 live TCP + SQLite scenarios: public endpoints and validation, login
+and offline inspection, CRUD / optimistic locking / IDOR / concurrent creates / `SessionHandle`,
+read-only attenuation (confirming denied logout does not burn parent), chained doc-scoped
+attenuation and Datalog injection resistance, time-bounded attenuation, sealing, `.spawn`
+delegation, split-key verifier enforcement, cascading revocation, zero-downtime key rotation and
+pruning, rate limiting (`429 Retry-After`), and static route/manifest/Mermaid export.
 
 ## Step-by-Step Walkthrough
 
@@ -252,24 +247,24 @@ auto-generated route table with `--print-routes` or the session state diagram wi
 ### 2. Register, log in, create docs, and save the public key
 
 ```bash
-$CLI --port 8090 public-keys --save /tmp/docshare.pub
-$CLI --port 8090 register alice 'alice-pass!'
-$CLI --port 8090 --token-file /tmp/alice.tok login alice 'alice-pass!'
-$CLI --port 8090 --token-file /tmp/alice.tok create "Design Spec" "Secret v1"
-$CLI --port 8090 --token-file /tmp/alice.tok create "Roadmap" "Q1 plan"
+$CLI public-keys --port 8090 --save /tmp/docshare.pub
+$CLI register alice 'alice-pass!' --port 8090
+$CLI login alice 'alice-pass!' --port 8090 --token-file /tmp/alice.tok
+$CLI create "Design Spec" "Secret v1" --port 8090 --token-file /tmp/alice.tok
+$CLI create "Roadmap" "Q1 plan" --port 8090 --token-file /tmp/alice.tok
 ```
 
 ### 3. Spawn a revocable delegate token and attenuate it **offline**
 
 ```bash
 # Mint an independent child token without invalidating alice.tok
-$CLI --port 8090 --token-file /tmp/alice.tok delegate /tmp/child.tok
+$CLI delegate /tmp/child.tok --port 8090 --token-file /tmp/alice.tok
 
 # Restrict strictly to read-only GETs on document #1 (zero network calls!)
-$CLI --pubkey-file /tmp/docshare.pub attenuate-readonly /tmp/child.tok /tmp/child-ro.tok
-$CLI --pubkey-file /tmp/docshare.pub attenuate-doc 1 /tmp/child-ro.tok /tmp/child-ro-doc1.tok
-$CLI --pubkey-file /tmp/docshare.pub seal /tmp/child-ro-doc1.tok /tmp/share.tok
-$CLI --pubkey-file /tmp/docshare.pub inspect /tmp/share.tok
+$CLI attenuate-readonly /tmp/child.tok /tmp/child-ro.tok --pubkey-file /tmp/docshare.pub
+$CLI attenuate-doc 1 /tmp/child-ro.tok /tmp/child-ro-doc1.tok --pubkey-file /tmp/docshare.pub
+$CLI seal /tmp/child-ro-doc1.tok /tmp/share.tok --pubkey-file /tmp/docshare.pub
+$CLI inspect /tmp/share.tok --pubkey-file /tmp/docshare.pub
 ```
 
 ### 4. Use the attenuated token against a **public-key-only verifier**
@@ -285,19 +280,19 @@ $SERVER --verifier-only --port 8091 --db /tmp/docshare.db \
 Test authorization against port `8091`:
 
 ```bash
-$CLI --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok get 1  # 200 OK
-$CLI --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok get 2  # 403 Forbidden
-$CLI --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok delete 1 # 403
+$CLI get 1 --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok    # 200 OK
+$CLI get 2 --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok    # 403
+$CLI delete 1 --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok # 403
 ```
 
 ### 5. Cascading revocation
 
 ```bash
 # Revoke child.tok on the issuer server (alice.tok stays active!)
-$CLI --port 8090 --token-file /tmp/child.tok logout
+$CLI logout --port 8090 --token-file /tmp/child.tok
 
 # The offline-attenuated share.tok is now immediately rejected (409) on the verifier:
-$CLI --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok get 1
+$CLI get 1 --port 8091 --pubkey-file /tmp/docshare.pub --token-file /tmp/share.tok
 ```
 
 ### 6. Zero-downtime key rotation
@@ -318,15 +313,16 @@ delegations mint under `keyId = 2`. Once old tokens expire, remove `--retired-pu
 ## CLI & Server Reference
 
 **`docshare_server` flags:** `--host` (`127.0.0.1`), `--port` (`8090`), `--db` (`docshare.db`),
-`--key-id N|none` (`1`), `--secret-key B64` (or `DOCSHARE_SECRET_KEY`), `--retired-pubkey SPEC`
-(repeatable), `--ephemeral-key`, `--verifier-only`, `--public-key SPEC`, `--ttl` (`3600`),
-`--rate-limit` (`120`), `--window-ms` (`60000`), `--print-routes`, `--print-mermaid`, `--help`.
+`--key-id N|none` (`1`), `--secret-key B64` (or `DOCSHARE_SECRET_KEY`), `--retired-pubkey SPEC,...`
+(comma-separated), `--ephemeral-key`, `--verifier-only`, `--public-key SPEC`, `--ttl` (`3600`),
+`--rate-limit` (`120`), `--window-ms` (`60000`), `--print-routes`, `--print-mermaid`, `--help`,
+plus the `help` subcommand.
 
-**`docshare_cli` flags:** `--host` (`127.0.0.1`), `--port` (`8090`), `--token-file`
-(`.docshare.token`), `--pubkey SPEC`, `--pubkey-file PATH` (pass at most one of `--pubkey` or
-`--pubkey-file`).
+**`docshare_cli` shared subcommand flags:** `--host` (`127.0.0.1`), `--port` (`8090`),
+`--token-file` (`.docshare.token`), `--pubkey SPEC`, `--pubkey-file PATH` (pass at most one of
+`--pubkey` or `--pubkey-file`).
 
-**`docshare_cli` commands:**
+**`docshare_cli` subcommands:**
 - Online: `health`, `public-keys [--save PATH]`, `register <user> <pass>`, `login <user> <pass>`,
   `delegate <out>`, `logout`, `list`, `create <title> <body>`, `get <id>`,
   `update <id> <version> <title> <body>`, `delete <id>`.

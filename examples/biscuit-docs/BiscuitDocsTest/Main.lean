@@ -175,8 +175,8 @@ private def runRotationAndExtraTests (cfg1 : DocShareServerConfig) (dbRatePath :
        | none => false) &&
       rH.status.toCode == 200
   -- 12. Static introspection.
-  let tbl := docShareApi.formatRouteTable
-  let manifest := docShareApi.toJsonManifest "biscuit-docs" "0.1.0"
+  let tbl := DocShareService.sessionApi.formatRouteTable
+  let manifest := DocShareService.sessionApi.toJsonManifest "biscuit-docs" "0.1.0"
   let mmd := formatMermaidGraph
     [ { fromLabel := "unauth", toLabel := "active", method := .post
         path := "/auth/login", label := some "ok", usage := some .consume } ]
@@ -208,6 +208,7 @@ def main : IO UInt32 := do
       { http := ServerConfig.loopbackEphemeral
         dbPath := dbPath
         keyRing := kr1
+        argon2Params := .testFast
         rateLimitPerWindow := 1000
         wallClockSec := wallClock }
     -- Full issuer + workspace server (keyId = 1) + split-key verifier server.

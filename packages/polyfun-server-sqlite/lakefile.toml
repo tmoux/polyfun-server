@@ -1,0 +1,41 @@
+name = "polyfun-server-sqlite"
+defaultTargets = ["PolyFunServer.Sqlite"]
+packagesDir = "../../.lake/packages"
+buildDir = "../../.lake/build"
+testDriver = "sqlite_test"
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["PolyFunServer.Sqlite"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+weak.linter.mathlibStandardSet = true
+weak.linter.style.header = false
+weak.linter.style.longFile = 1500
+
+[[require]]
+name = "polyfun-server-core"
+path = "../polyfun-server-core"
+
+[[require]]
+name = "polyfun-server-seal"
+path = "../polyfun-server-seal"
+
+[[require]]
+name = "polyfun-server-auth"
+path = "../polyfun-server-auth"
+
+[[require]]
+name = "leansqlite"
+git = "https://github.com/leanprover/leansqlite"
+rev = "v4.37.0"
+
+[[lean_lib]]
+name = "PolyFunServer.Sqlite"
+roots = ["PolyFunServer.Sqlite"]
+globs = ["PolyFunServer.Sqlite", "PolyFunServer.Sqlite.+"]
+
+[[lean_exe]]
+name = "sqlite_test"
+root = "PolyFunServer.SqliteTest.Main"

@@ -10,7 +10,8 @@ public import PolyFunServer.Auth.Reference
 Bridges stateful `PolyFunServer.Api.ApiSpec S S` specifications and `PolyFunServer.Seal`
 tokens (`SealedToken`, `KeyedToken`) onto HTTP wire types:
 
-* Trie-backed `ApiSpec.toProtocolCodec` and `ApiSpec.toProtocolCodec_lawful`.
+* Trie-backed `ApiSpec.toProtocolCodec`, `ApiSpec.toProtocolCodec_lawful`,
+  `VerifiedService.toProtocolCodec`, and `VerifiedService.instLawfulProtocolCodec`.
 * `ApiSpec.toProtocol_allBorrow` connecting `ApiSpec.allBorrow` to `Protocol.AllBorrow`.
 * Re-exported `PolyFunServer.Seal.TokenTextCodec` (note: callers using dot-names such as
   `TokenTextCodec.sealedToken` or `TokenTextCodec.keyedToken` must also `open PolyFunServer.Seal`
@@ -64,6 +65,23 @@ theorem toProtocol_allBorrow {S : Type} (api : ApiSpec S S) (init : S)
   api.allBorrow_toTransitionSpec hall
 
 end PolyFunServer.Api.ApiSpec
+
+namespace PolyFunServer.Api.VerifiedService
+
+open PolyFunServer.Core PolyFunServer.Auth
+
+/-- Compile the session half of a `VerifiedService` into a trie-backed `ProtocolCodec`. -/
+def toProtocolCodec {S : Type} (svc : VerifiedService S) :
+    ProtocolCodec svc.protocol (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
+  svc.sessionApi.toProtocolCodec svc.init svc.sessionBorrowSafe
+
+/-- Every `VerifiedService` automatically provides a lawful `ProtocolCodec`. -/
+instance instLawfulProtocolCodec {S : Type} (svc : VerifiedService S) :
+    svc.toProtocolCodec.Lawful :=
+  svc.sessionApi.toProtocolCodec_lawful svc.init
+    (hb := svc.sessionBorrowSafe) (hl := svc.sessionLawful) (hwf := svc.sessionWF)
+
+end PolyFunServer.Api.VerifiedService
 
 namespace PolyFunServer.Auth
 

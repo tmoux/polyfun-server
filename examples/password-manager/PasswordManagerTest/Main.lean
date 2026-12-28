@@ -376,6 +376,7 @@ def main : IO UInt32 := do
     http := ServerConfig.loopbackEphemeral
     dbPath := dbPath
     keyRing := kr1
+    argon2Params := .testFast
     tokenTtlSeconds := 3600
     rateLimitPerWindow := 500
     rateLimitWindowMs := 60_000
@@ -383,6 +384,14 @@ def main : IO UInt32 := do
   }
   try
     IO.println "Running PasswordManager live TCP + SQLite integration tests..."
+    let sec32 := "12345678901234567890123456789012".toUTF8
+    expect "RFC 6238 SHA-256 TOTP vectors match Appendix B" <|
+      totpSha256 sec32 (59 / 30) 8 == "46119246" &&
+      totpSha256 sec32 (1111111109 / 30) 8 == "68084774" &&
+      totpSha256 sec32 (1111111111 / 30) 8 == "67062674" &&
+      totpSha256 sec32 (1234567890 / 30) 8 == "91819424" &&
+      totpSha256 sec32 (2000000000 / 30) 8 == "90698825" &&
+      totpSha256 sec32 (20000000000 / 30) 8 == "77737706"
     let (savedAliceActiveTok, savedConsumedStepUpTok, savedEntryId) ←
       withVaultServer baseCfg fun srv ↦ do
         VaultClient.withPooledLoopback (← getServerPort srv) fun client ↦ do
@@ -429,8 +438,8 @@ def main : IO UInt32 := do
       let k1Rejected ← clientPruned.getEntry savedAliceActiveTok "alice" savedEntryId
       expect "pruned k1 token rejected with AuthError.badToken"
         (match k1Rejected with | .error (.auth (.badToken _)) => true | _ => false)
-    -- 11. Token expiration & startup nullifier pruning
-    IO.println "Testing token expiration & expired nullifier pruning..."
+    -- 11. Token expiration
+    IO.println "Testing token expiration..."
     let futureCfg : VaultServerConfig := {
       prunedCfg with
       wallClockSec := pure (fixedTimeSec + 10_000)

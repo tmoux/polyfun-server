@@ -1,37 +1,28 @@
 import PolyFunServer.Http
 import PolyFunServer.Auth.Http
 import PolyFunServer.Biscuit
-import BiscuitDocs.Proofs
+import BiscuitDocs.Api
 
 /-!
 # Typed HTTP client for BiscuitDocs
 
-Derives a single unified `ServiceClient` over `publicRoutes` and `docShareRoutes` using
-`TokenTextCodec.biscuitToken` over `PolyFunServer.Http.HttpPool` (or one-shot TCP connections).
+Wraps `HttpClient` and `ServiceClient` over `PublicRoutes` and `DocShareRoutes` using
+`TokenTextCodec.biscuitToken`, delegating host parsing to `PolyFunServer.Api.parseIpAddr`.
 -/
 
 namespace BiscuitDocs
 
-/-- Parse an IPv4 dotted-quad (or `"localhost"`) into a `Std.Net.IPAddr`. -/
-def parseIPv4 (s : String) : Except String Std.Net.IPAddr :=
+open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
+open PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Http PolyFunServer.Biscuit
+
+/-- Parse an IPv4/IPv6 address literal (or `"localhost"`) into a `Std.Net.IPAddr`. -/
+def parseHostAddr (s : String) : Except String Std.Net.IPAddr :=
   if s == "localhost" then
     .ok (.v4 (.ofParts 127 0 0 1))
   else
-    let parseOctet (p : String) : Except String UInt8 :=
-      match p.toNat? with
-      | some n => if n ≤ 255 then .ok (UInt8.ofNat n) else .error s!"invalid IPv4 octet: {p}"
-      | none => .error s!"invalid IPv4 octet: {p}"
-    match s.splitOn "." with
-    | [a, b, c, d] => do
-      let oa ← parseOctet a
-      let ob ← parseOctet b
-      let oc ← parseOctet c
-      let od ← parseOctet d
-      pure (.v4 (.ofParts oa ob oc od))
-    | _ => .error s!"expected IPv4 address or 'localhost', got '{s}'"
-
-open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
-open PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Http PolyFunServer.Biscuit
+    match parseIpAddr s with
+    | some ip => .ok ip
+    | none => .error s!"expected IP address or 'localhost', got '{s}'"
 
 /-- Errors returned by the typed BiscuitDocs HTTP client. -/
 inductive DocClientError where
@@ -45,24 +36,22 @@ inductive DocClientError where
   | decode (status : UInt16) (detail : String)
   deriving Repr
 
-/-- Typed HTTP client handle for communicating with BiscuitDocs (or its verifier server). -/
+/-- Typed HTTP client handle backed by `HttpClient` (one-shot TCP, pooled, or in-memory). -/
 structure DocShareClient where
-  /-- TCP client configuration. -/
-  http : ClientConfig
+  /-- Underlying wire-level HTTP client facade. -/
+  http : HttpClient
   /-- Bearer header layout (must match server). -/
   bearer : BearerConfig := {}
-  /-- Optional keep-alive connection pool reused across requests. -/
-  pool? : Option HttpPool := none
 
 namespace DocShareClient
 
 /-- Create a loopback client targeting `127.0.0.1:port` (one TCP connection per request). -/
 def loopback (port : UInt16) : DocShareClient :=
-  { http := ClientConfig.loopback port }
+  { http := HttpClient.ofConfig (ClientConfig.loopback port) }
 
 /-- Create a client backed by an existing keep-alive `HttpPool`. -/
 def ofPool (pool : HttpPool) (bearer : BearerConfig := {}) : DocShareClient :=
-  { http := pool.config.client, bearer := bearer, pool? := some pool }
+  { http := HttpClient.ofPool pool, bearer := bearer }
 
 /-- Bracket an `IO` action with a pooled loopback client. -/
 def withPooledLoopback {α : Type} (port : UInt16) (f : DocShareClient → IO α)
@@ -73,12 +62,7 @@ def withPooledLoopback {α : Type} (port : UInt16) (f : DocShareClient → IO α
 /-- Execute a raw HTTP wire request. -/
 def sendRaw (c : DocShareClient) (req : HttpRequest HttpBody) :
     IO (Except DocClientError (HttpResponse HttpBody)) := do
-  let res ← match c.pool? with
-    | some pool => pool.send req
-    | none => sendHttpRequest c.http req
-  match res with
-  | .error err => pure (.error (.transport err))
-  | .ok resp => pure (.ok resp)
+  pure ((← c.http.send req).mapError .transport)
 
 /-- HTTP wire `Handler` mapping transport errors and `429 Too Many Requests`. -/
 @[simps]
@@ -90,15 +74,15 @@ def wireHandler (c : DocShareClient) : Handler (ExceptT DocClientError IO) (Http
     else
       pure resp
 
-/-- Unified typed client over `publicRoutes` and `docShareRoutes`.
+/-- Unified typed client over `PublicRoutes` and `DocShareRoutes`.
 
 Note: on response decode failure for `.consume`/`.spawn` endpoints, `ExceptT` drops any rotated
 successor token; callers that must recover rotated tokens should use `Endpoint.callHandleRecover`
 or `Endpoint.callOpticHandleRecover`. -/
 def serviceClient (c : DocShareClient) :
-    ServiceClient IO BiscuitToken DocClientError publicRoutes docShareRoutes :=
-  ServiceClient.ofGroups publicRoutes docShareRoutes c.bearer TokenTextCodec.biscuitToken
-    DocClientError.auth
+    ServiceClient IO BiscuitToken DocClientError PublicRoutes.routes DocShareRoutes.routes :=
+  ServiceClient.ofGroups PublicRoutes.routes DocShareRoutes.routes c.bearer
+    TokenTextCodec.biscuitToken DocClientError.auth
     (fun st err ↦ DocClientError.decode st.toCode (reprStr err))
     c.wireHandler
 
@@ -111,7 +95,7 @@ private def unpackPair {S α : Type} {s : α → S}
 def health (c : DocShareClient) : IO (Except DocClientError PlainText) :=
   c.serviceClient.pub.health.run
 
-/-- Call `GET /auth/public-keys` and validate into a `BiscuitPublicKeyRing`. -/
+/-- Call `GET /auth/public-keys` and return active/retired public keys. -/
 def fetchPublicKeys (c : DocShareClient) : IO (Except DocClientError PublicKeyRingResp) :=
   c.serviceClient.pub.publicKeys.run
 

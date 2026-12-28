@@ -1,12 +1,10 @@
-import PolyFunServer.Seal
 import PolyFunServer.Biscuit
 import BiscuitDocs.Model
 
 /-!
-# Password hashing, Ed25519 key management, and offline Biscuit attenuation
+# Ed25519 key management and offline Biscuit attenuation
 
 Provides:
-* Salted iterated HMAC-SHA256 password hashing (reusing `PolyFunServer.Seal`).
 * `PublicKeyRingResp` wire conversion and key-spec CLI parsing with strict 32-byte key-size and
   `UInt32` `rootKeyId` checks (reusing Ed25519 helpers from `PolyFunServer.Biscuit`).
 * Shared `docShareBiscuitConfig`.
@@ -18,36 +16,6 @@ namespace BiscuitDocs
 
 open PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Biscuit
 open _root_.Biscuit.Crypto _root_.Biscuit.Datalog.Parser
-
-/-! ## Salted password hashing -/
-
-/-- Fixed salt used for dummy hashing on unknown usernames to reduce timing differences. -/
-def dummyPasswordSalt : String := "polyfun-biscuit-docs-dummy-salt-v1"
-
-/-- Fixed 43-character dummy base64url digest matching SHA-256 output length. -/
-def dummyPasswordHash : String := String.ofList (List.replicate 43 'A')
-
-/-- Constant-time UTF-8 string comparison via `PolyFunServer.Seal.constantTimeEq`. -/
-def constantTimeStrEq (a b : String) : Bool :=
-  constantTimeEq a.toUTF8 b.toUTF8
-
-/-- Generate a random 16-byte base64url salt using OS randomness. -/
-def generateSalt : IO String := do
-  let bytes ← IO.getRandomBytes 16
-  pure (base64UrlEncode bytes)
-
-/-- Salted iterated HMAC-SHA256 password KDF (`rounds := 1000` for demo responsiveness;
-production deployments should use Argon2id or scrypt). -/
-def derivePasswordHash (salt password : String) (rounds : Nat := 1000) : String := Id.run do
-  let key := hmacBlockKey ("biscuit-docs-pwd-v1:" ++ password).toUTF8
-  let mut acc := hmacSha256 key (salt.toUTF8 ++ ByteArray.mk #[0, 0, 0, 1])
-  for _ in [:rounds] do
-    acc := hmacSha256 key acc
-  return base64UrlEncode acc
-
-/-- Verify `password` against stored `salt` and `expectedHash` in constant time. -/
-def verifyPasswordHash (salt password expectedHash : String) (rounds : Nat := 1000) : Bool :=
-  constantTimeStrEq (derivePasswordHash salt password rounds) expectedHash
 
 /-! ## Key-ring wire conversions and shared Biscuit configuration -/
 

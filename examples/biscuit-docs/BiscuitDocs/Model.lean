@@ -1,17 +1,18 @@
 import PolyFunServer.Schema
 import PolyFunServer.Api
+import PolyFunServer.Sqlite
 
 /-!
 # Domain model, session states, and ownership-refined responses for BiscuitDocs
 
-Defines the wire schemas, typed error taxonomy, `DocSessionState` (with derived `StateGuards`),
-and ownership-refined subtypes (`OwnedDoc`, `OwnedDocList`) that statically prevent IDOR bugs
-across every document endpoint.
+Defines wire schemas, typed error taxonomy, `DocSessionState` (with derived `StateGuards`),
+and ownership-refined subtypes (`OwnedDoc`, `OwnedDocList`), reusing input validation helpers
+from `PolyFunServer.Sqlite`.
 -/
 
 namespace BiscuitDocs
 
-open PolyFunServer.Schema PolyFunServer.Api
+open PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Sqlite
 
 /-! ## Roles and session states -/
 
@@ -47,18 +48,9 @@ def maxTitleBytes : Nat := 256
 /-- Maximum document body byte length. -/
 def maxBodyBytes : Nat := 65536
 
-/-- Checked conversion from `Nat` to signed `Int64`. -/
-def natToInt64? (n : Nat) : Option Int64 :=
-  if n ≤ Int64.maxValue.toNatClampNeg then some (Int64.ofNat n) else none
-
-/-- Check that `s` contains no NUL byte (which C SQLite bindings would truncate). -/
-def hasNoNul (s : String) : Bool :=
-  !s.any (· == '\x00')
-
-/-- Validate a username: non-empty, bounded length, no control chars or whitespace. -/
+/-- Validate a username via `PolyFunServer.Sqlite.isValidIdentifier`. -/
 def validUsername (s : String) : Bool :=
-  !s.isEmpty && s.utf8ByteSize ≤ maxUsernameBytes &&
-    !s.any fun c ↦ c.toNat ≤ 0x20 || c.toNat == 0x7f
+  isValidIdentifier s maxUsernameBytes
 
 /-- Validate a password: non-empty, bounded length, no NUL bytes. -/
 def validPassword (s : String) : Bool :=
@@ -114,8 +106,7 @@ structure PublicKeyRingResp where
   retired : List PublicKeyEntry
   deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
-/-- Request body for `POST /auth/register`. Accounts are always created with `.member` role;
-administrator elevation must be performed out-of-band (e.g., via `DocStore.setUserRole`). -/
+/-- Request body for `POST /auth/register`. Accounts always receive `.member` role. -/
 structure RegisterReq where
   /-- Desired unique username. -/
   username : String

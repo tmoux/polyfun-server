@@ -15,12 +15,12 @@ if ! command -v lake >/dev/null 2>&1 && [[ -d "$HOME/.elan/bin" ]]; then
   export PATH="$HOME/.elan/bin:$PATH"
 fi
 
-# Ensure a C compiler (`cc`) is on PATH for native builds (e.g., bundled SQLite in `examples/`).
+# Ensure a C compiler (`cc`) is on PATH for native builds (e.g., `polyfun-server-sqlite`).
 if ! command -v cc >/dev/null 2>&1; then
   if [[ -n "${LEAN_CC:-}" && -x "${LEAN_CC}" ]]; then
     export PATH="$PATH:$(dirname "$LEAN_CC")"
   elif command -v lean >/dev/null 2>&1; then
-    LEAN_PREFIX="$(cd "$REPO_ROOT/examples" && lean --print-prefix 2>/dev/null || true)"
+    LEAN_PREFIX="$(cd "$REPO_ROOT/examples/password-manager" && lean --print-prefix 2>/dev/null || true)"
     if [[ -n "$LEAN_PREFIX" && -x "$LEAN_PREFIX/bin/cc" ]]; then
       export PATH="$PATH:$LEAN_PREFIX/bin"
     fi
@@ -30,7 +30,8 @@ fi
 echo "==> Checking lean-toolchain lockstep"
 ROOT_TC="$(cat "$REPO_ROOT/lean-toolchain")"
 tc_fail=0
-for tc_dir in "$REPO_ROOT/packages"/* "$REPO_ROOT/examples" "$REPO_ROOT/examples/biscuit-docs"; do
+for tc_dir in "$REPO_ROOT/packages"/* "$REPO_ROOT/examples/password-manager" \
+  "$REPO_ROOT/examples/biscuit-docs"; do
   [[ -d "$tc_dir" ]] || continue
   tc_file="$tc_dir/lean-toolchain"
   if [[ ! -f "$tc_file" ]]; then
@@ -199,7 +200,9 @@ run_native_pkg "$REPO_ROOT/packages/polyfun-server-tls" \
 run_native_pkg "$REPO_ROOT/packages/polyfun-server-biscuit" \
   "polyfun-server-biscuit" "libsodium libcrypto"
 
-run_pkg "$REPO_ROOT/examples" "examples (polyfun-server-examples)"
+run_pkg "$REPO_ROOT/packages/polyfun-server-sqlite" "polyfun-server-sqlite"
+run_native_pkg "$REPO_ROOT/examples/password-manager" \
+  "examples/password-manager" "libsodium"
 run_native_pkg "$REPO_ROOT/examples/biscuit-docs" "examples/biscuit-docs" "libsodium libcrypto"
 
 echo "==> All checks passed."

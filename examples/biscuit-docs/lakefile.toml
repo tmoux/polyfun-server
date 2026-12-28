@@ -28,6 +28,10 @@ name = "polyfun-server-seal"
 path = "../../packages/polyfun-server-seal"
 
 [[require]]
+name = "polyfun-server-crypto"
+path = "../../packages/polyfun-server-crypto"
+
+[[require]]
 name = "polyfun-server-api"
 path = "../../packages/polyfun-server-api"
 
@@ -48,8 +52,12 @@ name = "polyfun-server-biscuit"
 path = "../../packages/polyfun-server-biscuit"
 
 [[require]]
-name = "leansqlite"
-git = "https://github.com/leanprover/leansqlite"
+name = "polyfun-server-sqlite"
+path = "../../packages/polyfun-server-sqlite"
+
+[[require]]
+name = "Cli"
+git = "https://github.com/leanprover/lean4-cli"
 rev = "v4.37.0"
 
 [[lean_lib]]
@@ -60,7 +68,6 @@ globs = [
   "BiscuitDocs.Model",
   "BiscuitDocs.Keys",
   "BiscuitDocs.Api",
-  "BiscuitDocs.Proofs",
   "BiscuitDocs.Store",
   "BiscuitDocs.Server",
   "BiscuitDocs.Client",
