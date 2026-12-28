@@ -14,7 +14,6 @@ Bridges the first-class `ApiSpec S_in S_out` DSL directly to `PolyFunServer.Core
 * `ApiSpec.ServerT` / `ServerT.toServer` / `ServerT.hoist`: cast-free curried handler types
   where `(api.prefixPath segs).ServerT m = api.ServerT m` and
   `(api.focus p u inner).ServerT m = inner.ServerT m` hold definitionally.
-* `ApiSpec.ServerWithCtxT` / `ServerWithCtxT.toHandler` / `ServerWithCtxT.hoist`.
 * `ApiSpec.ClientT` / `ApiSpec.toClient`: matching curried client bundle for stateless APIs.
 * `MountedEndpoint.describe` / `ApiSpec.describe`: static introspection table.
 -/
@@ -149,7 +148,7 @@ def isFocusFree {S_in S_out : Type} : ApiSpec S_in S_out → Bool
 
 end ApiSpec
 
-/-! ## Cast-free curried handlers (`ServerT`, `ServerWithCtxT`) and clients (`ClientT`) -/
+/-! ## Cast-free curried handlers (`ServerT`) and clients (`ClientT`) -/
 
 namespace Endpoint
 
@@ -218,11 +217,6 @@ private theorem invokeParamCons_mkParamCons {m : Type → Type v} :
 @[reducible] def HandlerT {S_in S_out : Type} (m : Type → Type v)
     (ep : Endpoint S_in S_out) : Type v :=
   HandlerT.aux m ep ep.ctxPass
-
-/-- Ergonomic handler type receiving an ambient context value `ctx : Ctx` first. -/
-@[reducible] def HandlerWithCtxT {S_in S_out : Type} (Ctx : Type) (m : Type → Type v)
-    (ep : Endpoint S_in S_out) : Type v :=
-  Ctx → ep.HandlerT m
 
 /-- Invoke a curried `ParamHandlerT` on any `p : RequestSpec.Params parts` (cast-free). -/
 def invokeParam {m : Type → Type v} :
@@ -311,24 +305,6 @@ theorem invokeGuard_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type �
     invokeGuard (HandlerT.hoist @f h) s p = f (invokeGuard h s p) :=
   invokeGuardAux_hoist @f ep.ctxPass h s p
 
-/-- Convert an endpoint's context-aware `HandlerWithCtxT Ctx m ep` into a `PFunctor.Handler`. -/
-@[simps]
-def HandlerWithCtxT.toHandler {S_in S_out Ctx : Type} {m : Type → Type v}
-    {ep : Endpoint S_in S_out} (h : ep.HandlerWithCtxT Ctx m) :
-    Handler m (WithCtx Ctx ep.toTransitionSpec.toIPFunctor.sigmaPFunctor) where
-  toFun req := invokeGuard (h req.1) req.2.1 req.2.2
-
-/-- Change the monad of a context-aware endpoint handler along `f`. -/
-def HandlerWithCtxT.hoist {S_in S_out Ctx : Type} {m : Type → Type v} {n : Type → Type w}
-    (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out}
-    (h : ep.HandlerWithCtxT Ctx m) : ep.HandlerWithCtxT Ctx n :=
-  fun ctx ↦ HandlerT.hoist @f (h ctx)
-
-/-- Lift a context-ignoring `Endpoint.HandlerT` into `Endpoint.HandlerWithCtxT`. -/
-@[reducible] def HandlerT.ignoringCtx {S_in S_out Ctx : Type} {m : Type → Type v}
-    {ep : Endpoint S_in S_out} (h : ep.HandlerT m) : ep.HandlerWithCtxT Ctx m :=
-  fun _ ↦ h
-
 /-- Curried client function type for a single endpoint (unified over `Endpoint.HandlerT`). -/
 abbrev ClientT (m : Type → Type v) (err : Type) {S_in S_out : Type}
     (ep : Endpoint S_in S_out) : Type v :=
@@ -352,11 +328,6 @@ namespace ApiSpec
 abbrev ServerT {S_in S_out : Type} (m : Type → Type v) (api : ApiSpec S_in S_out) : Type v :=
   api.MapAlt fun _ ep ↦ ep.HandlerT m
 
-/-- Ergonomic context-aware handler type receiving `ctx : Ctx` on every endpoint. -/
-abbrev ServerWithCtxT {S_in S_out : Type} (Ctx : Type) (m : Type → Type v)
-    (api : ApiSpec S_in S_out) : Type v :=
-  api.MapAlt fun _ ep ↦ ep.HandlerWithCtxT Ctx m
-
 /-- Compile a `ServerT m api` into a `PolyFunServer.Core.Server`. -/
 def ServerT.toServer {S_in S_out : Type} {m : Type → Type v}
     {api : ApiSpec S_in S_out} (h : api.ServerT m) : Core.Server api.toTransitionSpec m :=
@@ -377,56 +348,6 @@ def ServerT.toPFunctorHandler {m : Type → Type v} {api : ApiSpec PUnit PUnit}
     (h : api.ServerT m) : Handler m api.toPFunctor where
   toFun req := ServerT.toServer h ⟨PUnit.unit, req⟩
 
-/-- Lift a plain `ServerT m api` into a `ServerWithCtxT Ctx m api` that ignores `ctx`. -/
-def ServerT.withIgnoredCtx {S_in S_out Ctx : Type} {m : Type → Type v}
-    {api : ApiSpec S_in S_out} (h : api.ServerT m) : api.ServerWithCtxT Ctx m :=
-  match api, h with
-  | .empty, _ => PUnit.unit
-  | .ep _, h => fun _ ↦ h
-  | .alt l r, h =>
-    ⟨ServerT.withIgnoredCtx (api := l) h.left, ServerT.withIgnoredCtx (api := r) h.right⟩
-  | .prefixPath _ inner, h => ServerT.withIgnoredCtx (api := inner) h
-  | .focusOptic _ _ _ inner, h => ServerT.withIgnoredCtx (api := inner) h
-  | .focus _ _ inner, h => ServerT.withIgnoredCtx (api := inner) h
-
-/-- Compile a `ServerWithCtxT Ctx m api` into a `PFunctor.Handler`. -/
-def ServerWithCtxT.toHandler {S_in S_out Ctx : Type} {m : Type → Type v}
-    {api : ApiSpec S_in S_out} (h : api.ServerWithCtxT Ctx m) :
-    Handler m (WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor) :=
-  match api, h with
-  | .empty, _ => ⟨fun req ↦ nomatch req.2.2⟩
-  | .ep _, h => Endpoint.HandlerWithCtxT.toHandler h
-  | .alt l r, h =>
-    ⟨fun
-      | ⟨ctx, ⟨s, .inl a⟩⟩ => ServerWithCtxT.toHandler (api := l) h.left ⟨ctx, ⟨s, a⟩⟩
-      | ⟨ctx, ⟨s, .inr b⟩⟩ => ServerWithCtxT.toHandler (api := r) h.right ⟨ctx, ⟨s, b⟩⟩⟩
-  | .prefixPath _ inner, h => ServerWithCtxT.toHandler (api := inner) h
-  | .focusOptic _ _ _ inner, h =>
-    ⟨fun ⟨ctx, ⟨_, ⟨w, r⟩⟩⟩ ↦ ServerWithCtxT.toHandler (api := inner) h ⟨ctx, ⟨w.val, r⟩⟩⟩
-  | .focus _ _ inner, h =>
-    ⟨fun ⟨ctx, ⟨_, ⟨w, r⟩⟩⟩ ↦ ServerWithCtxT.toHandler (api := inner) h ⟨ctx, ⟨w.val, r⟩⟩⟩
-
-/-- `ServerT.withIgnoredCtx` agrees pointwise with `WithCtx.ignoring`. -/
-theorem ServerWithCtxT.toHandler_withIgnoredCtx {S_in S_out Ctx : Type} {m : Type → Type v}
-    {api : ApiSpec S_in S_out} (h : api.ServerT m)
-    (req : (WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor).A) :
-    ServerWithCtxT.toHandler (ServerT.withIgnoredCtx (Ctx := Ctx) h) req =
-      WithCtx.ignoring Ctx (ServerT.toServer h) req :=
-  match api, h, req with
-  | .empty, _, ⟨_, ⟨_, e⟩⟩ => nomatch e
-  | .ep _, _, _ => rfl
-  | .alt l r, h, ⟨ctx, ⟨s, req⟩⟩ =>
-    match req with
-    | .inl a => toHandler_withIgnoredCtx (api := l) h.left ⟨ctx, ⟨s, a⟩⟩
-    | .inr b => toHandler_withIgnoredCtx (api := r) h.right ⟨ctx, ⟨s, b⟩⟩
-  | .prefixPath _ inner, h, req => toHandler_withIgnoredCtx (api := inner) h req
-  | .focusOptic _ _ _ inner, h, req => by
-    rcases req with ⟨ctx, ⟨_, ⟨w, r⟩⟩⟩
-    exact toHandler_withIgnoredCtx (api := inner) h ⟨ctx, ⟨w.val, r⟩⟩
-  | .focus _ _ inner, h, req => by
-    rcases req with ⟨ctx, ⟨_, ⟨w, r⟩⟩⟩
-    exact toHandler_withIgnoredCtx (api := inner) h ⟨ctx, ⟨w.val, r⟩⟩
-
 /-- Hoist a `ServerT m api` across a monad morphism `f`. -/
 def ServerT.hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
     (f : ∀ {α}, m α → n α) {api : ApiSpec S_in S_out} (h : api.ServerT m) : api.ServerT n :=
@@ -437,19 +358,6 @@ def ServerT.hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w
   | .prefixPath _ inner, h => ServerT.hoist @f (api := inner) h
   | .focusOptic _ _ _ inner, h => ServerT.hoist @f (api := inner) h
   | .focus _ _ inner, h => ServerT.hoist @f (api := inner) h
-
-/-- Hoist a `ServerWithCtxT Ctx m api` across a monad morphism `f`. -/
-def ServerWithCtxT.hoist {S_in S_out Ctx : Type} {m : Type → Type v} {n : Type → Type w}
-    (f : ∀ {α}, m α → n α) {api : ApiSpec S_in S_out} (h : api.ServerWithCtxT Ctx m) :
-    api.ServerWithCtxT Ctx n :=
-  match api, h with
-  | .empty, _ => PUnit.unit
-  | .ep _, h => Endpoint.HandlerWithCtxT.hoist @f h
-  | .alt l r, h =>
-    ⟨ServerWithCtxT.hoist @f (api := l) h.left, ServerWithCtxT.hoist @f (api := r) h.right⟩
-  | .prefixPath _ inner, h => ServerWithCtxT.hoist @f (api := inner) h
-  | .focusOptic _ _ _ inner, h => ServerWithCtxT.hoist @f (api := inner) h
-  | .focus _ _ inner, h => ServerWithCtxT.hoist @f (api := inner) h
 
 /-- `ServerT.toServer` commutes pointwise with `ServerT.hoist`. -/
 theorem ServerT.toServer_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
@@ -470,28 +378,6 @@ theorem ServerT.toServer_hoist {S_in S_out : Type} {m : Type → Type v} {n : Ty
   | .focus _ _ inner, h, req => by
     rcases req with ⟨_, ⟨w, r⟩⟩
     exact toServer_hoist @f (api := inner) h ⟨w.val, r⟩
-
-/-- `ServerWithCtxT.toHandler` commutes pointwise with `ServerWithCtxT.hoist`. -/
-theorem ServerWithCtxT.toHandler_hoist {S_in S_out Ctx : Type}
-    {m : Type → Type v} {n : Type → Type w} (f : ∀ {α}, m α → n α)
-    {api : ApiSpec S_in S_out} (h : api.ServerWithCtxT Ctx m)
-    (req : (WithCtx Ctx api.toTransitionSpec.toIPFunctor.sigmaPFunctor).A) :
-    ServerWithCtxT.toHandler (ServerWithCtxT.hoist @f h) req =
-      f (ServerWithCtxT.toHandler h req) :=
-  match api, h, req with
-  | .empty, _, ⟨_, ⟨_, e⟩⟩ => nomatch e
-  | .ep _, h, ⟨ctx, ⟨s, r⟩⟩ => Endpoint.invokeGuard_hoist @f (h ctx) s r
-  | .alt l r, h, ⟨ctx, ⟨s, req⟩⟩ =>
-    match req with
-    | .inl a => toHandler_hoist @f (api := l) h.left ⟨ctx, ⟨s, a⟩⟩
-    | .inr b => toHandler_hoist @f (api := r) h.right ⟨ctx, ⟨s, b⟩⟩
-  | .prefixPath _ inner, h, req => toHandler_hoist @f (api := inner) h req
-  | .focusOptic _ _ _ inner, h, req => by
-    rcases req with ⟨ctx, ⟨_, ⟨w, r⟩⟩⟩
-    exact toHandler_hoist @f (api := inner) h ⟨ctx, ⟨w.val, r⟩⟩
-  | .focus _ _ inner, h, req => by
-    rcases req with ⟨ctx, ⟨_, ⟨w, r⟩⟩⟩
-    exact toHandler_hoist @f (api := inner) h ⟨ctx, ⟨w.val, r⟩⟩
 
 /-- Curried client bundle mirroring a stateless `ApiSpec PUnit PUnit`. -/
 abbrev ClientT (m : Type → Type v) (err : Type) (api : ApiSpec PUnit PUnit) : Type v :=

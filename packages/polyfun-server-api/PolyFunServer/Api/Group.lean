@@ -200,11 +200,6 @@ abbrev Server {G : Type 1} {S_in S_out : Type} [inst : ApiGroup.{v} G S_in S_out
     (m : Type → Type v) (g : G) : Type v :=
   inst.Record g fun _ ep ↦ ep.HandlerT m
 
-/-- Named context-aware handler record receiving `ctx : Ctx` on every endpoint. -/
-abbrev ServerWithCtx {G : Type 1} {S_in S_out : Type} [inst : ApiGroup.{v} G S_in S_out]
-    (Ctx : Type) (m : Type → Type v) (g : G) : Type v :=
-  inst.Record g fun _ ep ↦ ep.HandlerWithCtxT Ctx m
-
 /-- Named client record for a stateless route group `g`. -/
 abbrev Client {G : Type 1} [inst : ApiGroup.{v} G PUnit PUnit]
     (m : Type → Type v) (err : Type) (g : G) : Type v :=
@@ -215,12 +210,6 @@ def toServer {G : Type 1} {S_in S_out : Type} [inst : ApiGroup.{v} G S_in S_out]
     {m : Type → Type v} {g : G} (srv : Server m g) :
     Core.Server (HasApiSpec.toApiSpec g).toTransitionSpec m :=
   ApiSpec.ServerT.toServer (inst.toAlt srv)
-
-/-- Compile a named `ApiGroup.ServerWithCtx` into a `WithCtx` `PFunctor.Handler`. -/
-def toHandlerWithCtx {G : Type 1} {S_in S_out Ctx : Type} [inst : ApiGroup.{v} G S_in S_out]
-    {m : Type → Type v} {g : G} (srv : ServerWithCtx Ctx m g) :
-    Handler m (WithCtx Ctx (HasApiSpec.toApiSpec g).toTransitionSpec.toIPFunctor.sigmaPFunctor) :=
-  ApiSpec.ServerWithCtxT.toHandler (inst.toAlt srv)
 
 /-- Compile a named stateless `ApiGroup.Server` into a plain `PFunctor.Handler`. -/
 def toPFunctorHandler {G : Type 1} [inst : ApiGroup.{v} G PUnit PUnit]

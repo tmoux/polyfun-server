@@ -96,8 +96,8 @@ polyfun-server-core
     `focusOptic` / `focusBorrow` / `guard` / `guardStay` / `when` / `whenStay`,
     `borrowSafe` / `allBorrow` / `hasBorrow`, `Transition`, `StateOptic`), named
     record-backed route groups (`HasApiSpec`, `ApiGroup`, `deriving ApiGroup`,
-    `PrefixedPath`, `Focused`, `FocusedOptic`, `FocusedBorrow`), context-aware
-    handlers (`ServerWithCtxT`), deterministic trie-backed routing & middleware
+    `PrefixedPath`, `Focused`, `FocusedOptic`, `FocusedBorrow`),
+    deterministic trie-backed routing & middleware
     (`RouteTrie`, `httpServer`, `httpServerExcept`, `httpClient`,
     `ApiSpec.WellFormedAt`, `wellFormedAt_of_globallyWellFormed`,
     `ApiSpec.toProtocol`), `Lawful` typeclass with `api_lawful` tactic (with

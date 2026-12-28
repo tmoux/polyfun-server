@@ -26,32 +26,40 @@ private inductive BodyReadResult where
   | cancelled
 
 /-- Read all chunks from `stream` in `ContextAsync`, rejecting immediately when a known
-fixed `Content-Length` exceeds `maxBodyBytes` and stopping if streamed chunks exceed it. -/
-private partial def readBoundedBody (stream : Std.Http.Body.Stream) (maxBodyBytes : Nat) :
+fixed `Content-Length` exceeds `maxBodyBytes`, stopping if streamed chunks exceed it, and
+bounding total chunk reads to `maxBodyBytes + 1024`. -/
+private def readBoundedBody (stream : Std.Http.Body.Stream) (maxBodyBytes : Nat) :
     ContextAsync BodyReadResult := do
+  let maxChunks := maxBodyBytes + 1024
   match ← (stream.getKnownSize : Async (Option Std.Http.Body.Length)) with
   | some (.fixed n) =>
     if n > maxBodyBytes then
       (stream.close : Async Unit)
       return .tooLarge
     else
-      loop [] 0
-  | _ => loop [] 0
+      loop maxChunks [] 0
+  | _ => loop maxChunks [] 0
 where
-  loop (pieces : List ByteArray) (total : Nat) : ContextAsync BodyReadResult := do
-    match ← Std.Http.Body.Stream.NextChunk.nextChunk stream with
-    | none =>
-      if ← (stream.isClosed : Async Bool) then
-        return .ok (joinReversedChunks pieces total)
-      else
-        return .cancelled
-    | some chunk =>
-      let nextTotal := total + chunk.data.size
-      if nextTotal > maxBodyBytes then
-        (stream.close : Async Unit)
-        return .tooLarge
-      else
-        loop (chunk.data :: pieces) nextTotal
+  loop : Nat → List ByteArray → Nat → ContextAsync BodyReadResult
+    | fuel, pieces, total => do
+      match ← Std.Http.Body.Stream.NextChunk.nextChunk stream with
+      | none =>
+        if ← (stream.isClosed : Async Bool) then
+          return .ok (joinReversedChunks pieces total)
+        else
+          return .cancelled
+      | some chunk =>
+        match fuel with
+        | 0 =>
+          (stream.close : Async Unit)
+          return .tooLarge
+        | f + 1 =>
+          let nextTotal := total + chunk.data.size
+          if nextTotal > maxBodyBytes then
+            (stream.close : Async Unit)
+            return .tooLarge
+          else
+            loop f (if chunk.data.isEmpty then pieces else chunk.data :: pieces) nextTotal
 
 /-- Convert a pure-wire `PFunctor.Handler IO (HttpWire HttpBody)` into a
 `Std.Http.Server.StatelessHandler`. -/

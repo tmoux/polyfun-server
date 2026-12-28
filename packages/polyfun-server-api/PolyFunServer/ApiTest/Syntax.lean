@@ -140,6 +140,17 @@ def pubHandlers : ApiGroup.Server Id PubRoutes.routes :=
   { health := (PlainText.mk "ok" : Id PlainText)
     echo := fun _ body ↦ (body : Id String) }
 
+def pubHandlersIO : ApiGroup.Server IO PubRoutes.routes :=
+  { health := return "ok"
+    echo := fun _ body ↦ pure body }
+
+def authHandlersIO : ApiGroup.Server IO AuthRoutes.routes :=
+  { login := fun _ ↦ pure (.ok "alice")
+    lock := fun _ ↦ pure ()
+    child := fun u ↦ return .ok u
+    whoami := fun u ↦ pure u
+    logout := fun _ ↦ pure () }
+
 example (req : PubRoutes.api.toPFunctor.A) :
     ((httpClient PubRoutes.api).andThen (httpServer PubRoutes.api)).apply
       (ApiGroup.toPFunctorHandler pubHandlers) req =

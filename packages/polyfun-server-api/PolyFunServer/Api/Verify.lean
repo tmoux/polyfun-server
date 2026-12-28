@@ -292,12 +292,16 @@ private def decodeReqSlot? (e : Expr) : MetaM (Option ReqSlot) := do
     | _ => return none
   | _ => return none
 
-/-- Decode a `List Expr` spine into an array of elements in linear time. -/
-private partial def decodeList (e : Expr) (acc : Array Expr := #[]) : MetaM (Array Expr) := do
-  let e ← whnf e
-  match e.getAppFnArgs with
-  | (``List.cons, #[_, hd, tl]) => decodeList tl (acc.push hd)
-  | _ => return acc
+/-- Decode a `List Expr` spine into an array of elements in linear time (fuel-bounded). -/
+private def decodeList (e : Expr) (acc : Array Expr := #[]) (fuel : Nat := 1024) :
+    MetaM (Array Expr) := do
+  match fuel with
+  | 0 => throwError "api diagnostic: list decoding exceeded depth limit"
+  | f + 1 =>
+    let e ← whnf e
+    match e.getAppFnArgs with
+    | (``List.cons, #[_, hd, tl]) => decodeList tl (acc.push hd) f
+    | _ => return acc
 
 /-- Decode a `List String` spine into display labels plus diagnostics for decoded literals
 containing `'/'` (ignoring symbolic expressions whose pretty-printed text may contain `'/'`). -/
@@ -339,32 +343,35 @@ private def extractParts (partsE : Expr) (pfx : List String) (pfxBad : List Stri
       bad := bad.push desc
   return (pat.toList, slots.toList, bad.toList)
 
-/-- Extract a flat list of `ExtractedRoute` values from an `ApiSpec` expression. -/
-private partial def extractRoutes (apiE : Expr) (pfx : List String) (inUnlawful : Bool)
-    (pfxBad : List String := []) : MetaM (List ExtractedRoute) := do
-  let apiE ← whnf apiE
-  match apiE.getAppFnArgs with
-  | (``ApiSpec.empty, _) => return []
-  | (``ApiSpec.ep, #[_, _, epE]) =>
-    let epE ← whnf epE
-    let (methodName?, methodStr) ← decodeMethod (← mkAppM ``Endpoint.method #[epE])
-    let partsE ← mkAppM ``Endpoint.parts #[epE]
-    let (pathPattern, slots, invalidParts) ← extractParts partsE pfx pfxBad
-    let trE ← whnf (← mkAppM ``Endpoint.transition #[epE])
-    let isBorrow := trE.isAppOf ``Transition.borrow
-    return [{ methodName?, methodStr, pathPattern, slots, invalidParts, isBorrow,
-              inUnlawfulFocus := inUnlawful }]
-  | (``ApiSpec.alt, #[_, _, l, r]) =>
-    return (← extractRoutes l pfx inUnlawful pfxBad) ++
-      (← extractRoutes r pfx inUnlawful pfxBad)
-  | (``ApiSpec.prefixPath, #[_, _, segsE, inner]) =>
-    let (segs, bad) ← decodePrefixList segsE
-    extractRoutes inner (pfx ++ segs) inUnlawful (pfxBad ++ bad)
-  | (``ApiSpec.focusOptic, #[_, _, _, _, _, inner]) =>
-    extractRoutes inner pfx inUnlawful pfxBad
-  | (``ApiSpec.focus, #[_, _, _, _, _, _, inner]) =>
-    extractRoutes inner pfx true pfxBad
-  | _ => return []
+/-- Extract a flat list of `ExtractedRoute` values from an `ApiSpec` expression (fuel-bounded). -/
+private def extractRoutes (apiE : Expr) (pfx : List String) (inUnlawful : Bool)
+    (pfxBad : List String := []) (fuel : Nat := 512) : MetaM (List ExtractedRoute) := do
+  match fuel with
+  | 0 => throwError "api diagnostic: ApiSpec extraction exceeded depth limit"
+  | f + 1 =>
+    let apiE ← whnf apiE
+    match apiE.getAppFnArgs with
+    | (``ApiSpec.empty, _) => return []
+    | (``ApiSpec.ep, #[_, _, epE]) =>
+      let epE ← whnf epE
+      let (methodName?, methodStr) ← decodeMethod (← mkAppM ``Endpoint.method #[epE])
+      let partsE ← mkAppM ``Endpoint.parts #[epE]
+      let (pathPattern, slots, invalidParts) ← extractParts partsE pfx pfxBad
+      let trE ← whnf (← mkAppM ``Endpoint.transition #[epE])
+      let isBorrow := trE.isAppOf ``Transition.borrow
+      return [{ methodName?, methodStr, pathPattern, slots, invalidParts, isBorrow,
+                inUnlawfulFocus := inUnlawful }]
+    | (``ApiSpec.alt, #[_, _, l, r]) =>
+      return (← extractRoutes l pfx inUnlawful pfxBad f) ++
+        (← extractRoutes r pfx inUnlawful pfxBad f)
+    | (``ApiSpec.prefixPath, #[_, _, segsE, inner]) =>
+      let (segs, bad) ← decodePrefixList segsE
+      extractRoutes inner (pfx ++ segs) inUnlawful (pfxBad ++ bad) f
+    | (``ApiSpec.focusOptic, #[_, _, _, _, _, inner]) =>
+      extractRoutes inner pfx inUnlawful pfxBad f
+    | (``ApiSpec.focus, #[_, _, _, _, _, _, inner]) =>
+      extractRoutes inner pfx true pfxBad f
+    | _ => return []
 
 /-- Find duplicate strings in order, preserving first-collision readability. -/
 private def findDuplicates (xs : List String) : List String := Id.run do

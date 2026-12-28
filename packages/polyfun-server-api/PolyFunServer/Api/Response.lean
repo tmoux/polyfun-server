@@ -82,6 +82,8 @@ structure PlainText where
   text : String
   deriving DecidableEq, BEq, Repr
 
+instance : Coe String PlainText := ⟨PlainText.mk⟩
+
 /-- Wrapper attaching a typed HTTP header `name` of type `α` to an inner response `resp`. -/
 structure WithHeader (name : String) (α : Type) [HasAtom α] (resp : Type) where
   /-- Typed header value. -/

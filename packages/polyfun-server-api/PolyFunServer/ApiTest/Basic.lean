@@ -507,7 +507,7 @@ theorem disjointReuseApi_wf (s : SessionState) : disjointReuseApi.WellFormedAt s
       RequestSpec.captureNames]
   | closed => decide
 
-/-! ## `.spawn` transitions, `ServerWithCtxT`, `deriving ApiGroup`, and dependent `StateGuards` -/
+/-! ## `.spawn` transitions, `deriving ApiGroup`, and dependent `StateGuards` -/
 
 /-- Dependent-field inductive exercising `Sigma` generation in `deriving StateGuards`. -/
 inductive DepCtorState where
@@ -533,21 +533,6 @@ example : spawnEp.hasBorrow = false := by decide
 example : spawnEp.Lawful := by api_lawful
 example : spawnOnOkEp.Lawful := inferInstance
 example : (ApiSpec.prefixPath ["v1", "api"] spawnEp).hasBorrow = false := by decide
-
--- `ServerWithCtxT` receives ambient context and agrees with `WithCtx.ignoring` when ignored.
-def ctxHandlers : statelessApi.ServerWithCtxT String Id :=
-  ⟨fun tag ↦ (⟨tag⟩ : PlainText),
-   fun _ _ _ ↦ [],
-   fun _ id _ ↦ ⟨id, .error .notFound⟩,
-   fun _ _ _ ↦ .error .conflict,
-   fun _ _ ↦ ()⟩
-
-example : ctxHandlers.toHandler ⟨"v1", ⟨PUnit.unit, .inl ()⟩⟩ = (⟨"v1"⟩ : PlainText) := rfl
-
-example (req : (WithCtx String statelessApi.toTransitionSpec.toIPFunctor.sigmaPFunctor).A) :
-    (ApiSpec.ServerT.withIgnoredCtx (Ctx := String) statelessHandlers).toHandler req =
-      WithCtx.ignoring String (ApiSpec.ServerT.toServer statelessHandlers) req :=
-  ApiSpec.ServerWithCtxT.toHandler_withIgnoredCtx statelessHandlers req
 
 -- `deriving ApiGroup`: flat, nested, `PrefixedPath`, and `FocusedBorrow`.
 /-- Flat stateless route group. -/
@@ -607,7 +592,7 @@ example : (HasApiSpec.toApiSpec outerRoutes).Lawful := by
   dsimp only [outerRoutes]
   api_lawful
 
-/-! ## Parameterized `deriving ApiGroup`, `toHttpServerExcept`, and `ignoringCtx` -/
+/-! ## Parameterized `deriving ApiGroup` and `toHttpServerExcept` -/
 
 /-- Generic CRUD route group parameterized by item type and schema instances. -/
 structure CrudRoutes (Entity : Type) [HasSchema Entity] [LawfulHasSchema Entity] where
@@ -631,17 +616,6 @@ def itemCrudExceptSrv : ApiGroup.ServerExcept Id itemCrudRoutes :=
 
 def itemCrudHttp : Handler Id (HttpWire HttpBody) :=
   ApiGroup.toHttpServerExcept itemCrudExceptSrv
-
--- Mixed `ServerWithCtx`: read ambient context on `health` and ignore it on `list`.
-def mixedCtxSrv : ApiGroup.ServerWithCtx String Id ({} : HealthGroup) :=
-  { health := fun tag ↦ (⟨tag⟩ : PlainText)
-    list := Endpoint.HandlerT.ignoringCtx (Ctx := String) (m := Id)
-      (ep := listItemsEp) (fun _ _ ↦ []) }
-
-example : (ApiGroup.toHandlerWithCtx mixedCtxSrv)
-    ⟨"hdr", ⟨PUnit.unit, .inl ()⟩⟩ = (⟨"hdr"⟩ : PlainText) := rfl
-example : (ApiGroup.toHandlerWithCtx mixedCtxSrv)
-    ⟨"hdr", ⟨PUnit.unit, .inr (none, false)⟩⟩ = ([] : List Item) := rfl
 
 -- Regression test: multi-field `ApiGroup` with fields named `g`, `F`, and nested group.
 structure ShadowFieldGroup where
@@ -684,13 +658,6 @@ inductive DepWithParam (a0 : Type) (s : Nat) where
 example : (DepWithParam.cPreview (a0 := String) (s := 3))
     (.c 2 ⟨1, by omega⟩ "hi" ⟨0, by omega⟩) =
     some ⟨2, ⟨⟨1, by omega⟩, ⟨"hi", ⟨0, by omega⟩⟩⟩⟩ := rfl
-
-def healthCtxSrv : ApiGroup.ServerWithCtx String Id ({} : HealthGroup) :=
-  { health := fun tag ↦ (⟨tag⟩ : PlainText)
-    list := fun _ _ _ ↦ [] }
-
-example : (ApiGroup.toHandlerWithCtx healthCtxSrv)
-    ⟨"ctx", ⟨PUnit.unit, .inl ()⟩⟩ = (⟨"ctx"⟩ : PlainText) := rfl
 
 example : (ApiGroup.toServer outerSrv) ⟨.active 7, .inl ⟨⟨(7 : Nat), rfl⟩, ()⟩⟩ = (99 : Nat) := rfl
 

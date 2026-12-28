@@ -27,6 +27,24 @@ if ! command -v cc >/dev/null 2>&1; then
   fi
 fi
 
+ORIG_LIBRARY_PATH="${LIBRARY_PATH-}"
+ORIG_LIBRARY_PATH_SET="${LIBRARY_PATH+1}"
+# When using Lean's bundled clang outside Nix, stage only static `libsodium.a` on LIBRARY_PATH
+# so `-lsodium` (inherited from upstream native packages) avoids system `libsodium.so` glibc skew.
+if [[ -z "${IN_NIX_SHELL:-}" ]] && command -v pkg-config >/dev/null 2>&1 &&
+    pkg-config --exists libsodium; then
+  LEAN_PREFIX="$(cd "$REPO_ROOT/examples/password-manager" && lean --print-prefix 2>/dev/null || true)"
+  if [[ -z "${LEAN_CC:-}" || ( -n "$LEAN_PREFIX" && "$LEAN_CC" == "$LEAN_PREFIX/"* ) ]]; then
+    SODIUM_LIBDIR="$(pkg-config --variable=libdir libsodium 2>/dev/null || true)"
+    if [[ "$SODIUM_LIBDIR" == /* && -f "$SODIUM_LIBDIR/libsodium.a" ]]; then
+      SODIUM_LINK_DIR="$(mktemp -d)"
+      trap 'rm -rf "$SODIUM_LINK_DIR"' EXIT
+      ln -s "$SODIUM_LIBDIR/libsodium.a" "$SODIUM_LINK_DIR/libsodium.a"
+      export LIBRARY_PATH="${SODIUM_LINK_DIR}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    fi
+  fi
+fi
+
 echo "==> Checking lean-toolchain lockstep"
 ROOT_TC="$(cat "$REPO_ROOT/lean-toolchain")"
 tc_fail=0
@@ -183,8 +201,15 @@ run_native_pkg() {
     exit 1
   elif command -v nix >/dev/null 2>&1; then
     echo "==> Building, testing, and linting $label (via nix develop)"
-    nix develop "$REPO_ROOT" --command bash -c \
-      'cd "$1" && lake build && lake test && lake lint' _ "$pkg_dir"
+    (
+      if [[ -n "$ORIG_LIBRARY_PATH_SET" ]]; then
+        export LIBRARY_PATH="$ORIG_LIBRARY_PATH"
+      else
+        unset LIBRARY_PATH
+      fi
+      nix --extra-experimental-features 'nix-command flakes' develop "$REPO_ROOT" --command \
+        bash -c 'cd "$1" && lake build && lake test && lake lint' _ "$pkg_dir"
+    )
   elif [[ "$STRICT" -eq 1 ]]; then
     echo "ERROR: --strict set and $label requires missing native libraries ($pc_libs)." >&2
     exit 1

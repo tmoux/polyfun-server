@@ -61,22 +61,27 @@ def ofStdStream (stream : Std.Http.Body.Stream) : BodyStream where
   close :=
     try Std.Http.Body.Stream.close stream catch _ => pure ()
 
-/-- Read the entire stream into memory up to `maxBytes` natively in `Async`. Always attempts to
-close the stream (swallowing close errors) and returns `.error` if the total exceeds `maxBytes`. -/
-partial def readAllBounded (stream : BodyStream) (maxBytes : Nat) :
-    Async (Except String ByteArray) := do
-  try loop [] 0
+/-- Read the entire stream into memory up to `maxBytes` (and at most `maxChunks` chunks to
+prevent infinite empty-chunk loops) natively in `Async`. Always attempts to close the stream
+(swallowing close errors) and returns `.error` if either bound is exceeded. -/
+def readAllBounded (stream : BodyStream) (maxBytes : Nat)
+    (maxChunks : Nat := maxBytes + 1024) : Async (Except String ByteArray) := do
+  try loop maxChunks [] 0
   finally try stream.close catch _ => pure ()
 where
-  loop (pieces : List ByteArray) (total : Nat) : Async (Except String ByteArray) := do
-    match ← stream.nextChunk with
-    | none => pure (.ok (joinReversedChunks pieces total))
-    | some chunk =>
-      let nextTotal := total + chunk.size
-      if nextTotal > maxBytes then
-        pure (.error s!"stream body exceeds maximum size of {maxBytes} bytes")
-      else
-        loop (if chunk.isEmpty then pieces else chunk :: pieces) nextTotal
+  loop : Nat → List ByteArray → Nat → Async (Except String ByteArray)
+    | fuel, pieces, total => do
+      match ← stream.nextChunk with
+      | none => pure (.ok (joinReversedChunks pieces total))
+      | some chunk =>
+        match fuel with
+        | 0 => pure (.error s!"stream body exceeded maximum chunk count of {maxChunks}")
+        | f + 1 =>
+          let nextTotal := total + chunk.size
+          if nextTotal > maxBytes then
+            pure (.error s!"stream body exceeds maximum size of {maxBytes} bytes")
+          else
+            loop f (if chunk.isEmpty then pieces else chunk :: pieces) nextTotal
 
 end BodyStream
 

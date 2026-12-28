@@ -222,7 +222,7 @@ private def releaseSocket {t : Type} [Std.Http.Transport t] (pool : TransportPoo
 private def isClosed {t : Type} (pool : TransportPool t) : IO Bool :=
   pool.state.atomically do pure (← get).closed
 
-private partial def attempt {t : Type} [Std.Http.Transport t] (pool : TransportPool t)
+private def attempt {t : Type} [Std.Http.Transport t] (pool : TransportPool t)
     (req : HttpRequest HttpBody) (head : Std.Http.Request.Head) (reqBytes : ByteArray)
     (deadlineMs? : Option Nat) (allowPooled : Bool) (retriesLeft : Nat) :
     Async (Except TransportError (HttpResponse HttpBody)) := do
@@ -249,11 +249,14 @@ private partial def attempt {t : Type} [Std.Http.Transport t] (pool : TransportP
     return .ok resp
   | .error err =>
     closeQuiet conn
-    if isReused && !outcome.receivedAnyBytes && isIdempotentMethod req.method &&
-        isRetryableStaleError err && retriesLeft > 0 then
-      attempt pool req head reqBytes deadlineMs? (retriesLeft > 1) (retriesLeft - 1)
-    else
-      return .error err
+    match retriesLeft with
+    | r + 1 =>
+      if isReused && !outcome.receivedAnyBytes && isIdempotentMethod req.method &&
+          isRetryableStaleError err then
+        attempt pool req head reqBytes deadlineMs? (r > 0) r
+      else
+        return .error err
+    | 0 => return .error err
 
 /-- Send one `HttpRequest HttpBody` asynchronously using a pooled keep-alive connection. -/
 def sendAsync {t : Type} [Std.Http.Transport t] (pool : TransportPool t)
