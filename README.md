@@ -276,3 +276,24 @@ $CLI --port 8080 step-up 'master-pass!'
 $CLI --port 8080 export
 $CLI --port 8080 logout
 ```
+
+## Running the BiscuitDocs Example
+
+`examples/biscuit-docs/` is a standalone, SQLite-backed multi-user document
+workspace demonstrating **Eclipse Biscuit** tokens end-to-end: root-signed
+Ed25519 sessions with state claims in block 0, offline client-side Datalog
+attenuation (read-only, single-document, time-bounded, custom rules) and sealing
+using only the server's public key, revocable `.spawn` delegate tokens with
+cascading revocation on `.borrow` calls, a split-key `--verifier-only`
+microservice proven `.borrow`-only (`docsVerifierApi_allBorrow`), and
+zero-downtime `rootKeyId` rotation.
+
+Requires `libsodium` and `libcrypto` (provided by `nix develop`):
+
+```bash
+nix develop -c bash -c 'cd examples/biscuit-docs && lake build && lake test && lake lint'
+```
+
+See [examples/biscuit-docs/README.md](examples/biscuit-docs/README.md) for the
+full API overview, architecture diagram, codebase map, formal guarantees, and
+step-by-step walkthrough (including offline attenuation and `--verifier-only`).
