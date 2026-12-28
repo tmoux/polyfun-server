@@ -107,11 +107,6 @@ def pairsToHeaders? (pairs : List (String × String)) : Except String Std.Http.H
     | some next => .ok next
     | none => .error s!"invalid HTTP header '{k}'"
 
-/-- Convert header pairs into `Std.Http.Headers`, ignoring any syntactically invalid entries. -/
-def pairsToHeaders (pairs : List (String × String)) : Std.Http.Headers :=
-  pairs.foldl (init := Std.Http.Headers.empty) fun acc (k, v) ↦
-    (acc.insert? k v).getD acc
-
 /-- Strip framing headers managed by the HTTP/1.1 transport (`Content-Length` and
 `Transfer-Encoding`). -/
 def stripFramingHeaders (headers : Std.Http.Headers) : Std.Http.Headers :=

@@ -123,7 +123,9 @@ def withTimeout {α : Type} (timeoutMs? : Option Nat)
       try (claimedRef.swap true : IO Bool) |> fun _ ↦ pure () catch _ => pure ()
       try (sleeper.stop : IO Unit) catch _ => pure ()
 
-/-- Receive up to `recvSize` bytes from `conn`, honoring per-read and total-deadline timeouts. -/
+/-- Receive up to `recvSize` bytes from `conn`, honoring per-read and total-deadline timeouts.
+Transports with non-application control frames or partial records may yield `some #[]` from
+`recvSelector`; wait again within the same fixed deadline up to a bounded retry count. -/
 private def recvWithTimeout {t : Type} [Std.Http.Transport t] (conn : t) (recvSize : UInt64)
     (readTimeoutMs? : Option Nat) (deadlineMs? : Option Nat) :
     Async (Except TransportError (Option ByteArray)) := do
@@ -133,11 +135,21 @@ private def recvWithTimeout {t : Type} [Std.Http.Transport t] (conn : t) (recvSi
     | none => pure (.ok (← Std.Http.Transport.recv conn recvSize))
     | some 0 => pure (.error .timedOut)
     | some ms =>
-      let timerSel ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat ms)
-      Selectable.one #[
-        .case (Std.Http.Transport.recvSelector conn recvSize) (fun chunk? ↦ pure (.ok chunk?)),
-        .case timerSel (fun () ↦ pure (.error .timedOut))
-      ]
+      let readEnd := (← IO.monoMsNow) + ms
+      for _ in [0:32768] do
+        let now ← IO.monoMsNow
+        if now ≥ readEnd then return .error .timedOut
+        let rem := min (readEnd - now) (UInt64.size - 1)
+        let timerSel ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat rem)
+        let sel := Std.Http.Transport.recvSelector conn recvSize
+        match ← Selectable.one #[
+          .case sel (fun chunk? ↦ pure (some chunk?)),
+          .case timerSel (fun () ↦ pure none)
+        ] with
+        | none => return .error .timedOut
+        | some none => return .ok none
+        | some (some bs) => if !bs.isEmpty then return .ok (some bs)
+      return .error (.ioError "exceeded empty-read retry limit")
   catch err =>
     pure (.error (.ioError (toString err)))
 

@@ -1,19 +1,12 @@
 #include <lean/lean.h>
 
 #include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -25,28 +18,26 @@ typedef struct {
 } pf_tls_server_ctx;
 
 typedef struct {
-  pthread_mutex_t mu;
-  int fd;
-  int wake_r;
-  int wake_w;
-} pf_tls_listener;
+  SSL_CTX *ctx;
+  int insecure_skip_verify;
+} pf_tls_client_ctx;
 
 typedef struct {
   pthread_mutex_t mu;
   SSL *ssl;
-  int fd;
-  int is_server;
-} pf_tls_conn;
+  BIO *rbio;
+  BIO *wbio;
+  int closed;
+} pf_tls_engine;
 
 static lean_external_class *g_server_ctx_class = NULL;
-static lean_external_class *g_listener_class = NULL;
-static lean_external_class *g_conn_class = NULL;
+static lean_external_class *g_client_ctx_class = NULL;
+static lean_external_class *g_engine_class = NULL;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 
 static int has_embedded_nul(b_lean_obj_arg s) {
   size_t len = lean_string_size(s);
-  if (len == 0) return 0;
-  return strlen(lean_string_cstr(s)) != (len - 1);
+  return len > 0 && strlen(lean_string_cstr(s)) != (len - 1);
 }
 
 static lean_obj_res mk_io_err(const char *msg) {
@@ -58,8 +49,6 @@ static lean_obj_res mk_ssl_err(const char *prefix) {
   char detail[256];
   if (code != 0) {
     ERR_error_string_n(code, detail, sizeof(detail));
-  } else if (errno != 0) {
-    snprintf(detail, sizeof(detail), "%s", strerror(errno));
   } else {
     snprintf(detail, sizeof(detail), "unknown OpenSSL error");
   }
@@ -67,6 +56,23 @@ static lean_obj_res mk_ssl_err(const char *prefix) {
   char buf[384];
   snprintf(buf, sizeof(buf), "%s: %s", prefix, detail);
   return mk_io_err(buf);
+}
+
+static lean_obj_res mk_pair(lean_obj_arg a, lean_obj_arg b) {
+  lean_object *p = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(p, 0, a);
+  lean_ctor_set(p, 1, b);
+  return p;
+}
+
+static const char *strip_brackets(const char *s, char *out, size_t out_len) {
+  size_t n = strlen(s);
+  if (n >= 2 && s[0] == '[' && s[n - 1] == ']' && (n - 2) < out_len) {
+    memcpy(out, s + 1, n - 2);
+    out[n - 2] = '\0';
+    return out;
+  }
+  return s;
 }
 
 static void noop_foreach(void *mod, b_lean_obj_arg fn) {
@@ -82,131 +88,69 @@ static void server_ctx_finalize(void *ptr) {
   }
 }
 
-static void listener_finalize(void *ptr) {
-  pf_tls_listener *l = (pf_tls_listener *)ptr;
-  if (l) {
-    if (l->fd >= 0) close(l->fd);
-    if (l->wake_r >= 0) close(l->wake_r);
-    if (l->wake_w >= 0) close(l->wake_w);
-    pthread_mutex_destroy(&l->mu);
-    free(l);
-  }
-}
-
-static void conn_close_locked(pf_tls_conn *c, int do_shutdown) {
-  if (c->ssl) {
-    if (do_shutdown) {
-      ERR_clear_error();
-      errno = 0;
-      (void)SSL_shutdown(c->ssl);
-    }
-    SSL_free(c->ssl);
-    c->ssl = NULL;
-  }
-  if (c->fd >= 0) {
-    close(c->fd);
-    c->fd = -1;
-  }
-}
-
-/* Finalizer never calls blocking SSL_shutdown so GC cannot stall on SO_SNDTIMEO. */
-static void conn_finalize(void *ptr) {
-  pf_tls_conn *c = (pf_tls_conn *)ptr;
+static void client_ctx_finalize(void *ptr) {
+  pf_tls_client_ctx *c = (pf_tls_client_ctx *)ptr;
   if (c) {
-    pthread_mutex_lock(&c->mu);
-    conn_close_locked(c, 0);
-    pthread_mutex_unlock(&c->mu);
-    pthread_mutex_destroy(&c->mu);
+    if (c->ctx) SSL_CTX_free(c->ctx);
     free(c);
+  }
+}
+
+static void engine_finalize(void *ptr) {
+  pf_tls_engine *e = (pf_tls_engine *)ptr;
+  if (e) {
+    pthread_mutex_lock(&e->mu);
+    if (e->ssl) {
+      SSL_free(e->ssl);
+      e->ssl = NULL;
+      e->rbio = NULL;
+      e->wbio = NULL;
+    }
+    pthread_mutex_unlock(&e->mu);
+    pthread_mutex_destroy(&e->mu);
+    free(e);
   }
 }
 
 static void ensure_classes_impl(void) {
   g_server_ctx_class = lean_register_external_class(server_ctx_finalize, noop_foreach);
-  g_listener_class = lean_register_external_class(listener_finalize, noop_foreach);
-  g_conn_class = lean_register_external_class(conn_finalize, noop_foreach);
+  g_client_ctx_class = lean_register_external_class(client_ctx_finalize, noop_foreach);
+  g_engine_class = lean_register_external_class(engine_finalize, noop_foreach);
 }
 
 static void ensure_classes(void) {
   pthread_once(&g_init_once, ensure_classes_impl);
 }
 
-static void set_sock_timeout(int fd, uint32_t timeout_ms) {
-  if (timeout_ms == 0) return;
-  struct timeval tv;
-  tv.tv_sec = timeout_ms / 1000;
-  tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
-  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
+static lean_obj_res create_engine_with_bios(SSL *ssl) {
+  BIO *rbio = BIO_new(BIO_s_mem());
+  BIO *wbio = BIO_new(BIO_s_mem());
+  if (!rbio || !wbio) {
+    if (rbio) BIO_free(rbio);
+    if (wbio) BIO_free(wbio);
+    SSL_free(ssl);
+    return mk_ssl_err("BIO_new(BIO_s_mem) failed");
+  }
+  /* Empty memory BIO must signal WANT_READ instead of EOF. */
+  BIO_set_mem_eof_return(rbio, -1);
+  BIO_set_mem_eof_return(wbio, -1);
+  SSL_set_bio(ssl, rbio, wbio);
 
-static void format_peer_addr(const struct sockaddr_storage *addr, char *out, size_t out_len) {
-  char host[INET6_ADDRSTRLEN];
-  if (addr->ss_family == AF_INET) {
-    const struct sockaddr_in *a = (const struct sockaddr_in *)addr;
-    if (inet_ntop(AF_INET, &a->sin_addr, host, sizeof(host)) != NULL) {
-      snprintf(out, out_len, "%s:%u", host, (unsigned)ntohs(a->sin_port));
-      return;
-    }
-  } else if (addr->ss_family == AF_INET6) {
-    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)addr;
-    if (inet_ntop(AF_INET6, &a->sin6_addr, host, sizeof(host)) != NULL) {
-      snprintf(out, out_len, "[%s]:%u", host, (unsigned)ntohs(a->sin6_port));
-      return;
-    }
+  pf_tls_engine *eng = (pf_tls_engine *)calloc(1, sizeof(*eng));
+  if (!eng) {
+    SSL_free(ssl);
+    return mk_io_err("out of memory");
   }
-  snprintf(out, out_len, "unknown");
-}
-
-/* Strip a single matching pair of `[` `]` around an IPv6 literal into `out`. */
-static const char *strip_brackets(const char *s, char *out, size_t out_len) {
-  size_t n = strlen(s);
-  if (n >= 2 && s[0] == '[' && s[n - 1] == ']' && (n - 2) < out_len) {
-    memcpy(out, s + 1, n - 2);
-    out[n - 2] = '\0';
-    return out;
+  if (pthread_mutex_init(&eng->mu, NULL) != 0) {
+    SSL_free(ssl);
+    free(eng);
+    return mk_io_err("failed to initialize TLS engine mutex");
   }
-  return s;
-}
-
-static int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t len,
-                                uint32_t timeout_ms) {
-  if (timeout_ms == 0) {
-    int rc;
-    do {
-      rc = connect(fd, addr, len);
-    } while (rc < 0 && errno == EINTR);
-    return rc;
-  }
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
-  int rc = connect(fd, addr, len);
-  if (rc < 0 && errno != EINPROGRESS) {
-    (void)fcntl(fd, F_SETFL, flags);
-    return -1;
-  }
-  if (rc < 0) {
-    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-    int prc;
-    do {
-      prc = poll(&pfd, 1, (int)(timeout_ms > 0x7fffffffU ? 0x7fffffffU : timeout_ms));
-    } while (prc < 0 && errno == EINTR);
-    if (prc <= 0) {
-      if (prc == 0) errno = ETIMEDOUT;
-      (void)fcntl(fd, F_SETFL, flags);
-      return -1;
-    }
-    int so_err = 0;
-    socklen_t slen = sizeof(so_err);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
-      errno = so_err != 0 ? so_err : errno;
-      (void)fcntl(fd, F_SETFL, flags);
-      return -1;
-    }
-  }
-  (void)fcntl(fd, F_SETFL, flags);
-  set_sock_timeout(fd, timeout_ms);
-  return 0;
+  eng->ssl = ssl;
+  eng->rbio = rbio;
+  eng->wbio = wbio;
+  eng->closed = 0;
+  return lean_io_result_mk_ok(lean_alloc_external(g_engine_class, eng));
 }
 
 LEAN_EXPORT lean_obj_res polyfun_tls_server_ctx_new(b_lean_obj_arg cert_pem,
@@ -217,26 +161,22 @@ LEAN_EXPORT lean_obj_res polyfun_tls_server_ctx_new(b_lean_obj_arg cert_pem,
   if (has_embedded_nul(cert_pem) || has_embedded_nul(key_pem)) {
     return mk_io_err("certificate or key path contains embedded NUL byte");
   }
-  const char *cert_path = lean_string_cstr(cert_pem);
-  const char *key_path = lean_string_cstr(key_pem);
   ERR_clear_error();
   SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-  if (!ctx) return mk_ssl_err("SSL_CTX_new failed");
-  if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
+  if (!ctx) return mk_ssl_err("SSL_CTX_new (server) failed");
+  uint64_t opts = SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION |
+                  SSL_OP_CIPHER_SERVER_PREFERENCE;
+  long modes = SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+               SSL_MODE_RELEASE_BUFFERS;
+  SSL_CTX_set_options(ctx, opts);
+  SSL_CTX_set_mode(ctx, modes);
+  if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
+      SSL_CTX_use_certificate_chain_file(ctx, lean_string_cstr(cert_pem)) != 1 ||
+      SSL_CTX_use_PrivateKey_file(ctx, lean_string_cstr(key_pem), SSL_FILETYPE_PEM) != 1 ||
+      SSL_CTX_check_private_key(ctx) != 1) {
+    lean_obj_res err = mk_ssl_err("failed to configure TLS server context");
     SSL_CTX_free(ctx);
-    return mk_ssl_err("SSL_CTX_set_min_proto_version failed");
-  }
-  if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1) {
-    SSL_CTX_free(ctx);
-    return mk_ssl_err("failed to load certificate chain");
-  }
-  if (SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1) {
-    SSL_CTX_free(ctx);
-    return mk_ssl_err("failed to load private key");
-  }
-  if (SSL_CTX_check_private_key(ctx) != 1) {
-    SSL_CTX_free(ctx);
-    return mk_ssl_err("private key does not match certificate");
+    return err;
   }
   pf_tls_server_ctx *wrap = (pf_tls_server_ctx *)calloc(1, sizeof(*wrap));
   if (!wrap) {
@@ -247,435 +187,290 @@ LEAN_EXPORT lean_obj_res polyfun_tls_server_ctx_new(b_lean_obj_arg cert_pem,
   return lean_io_result_mk_ok(lean_alloc_external(g_server_ctx_class, wrap));
 }
 
-LEAN_EXPORT lean_obj_res polyfun_tls_listener_bind(b_lean_obj_arg host_obj,
-                                                   uint16_t port,
-                                                   uint32_t backlog,
-                                                   lean_obj_arg world) {
-  (void)world;
-  ensure_classes();
-  if (has_embedded_nul(host_obj)) {
-    return mk_io_err("bind host contains embedded NUL byte");
-  }
-  const char *raw_host = lean_string_cstr(host_obj);
-  char host_buf[256];
-  const char *host = raw_host[0] == '\0' ? NULL : strip_brackets(raw_host, host_buf, sizeof(host_buf));
-  char port_str[16];
-  snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
-
-  struct addrinfo hints;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_PASSIVE;
-
-  struct addrinfo *res = NULL;
-  int gai = getaddrinfo(host, port_str, &hints, &res);
-  if (gai != 0) {
-    char buf[256];
-    snprintf(buf, sizeof(buf), "getaddrinfo failed: %s", gai_strerror(gai));
-    return mk_io_err(buf);
-  }
-
-  int fd = -1;
-  for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-    fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (fd < 0) continue;
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (bind(fd, p->ai_addr, p->ai_addrlen) == 0 && listen(fd, (int)backlog) == 0) {
-      break;
-    }
-    close(fd);
-    fd = -1;
-  }
-  freeaddrinfo(res);
-  if (fd < 0) {
-    return mk_io_err("failed to bind/listen TLS socket");
-  }
-
-  int wake_fds[2] = { -1, -1 };
-  if (pipe(wake_fds) != 0) {
-    close(fd);
-    return mk_io_err("failed to create listener wake pipe");
-  }
-  (void)fcntl(wake_fds[0], F_SETFL, O_NONBLOCK);
-  (void)fcntl(wake_fds[1], F_SETFL, O_NONBLOCK);
-
-  struct sockaddr_storage bound;
-  socklen_t blen = sizeof(bound);
-  uint16_t actual_port = port;
-  if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) {
-    if (bound.ss_family == AF_INET) {
-      actual_port = ntohs(((struct sockaddr_in *)&bound)->sin_port);
-    } else if (bound.ss_family == AF_INET6) {
-      actual_port = ntohs(((struct sockaddr_in6 *)&bound)->sin6_port);
-    }
-  }
-
-  pf_tls_listener *l = (pf_tls_listener *)calloc(1, sizeof(*l));
-  if (!l) {
-    close(fd);
-    close(wake_fds[0]);
-    close(wake_fds[1]);
-    return mk_io_err("out of memory");
-  }
-  if (pthread_mutex_init(&l->mu, NULL) != 0) {
-    close(fd);
-    close(wake_fds[0]);
-    close(wake_fds[1]);
-    free(l);
-    return mk_io_err("failed to initialize listener mutex");
-  }
-  l->fd = fd;
-  l->wake_r = wake_fds[0];
-  l->wake_w = wake_fds[1];
-
-  lean_object *pair = lean_alloc_ctor(0, 2, 0);
-  lean_ctor_set(pair, 0, lean_alloc_external(g_listener_class, l));
-  lean_ctor_set(pair, 1, lean_box(actual_port));
-  return lean_io_result_mk_ok(pair);
-}
-
-/* Accept TCP socket without performing blocking SSL_accept on the accept loop thread. */
-LEAN_EXPORT lean_obj_res polyfun_tls_listener_accept(b_lean_obj_arg listener_obj,
-                                                     b_lean_obj_arg ctx_obj,
-                                                     uint32_t io_timeout_ms,
-                                                     lean_obj_arg world) {
-  (void)world;
-  pf_tls_listener *l = (pf_tls_listener *)lean_get_external_data(listener_obj);
-  pf_tls_server_ctx *sctx = (pf_tls_server_ctx *)lean_get_external_data(ctx_obj);
-
-  pthread_mutex_lock(&l->mu);
-  int lfd = l->fd;
-  int wfd = l->wake_r;
-  pthread_mutex_unlock(&l->mu);
-  if (lfd < 0 || wfd < 0) return mk_io_err("TLS listener closed");
-
-  struct pollfd pfds[2] = {
-    { .fd = lfd, .events = POLLIN, .revents = 0 },
-    { .fd = wfd, .events = POLLIN, .revents = 0 }
-  };
-  int prc;
-  do {
-    prc = poll(pfds, 2, -1);
-  } while (prc < 0 && errno == EINTR);
-  if (prc < 0) return mk_io_err(strerror(errno));
-  if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-    return mk_io_err("TLS listener closed");
-  }
-
-  struct sockaddr_storage peer;
-  socklen_t plen = sizeof(peer);
-  pthread_mutex_lock(&l->mu);
-  if (l->fd < 0) {
-    pthread_mutex_unlock(&l->mu);
-    return mk_io_err("TLS listener closed");
-  }
-  int cfd = accept(l->fd, (struct sockaddr *)&peer, &plen);
-  pthread_mutex_unlock(&l->mu);
-  if (cfd < 0) {
-    return mk_io_err(errno == EBADF || errno == EINVAL ? "TLS listener closed" : strerror(errno));
-  }
-  set_sock_timeout(cfd, io_timeout_ms);
-
-  ERR_clear_error();
-  SSL *ssl = SSL_new(sctx->ctx);
-  if (!ssl) {
-    close(cfd);
-    return mk_ssl_err("SSL_new failed");
-  }
-  SSL_set_fd(ssl, cfd);
-
-  pf_tls_conn *c = (pf_tls_conn *)calloc(1, sizeof(*c));
-  if (!c) {
-    SSL_free(ssl);
-    close(cfd);
-    return mk_io_err("out of memory");
-  }
-  if (pthread_mutex_init(&c->mu, NULL) != 0) {
-    SSL_free(ssl);
-    close(cfd);
-    free(c);
-    return mk_io_err("failed to initialize connection mutex");
-  }
-  c->ssl = ssl;
-  c->fd = cfd;
-  c->is_server = 1;
-
-  char peer_str[128];
-  format_peer_addr(&peer, peer_str, sizeof(peer_str));
-
-  lean_object *pair = lean_alloc_ctor(0, 2, 0);
-  lean_ctor_set(pair, 0, lean_alloc_external(g_conn_class, c));
-  lean_ctor_set(pair, 1, lean_mk_string(peer_str));
-  return lean_io_result_mk_ok(pair);
-}
-
-LEAN_EXPORT lean_obj_res polyfun_tls_conn_handshake(b_lean_obj_arg conn_obj,
-                                                    lean_obj_arg world) {
-  (void)world;
-  pf_tls_conn *c = (pf_tls_conn *)lean_get_external_data(conn_obj);
-  pthread_mutex_lock(&c->mu);
-  if (!c->ssl) {
-    pthread_mutex_unlock(&c->mu);
-    return mk_io_err("TLS connection closed");
-  }
-  ERR_clear_error();
-  errno = 0;
-  int rc = c->is_server ? SSL_accept(c->ssl) : SSL_connect(c->ssl);
-  if (rc != 1) {
-    pthread_mutex_unlock(&c->mu);
-    return mk_ssl_err("TLS handshake (server) failed");
-  }
-  pthread_mutex_unlock(&c->mu);
-  return lean_io_result_mk_ok(lean_box(0));
-}
-
-LEAN_EXPORT lean_obj_res polyfun_tls_listener_close(b_lean_obj_arg listener_obj,
-                                                    lean_obj_arg world) {
-  (void)world;
-  pf_tls_listener *l = (pf_tls_listener *)lean_get_external_data(listener_obj);
-  pthread_mutex_lock(&l->mu);
-  if (l->wake_w >= 0) {
-    char b = 1;
-    ssize_t unused = write(l->wake_w, &b, 1);
-    (void)unused;
-    close(l->wake_w);
-    l->wake_w = -1;
-  }
-  if (l->fd >= 0) {
-    shutdown(l->fd, SHUT_RDWR);
-    close(l->fd);
-    l->fd = -1;
-  }
-  pthread_mutex_unlock(&l->mu);
-  return lean_io_result_mk_ok(lean_box(0));
-}
-
-LEAN_EXPORT lean_obj_res polyfun_tls_client_connect(b_lean_obj_arg host_obj,
-                                                    uint16_t port,
-                                                    b_lean_obj_arg sni_obj,
-                                                    b_lean_obj_arg ca_opt_obj,
+LEAN_EXPORT lean_obj_res polyfun_tls_client_ctx_new(b_lean_obj_arg ca_opt_obj,
                                                     uint8_t insecure_skip_verify,
-                                                    uint32_t timeout_ms,
                                                     lean_obj_arg world) {
   (void)world;
   ensure_classes();
-  if (has_embedded_nul(host_obj) || has_embedded_nul(sni_obj)) {
-    return mk_io_err("host or serverName contains embedded NUL byte");
-  }
   if (!lean_is_scalar(ca_opt_obj) && has_embedded_nul(lean_ctor_get(ca_opt_obj, 0))) {
     return mk_io_err("caCertPath contains embedded NUL byte");
   }
-  const char *raw_host = lean_string_cstr(host_obj);
-  const char *raw_sni = lean_string_cstr(sni_obj);
-  if (!insecure_skip_verify && raw_sni[0] == '\0') {
-    return mk_io_err("serverName must be non-empty when TLS verification is enabled");
-  }
-  char host_buf[256];
-  char sni_buf[256];
-  const char *host = strip_brackets(raw_host, host_buf, sizeof(host_buf));
-  const char *sni = strip_brackets(raw_sni, sni_buf, sizeof(sni_buf));
-  char port_str[16];
-  snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
-
-  struct addrinfo hints;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-
-  struct addrinfo *res = NULL;
-  int gai = getaddrinfo(host, port_str, &hints, &res);
-  if (gai != 0) {
-    char buf[256];
-    snprintf(buf, sizeof(buf), "getaddrinfo failed: %s", gai_strerror(gai));
-    return mk_io_err(buf);
-  }
-
-  int fd = -1;
-  for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-    fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (fd < 0) continue;
-    if (connect_with_timeout(fd, p->ai_addr, p->ai_addrlen, timeout_ms) == 0) {
-      break;
-    }
-    close(fd);
-    fd = -1;
-  }
-  freeaddrinfo(res);
-  if (fd < 0) {
-    return mk_io_err("failed to connect TCP socket for TLS");
-  }
-
   ERR_clear_error();
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-  if (!ctx) {
-    close(fd);
-    return mk_ssl_err("SSL_CTX_new (client) failed");
-  }
+  if (!ctx) return mk_ssl_err("SSL_CTX_new (client) failed");
+  uint64_t opts = SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION;
+  long modes = SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+               SSL_MODE_RELEASE_BUFFERS;
+  SSL_CTX_set_options(ctx, opts);
+  SSL_CTX_set_mode(ctx, modes);
   if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
+    lean_obj_res err = mk_ssl_err("SSL_CTX_set_min_proto_version failed");
     SSL_CTX_free(ctx);
-    close(fd);
-    return mk_ssl_err("SSL_CTX_set_min_proto_version failed");
+    return err;
   }
-
   if (insecure_skip_verify) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
   } else {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    if (!lean_is_scalar(ca_opt_obj)) {
-      const char *ca_path = lean_string_cstr(lean_ctor_get(ca_opt_obj, 0));
-      if (SSL_CTX_load_verify_locations(ctx, ca_path, NULL) != 1) {
-        SSL_CTX_free(ctx);
-        close(fd);
-        return mk_ssl_err("failed to load CA certificate file");
-      }
-    } else if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+    SSL_CTX_set_verify_depth(ctx, 10);
+    int ca_ok = !lean_is_scalar(ca_opt_obj)
+      ? SSL_CTX_load_verify_locations(ctx, lean_string_cstr(lean_ctor_get(ca_opt_obj, 0)), NULL)
+      : SSL_CTX_set_default_verify_paths(ctx);
+    if (ca_ok != 1) {
+      lean_obj_res err = mk_ssl_err("failed to load CA trust store");
       SSL_CTX_free(ctx);
-      close(fd);
-      return mk_ssl_err("failed to load default CA trust store");
+      return err;
     }
   }
-
-  SSL *ssl = SSL_new(ctx);
-  SSL_CTX_free(ctx);
-  if (!ssl) {
-    close(fd);
-    return mk_ssl_err("SSL_new (client) failed");
+  pf_tls_client_ctx *wrap = (pf_tls_client_ctx *)calloc(1, sizeof(*wrap));
+  if (!wrap) {
+    SSL_CTX_free(ctx);
+    return mk_io_err("out of memory");
   }
-  SSL_set_fd(ssl, fd);
+  wrap->ctx = ctx;
+  wrap->insecure_skip_verify = insecure_skip_verify ? 1 : 0;
+  return lean_io_result_mk_ok(lean_alloc_external(g_client_ctx_class, wrap));
+}
 
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_new_server(b_lean_obj_arg ctx_obj,
+                                                       lean_obj_arg world) {
+  (void)world;
+  pf_tls_server_ctx *sctx = (pf_tls_server_ctx *)lean_get_external_data(ctx_obj);
+  ERR_clear_error();
+  SSL *ssl = SSL_new(sctx->ctx);
+  if (!ssl) return mk_ssl_err("SSL_new (server) failed");
+  SSL_set_accept_state(ssl);
+  return create_engine_with_bios(ssl);
+}
+
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_new_client(b_lean_obj_arg ctx_obj,
+                                                       b_lean_obj_arg sni_obj,
+                                                       lean_obj_arg world) {
+  (void)world;
+  if (has_embedded_nul(sni_obj)) {
+    return mk_io_err("serverName contains embedded NUL byte");
+  }
+  pf_tls_client_ctx *cctx = (pf_tls_client_ctx *)lean_get_external_data(ctx_obj);
+  char sni_buf[256];
+  const char *sni = strip_brackets(lean_string_cstr(sni_obj), sni_buf, sizeof(sni_buf));
+  if (!cctx->insecure_skip_verify && sni[0] == '\0') {
+    return mk_io_err("serverName must be non-empty when TLS verification is enabled");
+  }
+  ERR_clear_error();
+  SSL *ssl = SSL_new(cctx->ctx);
+  if (!ssl) return mk_ssl_err("SSL_new (client) failed");
+  SSL_set_connect_state(ssl);
   if (sni[0] != '\0') {
     struct in_addr v4;
     struct in6_addr v6;
     int is_ip = (inet_pton(AF_INET, sni, &v4) == 1) || (inet_pton(AF_INET6, sni, &v6) == 1);
     if (!is_ip && SSL_set_tlsext_host_name(ssl, sni) != 1) {
+      lean_obj_res err = mk_ssl_err("failed to set TLS SNI server name");
       SSL_free(ssl);
-      close(fd);
-      return mk_ssl_err("failed to set TLS SNI server name");
+      return err;
     }
-    if (!insecure_skip_verify) {
+    if (!cctx->insecure_skip_verify) {
       X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+      X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
       int ok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, sni)
                      : X509_VERIFY_PARAM_set1_host(param, sni, 0);
       if (ok != 1) {
+        lean_obj_res err = mk_ssl_err("failed to configure TLS peer identity verification");
         SSL_free(ssl);
-        close(fd);
-        return mk_ssl_err("failed to configure TLS peer identity verification");
+        return err;
       }
     }
   }
-
-  ERR_clear_error();
-  errno = 0;
-  if (SSL_connect(ssl) != 1) {
-    long vres = SSL_get_verify_result(ssl);
-    SSL_free(ssl);
-    close(fd);
-    if (vres != X509_V_OK) {
-      ERR_clear_error();
-      char buf[256];
-      snprintf(buf, sizeof(buf), "TLS certificate verification failed: %s",
-               X509_verify_cert_error_string(vres));
-      return mk_io_err(buf);
-    }
-    return mk_ssl_err("TLS handshake (client) failed");
-  }
-
-  pf_tls_conn *c = (pf_tls_conn *)calloc(1, sizeof(*c));
-  if (!c) {
-    SSL_free(ssl);
-    close(fd);
-    return mk_io_err("out of memory");
-  }
-  if (pthread_mutex_init(&c->mu, NULL) != 0) {
-    SSL_free(ssl);
-    close(fd);
-    free(c);
-    return mk_io_err("failed to initialize connection mutex");
-  }
-  c->ssl = ssl;
-  c->fd = fd;
-  c->is_server = 0;
-  return lean_io_result_mk_ok(lean_alloc_external(g_conn_class, c));
+  return create_engine_with_bios(ssl);
 }
 
-LEAN_EXPORT lean_obj_res polyfun_tls_read(b_lean_obj_arg conn_obj,
-                                          uint32_t max_bytes,
-                                          lean_obj_arg world) {
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_feed(b_lean_obj_arg eng_obj,
+                                                 b_lean_obj_arg data_obj,
+                                                 lean_obj_arg world) {
   (void)world;
-  if (max_bytes == 0) {
-    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
-  }
-  if (max_bytes > PF_TLS_MAX_IO_CHUNK) {
-    max_bytes = PF_TLS_MAX_IO_CHUNK;
-  }
-  pf_tls_conn *c = (pf_tls_conn *)lean_get_external_data(conn_obj);
-  pthread_mutex_lock(&c->mu);
-  SSL *ssl = c->ssl;
-  if (!ssl) {
-    pthread_mutex_unlock(&c->mu);
-    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
-  }
-  lean_object *buf = lean_alloc_sarray(1, 0, max_bytes);
-  int n;
-  int err = SSL_ERROR_NONE;
-  for (;;) {
-    ERR_clear_error();
-    errno = 0;
-    n = SSL_read(ssl, lean_sarray_cptr(buf), (int)max_bytes);
-    if (n > 0) {
-      lean_sarray_set_size(buf, (size_t)n);
-      pthread_mutex_unlock(&c->mu);
-      return lean_io_result_mk_ok(buf);
-    }
-    err = SSL_get_error(ssl, n);
-    if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
-    break;
-  }
-  pthread_mutex_unlock(&c->mu);
-  lean_dec_ref(buf);
-  if (err == SSL_ERROR_ZERO_RETURN || (err == SSL_ERROR_SYSCALL && errno == 0)) {
-    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
-  }
-  return mk_ssl_err("SSL_read failed");
-}
-
-LEAN_EXPORT lean_obj_res polyfun_tls_write_all(b_lean_obj_arg conn_obj,
-                                               b_lean_obj_arg data_obj,
-                                               lean_obj_arg world) {
-  (void)world;
-  pf_tls_conn *c = (pf_tls_conn *)lean_get_external_data(conn_obj);
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
   const uint8_t *ptr = lean_sarray_cptr(data_obj);
   size_t remaining = lean_sarray_size(data_obj);
-  pthread_mutex_lock(&c->mu);
-  if (!c->ssl) {
-    pthread_mutex_unlock(&c->mu);
-    return mk_io_err("TLS connection closed");
+  pthread_mutex_lock(&eng->mu);
+  if (eng->closed || !eng->ssl) {
+    pthread_mutex_unlock(&eng->mu);
+    return mk_io_err("TLS engine closed");
   }
   while (remaining > 0) {
-    int chunk = remaining > (size_t)PF_TLS_MAX_IO_CHUNK ? (int)PF_TLS_MAX_IO_CHUNK : (int)remaining;
+    int chunk = remaining > (size_t)PF_TLS_MAX_IO_CHUNK
+      ? (int)PF_TLS_MAX_IO_CHUNK : (int)remaining;
     ERR_clear_error();
-    errno = 0;
-    int written = SSL_write(c->ssl, ptr, chunk);
+    int n = BIO_write(eng->rbio, ptr, chunk);
+    if (n <= 0) {
+      lean_obj_res err = mk_ssl_err("TLS BIO_write failed");
+      pthread_mutex_unlock(&eng->mu);
+      return err;
+    }
+    ptr += n;
+    remaining -= (size_t)n;
+  }
+  pthread_mutex_unlock(&eng->mu);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_handshake_step(b_lean_obj_arg eng_obj,
+                                                           lean_obj_arg world) {
+  (void)world;
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
+  pthread_mutex_lock(&eng->mu);
+  if (eng->closed || !eng->ssl) {
+    pthread_mutex_unlock(&eng->mu);
+    return mk_io_err("TLS engine closed");
+  }
+  ERR_clear_error();
+  int rc = SSL_do_handshake(eng->ssl);
+  int has_out = BIO_ctrl_pending(eng->wbio) > 0 ? 1 : 0;
+  if (rc == 1) {
+    pthread_mutex_unlock(&eng->mu);
+    return lean_io_result_mk_ok(mk_pair(lean_box(1), lean_box((size_t)has_out)));
+  }
+  int err = SSL_get_error(eng->ssl, rc);
+  if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+    pthread_mutex_unlock(&eng->mu);
+    return lean_io_result_mk_ok(mk_pair(lean_box(0), lean_box((size_t)has_out)));
+  }
+  long vres = SSL_get_verify_result(eng->ssl);
+  int is_srv = SSL_is_server(eng->ssl);
+  pthread_mutex_unlock(&eng->mu);
+  if (!is_srv && vres != X509_V_OK) {
+    ERR_clear_error();
+    char buf[256];
+    snprintf(buf, sizeof(buf), "TLS certificate verification failed: %s",
+             X509_verify_cert_error_string(vres));
+    return mk_io_err(buf);
+  }
+  return mk_ssl_err("TLS handshake failed");
+}
+
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_read(b_lean_obj_arg eng_obj,
+                                                 uint32_t max_bytes,
+                                                 lean_obj_arg world) {
+  (void)world;
+  if (max_bytes == 0) max_bytes = 1;
+  if (max_bytes > PF_TLS_MAX_IO_CHUNK) max_bytes = PF_TLS_MAX_IO_CHUNK;
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
+  pthread_mutex_lock(&eng->mu);
+  if (eng->closed || !eng->ssl) {
+    pthread_mutex_unlock(&eng->mu);
+    return lean_io_result_mk_ok(
+      mk_pair(lean_box(2), mk_pair(lean_alloc_sarray(1, 0, 0), lean_box(0))));
+  }
+  int pending = SSL_pending(eng->ssl);
+  uint32_t read_cap = pending > 16384 ? (uint32_t)pending : 16384U;
+  if (max_bytes > read_cap) max_bytes = read_cap;
+  lean_object *buf = lean_alloc_sarray(1, 0, max_bytes);
+  ERR_clear_error();
+  int n = SSL_read(eng->ssl, lean_sarray_cptr(buf), (int)max_bytes);
+  int has_out = BIO_ctrl_pending(eng->wbio) > 0 ? 1 : 0;
+  if (n > 0) {
+    lean_sarray_set_size(buf, (size_t)n);
+    pthread_mutex_unlock(&eng->mu);
+    return lean_io_result_mk_ok(
+      mk_pair(lean_box(0), mk_pair(buf, lean_box((size_t)has_out))));
+  }
+  int err = SSL_get_error(eng->ssl, n);
+  pthread_mutex_unlock(&eng->mu);
+  lean_dec_ref(buf);
+  if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+    return lean_io_result_mk_ok(
+      mk_pair(lean_box(1), mk_pair(lean_alloc_sarray(1, 0, 0), lean_box((size_t)has_out))));
+  }
+  if (err == SSL_ERROR_ZERO_RETURN) {
+    return lean_io_result_mk_ok(
+      mk_pair(lean_box(2), mk_pair(lean_alloc_sarray(1, 0, 0), lean_box((size_t)has_out))));
+  }
+  return mk_ssl_err("TLS read failed");
+}
+
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_write(b_lean_obj_arg eng_obj,
+                                                  b_lean_obj_arg data_obj,
+                                                  lean_obj_arg world) {
+  (void)world;
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
+  const uint8_t *ptr = lean_sarray_cptr(data_obj);
+  size_t remaining = lean_sarray_size(data_obj);
+  pthread_mutex_lock(&eng->mu);
+  if (eng->closed || !eng->ssl) {
+    pthread_mutex_unlock(&eng->mu);
+    return mk_io_err("TLS engine closed");
+  }
+  while (remaining > 0) {
+    int chunk = remaining > (size_t)PF_TLS_MAX_IO_CHUNK
+      ? (int)PF_TLS_MAX_IO_CHUNK : (int)remaining;
+    ERR_clear_error();
+    int written = SSL_write(eng->ssl, ptr, chunk);
     if (written <= 0) {
-      int err = SSL_get_error(c->ssl, written);
-      if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
-      pthread_mutex_unlock(&c->mu);
-      return mk_ssl_err("SSL_write failed");
+      lean_obj_res err = mk_ssl_err("TLS write failed");
+      pthread_mutex_unlock(&eng->mu);
+      return err;
     }
     ptr += written;
     remaining -= (size_t)written;
   }
-  pthread_mutex_unlock(&c->mu);
+  pthread_mutex_unlock(&eng->mu);
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-LEAN_EXPORT lean_obj_res polyfun_tls_close(b_lean_obj_arg conn_obj, lean_obj_arg world) {
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_drain_out(b_lean_obj_arg eng_obj,
+                                                      lean_obj_arg world) {
   (void)world;
-  pf_tls_conn *c = (pf_tls_conn *)lean_get_external_data(conn_obj);
-  pthread_mutex_lock(&c->mu);
-  conn_close_locked(c, 1);
-  pthread_mutex_unlock(&c->mu);
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
+  pthread_mutex_lock(&eng->mu);
+  if (!eng->ssl || !eng->wbio) {
+    pthread_mutex_unlock(&eng->mu);
+    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  }
+  size_t avail = BIO_ctrl_pending(eng->wbio);
+  if (avail == 0) {
+    pthread_mutex_unlock(&eng->mu);
+    return lean_io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+  }
+  lean_object *buf = lean_alloc_sarray(1, 0, avail);
+  size_t off = 0;
+  while (off < avail) {
+    size_t rem = avail - off;
+    int to_read = rem > (size_t)PF_TLS_MAX_IO_CHUNK ? (int)PF_TLS_MAX_IO_CHUNK : (int)rem;
+    int n = BIO_read(eng->wbio, lean_sarray_cptr(buf) + off, to_read);
+    if (n <= 0) break;
+    off += (size_t)n;
+  }
+  lean_sarray_set_size(buf, off);
+  pthread_mutex_unlock(&eng->mu);
+  return lean_io_result_mk_ok(buf);
+}
+
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_shutdown(b_lean_obj_arg eng_obj,
+                                                     lean_obj_arg world) {
+  (void)world;
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
+  pthread_mutex_lock(&eng->mu);
+  if (eng->closed || !eng->ssl) {
+    pthread_mutex_unlock(&eng->mu);
+    return lean_io_result_mk_ok(lean_box(1));
+  }
+  ERR_clear_error();
+  int rc = SSL_shutdown(eng->ssl);
+  pthread_mutex_unlock(&eng->mu);
+  return lean_io_result_mk_ok(lean_box(rc == 1 ? 1 : 0));
+}
+
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_close(b_lean_obj_arg eng_obj,
+                                                  lean_obj_arg world) {
+  (void)world;
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
+  pthread_mutex_lock(&eng->mu);
+  eng->closed = 1;
+  if (eng->ssl) {
+    SSL_free(eng->ssl);
+    eng->ssl = NULL;
+    eng->rbio = NULL;
+    eng->wbio = NULL;
+  }
+  pthread_mutex_unlock(&eng->mu);
   return lean_io_result_mk_ok(lean_box(0));
 }

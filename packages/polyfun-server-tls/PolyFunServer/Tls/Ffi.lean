@@ -1,11 +1,11 @@
 module
 
 /-!
-# Low-level OpenSSL TLS FFI bindings
+# Low-level OpenSSL memory-BIO TLS FFI bindings
 
-Opaque `ExternalClass`-managed handles (`TlsServerCtx`, `TlsListener`, `TlsConn`) backed by
-`c/polyfun_tls.c`. All handles free underlying OpenSSL contexts and file descriptors safely
-on garbage collection and support idempotent explicit closing.
+Opaque `ExternalClass`-managed handles (`TlsServerCtx`, `TlsClientCtx`, `TlsEngine`) backed by
+`c/polyfun_tls.c`. The C layer performs zero socket I/O, driving OpenSSL purely over in-memory
+`BIO_s_mem` pairs so Lean's asynchronous transports handle all networking, timeouts, and shutdown.
 -/
 
 public section
@@ -14,69 +14,77 @@ namespace PolyFunServer.Tls
 
 /-- Opaque OpenSSL server `SSL_CTX` handle loaded with certificate chain and private key. -/
 opaque TlsServerCtxPointed : NonemptyType
+
 /-- Opaque OpenSSL server TLS context. -/
 def TlsServerCtx : Type := TlsServerCtxPointed.type
 
 instance : Nonempty TlsServerCtx := TlsServerCtxPointed.property
 
-/-- Opaque listening TCP socket handle for TLS server accept loops. -/
-opaque TlsListenerPointed : NonemptyType
-/-- Opaque TLS listening socket. -/
-def TlsListener : Type := TlsListenerPointed.type
+/-- Opaque reusable OpenSSL client `SSL_CTX` handle holding trust-store verification state. -/
+opaque TlsClientCtxPointed : NonemptyType
 
-instance : Nonempty TlsListener := TlsListenerPointed.property
+/-- Opaque OpenSSL client TLS context. -/
+def TlsClientCtx : Type := TlsClientCtxPointed.type
 
-/-- Opaque established TLS connection handle (`SSL*` + socket fd). -/
-opaque TlsConnPointed : NonemptyType
-/-- Opaque TLS connection. -/
-def TlsConn : Type := TlsConnPointed.type
+instance : Nonempty TlsClientCtx := TlsClientCtxPointed.property
 
-instance : Nonempty TlsConn := TlsConnPointed.property
+/-- Opaque in-memory OpenSSL TLS state machine (`SSL*` + `BIO_s_mem` pair). -/
+opaque TlsEnginePointed : NonemptyType
 
-/-- Create an OpenSSL server context (TLS 1.2+) from PEM certificate chain and private key. -/
+/-- Opaque memory-BIO TLS engine. -/
+def TlsEngine : Type := TlsEnginePointed.type
+
+instance : Nonempty TlsEngine := TlsEnginePointed.property
+
+/-- Create a hardened OpenSSL server context (TLS 1.2+) from PEM certificate and key files. -/
 @[extern "polyfun_tls_server_ctx_new"]
 opaque tlsServerCtxNew (certPemPath keyPemPath : @& String) : IO TlsServerCtx
 
-/-- Bind and listen on `host:port`, returning `(listener, actualPort)`. -/
-@[extern "polyfun_tls_listener_bind"]
-opaque tlsListenerBind (host : @& String) (port : UInt16) (backlog : UInt32) :
-    IO (TlsListener × UInt16)
+/-- Create a reusable hardened OpenSSL client context (TLS 1.2+) loading the CA bundle once. -/
+@[extern "polyfun_tls_client_ctx_new"]
+opaque tlsClientCtxNew (caCertPath : @& Option String) (insecureSkipVerify : Bool) :
+    IO TlsClientCtx
 
-/-- Accept one TCP connection without blocking on the TLS handshake, returning `(conn, peerAddr)`.
-Call `tlsConnHandshake` on a per-connection task before reading or writing. -/
-@[extern "polyfun_tls_listener_accept"]
-opaque tlsListenerAccept (listener : @& TlsListener) (ctx : @& TlsServerCtx)
-    (ioTimeoutMs : UInt32) : IO (TlsConn × String)
+/-- Allocate a server-mode memory-BIO `TlsEngine` from `ctx`. -/
+@[extern "polyfun_tls_engine_new_server"]
+opaque tlsEngineNewServer (ctx : @& TlsServerCtx) : IO TlsEngine
 
-/-- Complete the TLS handshake for a newly accepted (or connected) `TlsConn`. -/
-@[extern "polyfun_tls_conn_handshake"]
-opaque tlsConnHandshake (conn : @& TlsConn) : IO Unit
+/-- Allocate a client-mode memory-BIO `TlsEngine` from `ctx` with SNI and hostname verification
+(requiring a non-empty `serverName` whenever verification is enabled). -/
+@[extern "polyfun_tls_engine_new_client"]
+opaque tlsEngineNewClient (ctx : @& TlsClientCtx) (serverName : @& String) : IO TlsEngine
 
-/-- Close the listening TLS socket (idempotent). -/
-@[extern "polyfun_tls_listener_close"]
-opaque tlsListenerClose (listener : @& TlsListener) : IO Unit
+/-- Feed raw encrypted ciphertext received from the wire into the engine's read BIO. -/
+@[extern "polyfun_tls_engine_feed"]
+opaque tlsEngineFeed (engine : @& TlsEngine) (data : @& ByteArray) : IO Unit
 
-/-- Open a TCP connection and perform a client-side TLS handshake (TLS 1.2+) with SNI and
-certificate/hostname verification enabled unless `insecureSkipVerify = true`. -/
-@[extern "polyfun_tls_client_connect"]
-opaque tlsClientConnect (host : @& String) (port : UInt16) (serverName : @& String)
-    (caCertPath : @& Option String) (insecureSkipVerify : Bool) (timeoutMs : UInt32) :
-    IO TlsConn
+/-- Advance the TLS handshake by one non-blocking step, returning `(done, hasPendingOut)`. -/
+@[extern "polyfun_tls_engine_handshake_step"]
+opaque tlsEngineHandshakeStep (engine : @& TlsEngine) : IO (Bool × Bool)
 
-/-- Read up to `maxBytes` decrypted bytes from `conn`. Returns an empty `ByteArray` on EOF. -/
-@[extern "polyfun_tls_read"]
-opaque tlsRead (conn : @& TlsConn) (maxBytes : UInt32) : IO ByteArray
+/-- Attempt to decrypt up to `maxBytes` plaintext bytes from the engine, returning
+`(status, plaintext, hasPendingOut)` where `status` is `0` (data), `1` (want more wire data),
+or `2` (clean TLS close-notify / closed engine). -/
+@[extern "polyfun_tls_engine_read"]
+opaque tlsEngineRead (engine : @& TlsEngine) (maxBytes : UInt32) :
+    IO (UInt8 × ByteArray × Bool)
 
-/-- Write all bytes in `data` to `conn` over TLS. -/
-@[extern "polyfun_tls_write_all"]
-opaque tlsWriteAll (conn : @& TlsConn) (data : @& ByteArray) : IO Unit
+/-- Encrypt plaintext `data` into the engine's write BIO without performing socket I/O. -/
+@[extern "polyfun_tls_engine_write"]
+opaque tlsEngineWrite (engine : @& TlsEngine) (data : @& ByteArray) : IO Unit
 
-/-- Write every non-empty byte array in `chunks` sequentially over TLS. -/
-def tlsWriteChunks (conn : TlsConn) (chunks : Array ByteArray) : IO Unit :=
-  chunks.forM fun bs ↦ if bs.isEmpty then pure () else tlsWriteAll conn bs
+/-- Drain all pending encrypted bytes from the engine's write BIO. Call only while holding the
+channel's write lock so TLS record ordering on the underlying transport is preserved. -/
+@[extern "polyfun_tls_engine_drain_out"]
+opaque tlsEngineDrainOut (engine : @& TlsEngine) : IO ByteArray
 
-/-- Shut down and close `conn` (idempotent). -/
-@[extern "polyfun_tls_close"]
-opaque tlsClose (conn : @& TlsConn) : IO Unit
+/-- Queue a TLS `close_notify` alert in the engine's write BIO. Returns `true` if bidirectional
+shutdown has already completed. -/
+@[extern "polyfun_tls_engine_shutdown"]
+opaque tlsEngineShutdown (engine : @& TlsEngine) : IO Bool
+
+/-- Mark `engine` closed and immediately free its OpenSSL `SSL*` and owned memory BIOs. -/
+@[extern "polyfun_tls_engine_close"]
+opaque tlsEngineClose (engine : @& TlsEngine) : IO Unit
 
 end PolyFunServer.Tls

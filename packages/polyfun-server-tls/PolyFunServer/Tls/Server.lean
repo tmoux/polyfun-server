@@ -1,221 +1,218 @@
 module
 
-public import PolyFunServer.Core
-public import PolyFunServer.Http.Codec
-public import PolyFunServer.Tls.Ffi
+public import PolyFunServer.Http.Server
+public import PolyFunServer.Http.Stream
+public import PolyFunServer.Http.Client
+public import PolyFunServer.Http.Middleware
+public import PolyFunServer.Tls.Channel
 public import PolyFunServer.Tls.Config
 
 /-!
-# HTTPS/1.1 server runtime backed by OpenSSL
+# HTTPS/1.1 server runtime backed by `Std.Http.Server.serveConnection`
 
-Drives Lean's sans-I/O `Std.Http.Protocol.H1.Machine .receiving` over accepted OpenSSL `TlsConn`
-handles, reusing `PolyFunServer.Http.Codec` for wire conversion, enforcing `maxBodyBytes`
-(`413 Payload Too Large`), populating `HttpRequest.remoteAddr`, and shutting down cleanly.
+Accepts asynchronous TCP connections via `Std.Async.TCP.Socket.Server`, layers `TlsChannel`
+over OpenSSL memory BIOs, and delegates all HTTP/1.1 parsing, framing, streaming, timeouts,
+and graceful connection shutdown directly to `Std.Http.Server.serveConnection`.
 -/
 
 public section
 
 namespace PolyFunServer.Tls
 
-open PFunctor PolyFunServer.Api PolyFunServer.Http Std.Http.Protocol
+open PFunctor PolyFunServer.Api PolyFunServer.Http Std.Async Std.Async.TCP
 
-/-- Drain all immediately pullable request body chunks from an H1 server state machine. -/
-private partial def drainReqBody (machine : H1.Machine .receiving) (maxBytes : Nat)
-    (pieces : List ByteArray) (total : Nat) :
-    Except Unit (H1.Machine .receiving × List ByteArray × Nat) :=
-  if !machine.canPullBodyNow then
-    .ok (machine, pieces, total)
-  else
-    let (machine, pulled?) := machine.pullBody
-    match pulled? with
-    | none => .ok (machine, pieces, total)
-    | some pulled =>
-      let data := pulled.chunk.data
-      let nextTotal := total + data.size
-      if nextTotal > maxBytes then
-        .error ()
-      else
-        let nextPieces := if data.isEmpty then pieces else data :: pieces
-        if pulled.final then .ok (machine, nextPieces, nextTotal)
-        else drainReqBody machine maxBytes nextPieces nextTotal
-
-/-- Serialize a pure `HttpResponse HttpBody` into `(Response.Head, payloadBytes)`. -/
-private def toStdResponseHead (resp : HttpResponse HttpBody) :
-    Std.Http.Response.Head × ByteArray :=
-  let (bytes, defaultCt?) := encodeWireBody resp.body
-  let baseHeaders := stripFramingHeaders (pairsToHeaders resp.headers)
-  let headers :=
-    match defaultCt? with
-    | some ct =>
-      if baseHeaders.contains Std.Http.Header.Name.contentType then baseHeaders
-      else (baseHeaders.insert? "content-type" ct).getD baseHeaders
-    | none => baseHeaders
-  ({ status := resp.status, version := .v11, headers := headers }, bytes)
-
-/-- Write an HTTP/1.1 response onto `conn` using a fresh response writer step. Rejects `1xx`
-interim statuses cleanly by substituting `500 Internal Server Error`. -/
-private partial def writeResponse (machine : H1.Machine .receiving) (conn : TlsConn)
-    (resp : HttpResponse HttpBody) : IO (H1.Machine .receiving) := do
-  let safeResp :=
-    if resp.status.isInformational then
-      (HttpError.internalServerError "handler returned interim 1xx status").toHttpResponse
-    else
-      resp
-  let (respHead, respBytes) := toStdResponseHead safeResp
-  let m1 := machine.setKnownSize (.fixed respBytes.size)
-  let m2 := if respBytes.isEmpty then m1 else m1.sendData #[{ data := respBytes }]
-  let m3 := (m2.send respHead).userClosedBody
-  flush m3
-where
-  flush (m : H1.Machine .receiving) : IO (H1.Machine .receiving) := do
-    let (m', stepRes) := m.step
-    if !stepRes.output.isEmpty then
-      tlsWriteChunks conn stepRes.output.data
-      flush m'
-    else
-      pure m'
-
-/-- Handle a single HTTP/1.1 request/response exchange on an accepted `TlsConn`. -/
-private partial def serveConnection (cfg : TlsServerConfig)
-    (handler : Handler IO (HttpWire HttpBody)) (conn : TlsConn) (peerAddr : String) : IO Unit := do
-  let wireAllowance :=
-    max cfg.h1Config.maxBodySize (cfg.maxBodyBytes + max 4096 cfg.maxBodyBytes)
-  let h1Cfg : H1.Config :=
-    { cfg.h1Config with
-      enableKeepAlive := false
-      maxBodySize := wireAllowance
-      maxChunkSize := max cfg.h1Config.maxChunkSize cfg.maxBodyBytes }
-  let recvSize : UInt32 := max 1 cfg.recvChunkSize
-  let m0 : H1.Machine .receiving := { config := h1Cfg }
-  try
-    tlsConnHandshake conn
-    loop recvSize m0 none [] 0 false
-  catch _ =>
-    pure ()
-  finally
-    tlsClose conn
-where
-  loop (recvSize : UInt32) (machine : H1.Machine .receiving)
-      (reqHead? : Option Std.Http.Request.Head) (pieces : List ByteArray) (total : Nat)
-      (peerClosed : Bool) : IO Unit := do
-    let (machine, stepRes) := machine.step
-    if !stepRes.output.isEmpty then
-      tlsWriteChunks conn stepRes.output.data
-    let mut head? := reqHead?
-    let mut needData := false
-    let mut gotNext := false
-    let mut sawContinue := false
-    for ev in stepRes.events do
-      match ev with
-      | .endHeaders h => head? := some h
-      | .needMoreData _ => needData := true
-      | .next => gotNext := true
-      | .«continue» => sawContinue := true
-      | .failed .entityTooLarge =>
-        return
-      | .failed _ => return
-      | _ => pure ()
-    if sawContinue then
-      loop recvSize (machine.canContinue .«continue») head? pieces total peerClosed
-      return
-    let (machine, pieces, total) ←
-      match drainReqBody machine cfg.maxBodyBytes pieces total with
-      | .ok triple => pure triple
-      | .error () =>
-        let err := HttpError.payloadTooLarge
-          s!"request body exceeds maximum size of {cfg.maxBodyBytes} bytes"
-        let _ ← writeResponse machine conn err.toHttpResponse
-        return
-    if machine.failed then
-      let (_, errRes) := machine.step
-      if !errRes.output.isEmpty then
-        tlsWriteChunks conn errRes.output.data
-      return
-    let readerDone :=
-      gotNext || machine.isReaderComplete || machine.isReaderClosed || machine.halted
-    if readerDone then
-      match head? with
-      | none => return
-      | some reqHead =>
-        match reqHead.uri with
-        | .asteriskForm =>
-          let _ ← writeResponse machine conn
-            (HttpError.badRequest "asterisk-form request target is not supported").toHttpResponse
-        | _ =>
-          let ct? := (reqHead.headers.get? Std.Http.Header.Name.contentType).map (·.value)
-          let rawBytes := joinReversedChunks pieces total
-          match decodeWireBody ct? rawBytes with
-          | .error msg =>
-            let _ ← writeResponse machine conn (HttpError.badRequest msg).toHttpResponse
-          | .ok body =>
-            let wireReq := fromStdRequestHead reqHead body (some peerAddr)
-            let wireResp ←
-              try
-                (handler wireReq : IO (HttpResponse HttpBody))
-              catch err =>
-                try cfg.onHandlerError err catch _ => pure ()
-                pure (HttpError.internalServerError "internal server error").toHttpResponse
-            let _ ← writeResponse machine conn wireResp
-    else if needData || machine.canPullBody then
-      if peerClosed then return
-      let bytes ← tlsRead conn recvSize
-      if bytes.isEmpty then
-        loop recvSize machine.noMoreInput head? pieces total true
-      else
-        loop recvSize (machine.feed bytes) head? pieces total false
-    else
-      loop recvSize machine head? pieces total peerClosed
+/-- Resolve a bind host string (empty, IPv4, bracketed IPv6, bare IPv6, or hostname) to a socket
+address. Rejects empty brackets `"[]"` and non-IPv6 literals inside brackets. -/
+private def resolveBindAddr (host : String) (port : UInt16) : Async Std.Net.SocketAddress := do
+  let raw := host.trimAscii.toString
+  if raw.isEmpty then
+    return mkSocketAddress (.v4 (.ofParts 0 0 0 0)) port
+  if raw.startsWith "[" && raw.endsWith "]" then
+    let inner := ((raw.drop 1).dropEnd 1).toString
+    match parseIpAddr inner with
+    | some (.v6 v6) => return mkSocketAddress (.v6 v6) port
+    | _ => throw (IO.userError s!"invalid bracketed IPv6 bind host '{raw}'")
+  match parseIpAddr raw with
+  | some ip => return mkSocketAddress ip port
+  | none =>
+    let addrs ← Std.Async.DNS.getAddrInfo raw (toString port)
+    match addrs[0]? with
+    | some ip => return mkSocketAddress ip port
+    | none => throw (IO.userError s!"failed to resolve bind host '{raw}'")
 
 /-- Running OpenSSL-backed HTTPS/1.1 server handle. -/
 structure TlsServer where
-  /-- Bound local TCP port (useful when `TlsServerConfig.port = 0`). -/
+  /-- Bound local socket address (reflects ephemeral OS port when configured port is `0`). -/
+  localAddr : Std.Net.SocketAddress
+  /-- Bound local TCP port. -/
   localPort : UInt16
-  /-- Internal listening socket handle. -/
-  listener : TlsListener
-  /-- Internal shutdown flag stopping the accept loop. -/
-  stopping : IO.Ref Bool
-  /-- Background accept-loop task. -/
-  acceptTask : Task (Except IO.Error Unit)
+  /-- Cancellation context shared by the accept loop and active connection tasks. -/
+  context : Std.CancellationContext
+  /-- Number of active tasks (accept loop plus in-flight TLS connections). -/
+  activeConnections : Std.Mutex Nat
+  /-- Optional connection concurrency semaphore derived from `Std.Http.Config.maxConnections`. -/
+  connectionLimit : Option Std.Semaphore
+  /-- Signalled once shutdown is requested and all active tasks have exited. -/
+  private shutdownDone : Std.CancellationToken
 
-/-- Signal `srv` to stop accepting new connections and close its listening socket. -/
-def TlsServer.shutdown (srv : TlsServer) : IO Unit := do
-  srv.stopping.set true
-  tlsListenerClose srv.listener
+/-- Signal `srv` to stop accepting new connections and cancel active connection loops. -/
+def TlsServer.shutdown (srv : TlsServer) : IO Unit :=
+  srv.context.cancel .shutdown
 
-/-- Stop `srv` and wait for the accept loop task to exit. -/
-def TlsServer.shutdownAndWait (srv : TlsServer) : IO Unit := do
-  srv.shutdown
-  let _ ← IO.wait srv.acceptTask
+/-- Stop `srv` and wait until the accept loop and all active connections have exited. -/
+def TlsServer.shutdownAndWait (srv : TlsServer) : IO Unit :=
+  Async.block do
+    srv.context.cancel .shutdown
+    await (← srv.shutdownDone.wait)
 
-/-- Start an OpenSSL-backed HTTPS/1.1 server bound to `cfg.host:cfg.port`. Each accepted TLS
-connection is serviced in a dedicated task. -/
-def startTlsServer (cfg : TlsServerConfig) (handler : Handler IO (HttpWire HttpBody)) :
-    IO TlsServer := do
+/-- Release an already-counted task slot and signal `shutdownDone` once idle and cancelled. -/
+private def finishTask (srv : TlsServer) (releasePermit : Bool := false) : BaseIO Unit := do
+  if releasePermit then
+    if let some limit := srv.connectionLimit then
+      limit.release
+  srv.activeConnections.atomically do
+    modify (· - 1)
+    if (← get) = 0 && (← srv.context.isCancelled) then
+      srv.shutdownDone.cancel .shutdown
+
+/-- Run `action` assuming `srv.activeConnections` was already incremented synchronously before
+spawning, guaranteeing decrement and optional permit release on exit. -/
+private def withCountedTask {α : Type} (srv : TlsServer) (releasePermit : Bool := false)
+    (action : ContextAsync α) : ContextAsync α := do
+  try action finally finishTask srv releasePermit
+
+/-- Complete the TLS handshake and hand the `TlsChannel` to `Std.Http.Server.serveConnection`. -/
+private def serveAcceptedTls {σ : Type} [Std.Http.Server.Handler σ]
+    (sctx : TlsServerCtx) (cfg : TlsServerConfig) (effCfg : Std.Http.Config) (handler : σ)
+    (client : Socket.Client) : ContextAsync Unit := do
+  let extensions ←
+    match (← EIO.toBaseIO client.getPeerName) with
+    | .ok addr => pure <| Std.Http.Extensions.empty.insert (Std.Http.Server.RemoteAddr.mk addr)
+    | .error _ => pure Std.Http.Extensions.empty
+  let ch? ←
+    try pure (some (← TlsChannel.accept sctx client))
+    catch err =>
+      try cfg.onHandlerError err catch _ => pure ()
+      try client.close catch _ => pure ()
+      pure none
+  match ch? with
+  | none => return ()
+  | some ch =>
+    let ok ←
+      try
+        ch.handshake (some cfg.handshakeTimeoutMs) (some (← ContextAsync.doneSelector))
+        pure true
+      catch err =>
+        if !(← ContextAsync.isCancelled) then
+          try cfg.onHandlerError err catch _ => pure ()
+        try ch.close catch _ => pure ()
+        pure false
+    if ok then
+      Std.Http.Server.serveConnection ch handler effCfg extensions
+
+/-- Run the async TCP accept loop for `srv`, releasing permits on error and closing `listener`. -/
+private def runAcceptLoop {σ : Type} [Std.Http.Server.Handler σ]
+    (srv : TlsServer) (listener : Socket.Server) (sctx : TlsServerCtx)
+    (cfg : TlsServerConfig) (effCfg : Std.Http.Config) (handler : σ) : ContextAsync Unit :=
+  withCountedTask srv (action := do
+    try
+      while true do
+        let permitAcquired ←
+          if let some limit := srv.connectionLimit then
+            await (← limit.acquire)
+            pure true
+          else pure false
+        let accepted? ←
+          try
+            pure (Except.ok (← Selectable.one #[
+              .case listener.acceptSelector (fun c ↦ pure (some c)),
+              .case (← ContextAsync.doneSelector) (fun _ ↦ pure none)
+            ]))
+          catch err => pure (Except.error err)
+        match accepted? with
+        | .error err =>
+          if permitAcquired then
+            if let some limit := srv.connectionLimit then limit.release
+          if ← ContextAsync.isCancelled then break
+          try cfg.onHandlerError err catch _ => pure ()
+          srv.context.cancel .shutdown
+          break
+        | .ok none =>
+          if permitAcquired then
+            if let some limit := srv.connectionLimit then limit.release
+          break
+        | .ok (some client) =>
+          -- Increment before spawning so shutdownAndWait cannot observe activeConnections = 0.
+          srv.activeConnections.atomically (modify (· + 1))
+          ContextAsync.background <|
+            withCountedTask srv (releasePermit := permitAcquired)
+              (action := serveAcceptedTls sctx cfg effCfg handler client)
+    finally
+      try listener.close catch _ => pure ())
+
+/-- Start an OpenSSL-backed HTTPS/1.1 server for any `Std.Http.Server.Handler`. -/
+def startTlsStdServer {σ : Type} [Std.Http.Server.Handler σ]
+    (cfg : TlsServerConfig) (handler : σ) : IO TlsServer := do
   let sctx ← tlsServerCtxNew cfg.certPemPath cfg.keyPemPath
-  let (listener, actualPort) ← tlsListenerBind cfg.host cfg.port cfg.backlog
-  let stopping ← IO.mkRef false
-  let acceptTask ← IO.asTask (prio := .dedicated) do
-    while !(← stopping.get) do
-      let accepted? ←
-        try
-          pure (some (← tlsListenerAccept listener sctx cfg.ioTimeoutMs))
-        catch _ =>
-          pure none
-      match accepted? with
-      | none =>
-        if ← stopping.get then break
-      | some (conn, peerAddr) =>
-        let _ ← IO.asTask (prio := .dedicated) (serveConnection cfg handler conn peerAddr)
-  pure { localPort := actualPort, listener, stopping, acceptTask }
-
-/-- Start an HTTPS/1.1 server, execute `action` with the running `TlsServer` handle, and always
-shut down the listener cleanly before returning. -/
-def withTlsServer {α : Type} (cfg : TlsServerConfig) (handler : Handler IO (HttpWire HttpBody))
-    (action : TlsServer → IO α) : IO α := do
-  let srv ← startTlsServer cfg handler
+  let effCfg := cfg.effectiveHttpConfig
+  let bindAddr ← Async.block (resolveBindAddr cfg.host cfg.port)
+  let listener ← Socket.Server.mk
   try
-    action srv
-  finally
-    srv.shutdownAndWait
+    listener.bind bindAddr
+    listener.listen cfg.backlog
+    listener.noDelay
+    let localAddr ← listener.getSockName
+    let context ← Std.CancellationContext.new
+    let activeConnections ← Std.Mutex.new 1
+    let connectionLimit ←
+      if effCfg.maxConnections == 0 then pure none
+      else some <$> Std.Semaphore.new effCfg.maxConnections
+    let shutdownDone ← Std.CancellationToken.new
+    let srv : TlsServer :=
+      { localAddr, localPort := localAddr.port, context, activeConnections
+        connectionLimit, shutdownDone }
+    Async.block do
+      background ((runAcceptLoop srv listener sctx cfg effCfg handler) srv.context)
+    pure srv
+  catch err =>
+    try listener.close catch _ => pure ()
+    throw err
+
+/-- Start an OpenSSL-backed HTTPS/1.1 server for a `PFunctor.Handler IO (HttpWire HttpBody)`. -/
+def startTlsServer (cfg : TlsServerConfig) (handler : Handler IO (HttpWire HttpBody)) :
+    IO TlsServer :=
+  startTlsStdServer cfg (toStdHandler handler cfg.maxBodyBytes cfg.onHandlerError)
+
+/-- Start an OpenSSL-backed streaming HTTPS/1.1 server (supports chunked bodies and SSE). -/
+def startTlsStreamingServer (cfg : TlsServerConfig)
+    (handler : StreamingRequest → Async StreamingResponse) : IO TlsServer :=
+  startTlsStdServer cfg (toStdStreamingHandler handler cfg.onHandlerError)
+
+/-- Bracket `action` with a running `TlsServer`, propagating action exceptions after shutdown. -/
+private def bracketTlsServer {α : Type} (start : IO TlsServer) (action : TlsServer → IO α) :
+    IO α := do
+  let srv ← start
+  let res ←
+    try pure (Except.ok (← action srv))
+    catch err => pure (Except.error err)
+  try srv.shutdownAndWait
+  catch shutdownErr =>
+    match res with
+    | .error actionErr => throw actionErr
+    | .ok _ => throw shutdownErr
+  match res with
+  | .ok val => pure val
+  | .error actionErr => throw actionErr
+
+/-- Start an HTTPS/1.1 server, run `action`, and always shut down cleanly before returning. -/
+def withTlsServer {α : Type} (cfg : TlsServerConfig) (handler : Handler IO (HttpWire HttpBody))
+    (action : TlsServer → IO α) : IO α :=
+  bracketTlsServer (startTlsServer cfg handler) action
+
+/-- Start a streaming HTTPS/1.1 server, run `action`, and always shut down cleanly. -/
+def withTlsStreamingServer {α : Type} (cfg : TlsServerConfig)
+    (handler : StreamingRequest → Async StreamingResponse) (action : TlsServer → IO α) :
+    IO α :=
+  bracketTlsServer (startTlsStreamingServer cfg handler) action
 
 end PolyFunServer.Tls

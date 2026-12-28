@@ -1,20 +1,21 @@
 module
 
-public import Std.Http.Protocol.H1
-public import Std.Net.Addr
+public import PolyFunServer.Http.Config
 
 /-!
 # TLS server and client configuration
 
 Configuration records for `startTlsServer` / `withTlsServer` and `sendHttpsRequest` /
-`httpsClient`. Peer certificate and hostname verification are enabled by default.
+`httpsClient` / `TlsPool`. Peer certificate and hostname verification are enabled by default.
 -/
 
 @[expose] public section
 
 namespace PolyFunServer.Tls
 
-/-- Configuration for starting an HTTPS/1.1 server backed by OpenSSL. -/
+open PolyFunServer.Http
+
+/-- Configuration for starting an HTTPS/1.1 server backed by OpenSSL memory BIOs. -/
 structure TlsServerConfig where
   /-- Bind IP or hostname string (defaults to IPv4 loopback `"127.0.0.1"`). -/
   host : String := "127.0.0.1"
@@ -28,16 +29,20 @@ structure TlsServerConfig where
   backlog : UInt32 := 128
   /-- Maximum request body size in bytes before returning `413 Payload Too Large`. -/
   maxBodyBytes : Nat := 1024 * 1024
-  /-- Socket read/write timeout in milliseconds (`0` disables timeout). -/
-  ioTimeoutMs : UInt32 := 30000
-  /-- Read buffer chunk size in bytes. -/
-  recvChunkSize : UInt32 := 8192
-  /-- Underlying HTTP/1.1 framing configuration. -/
-  h1Config : Std.Http.Protocol.H1.Config := {}
+  /-- Maximum TLS handshake duration in milliseconds. -/
+  handshakeTimeoutMs : Nat := 10000
+  /-- Underlying `Std.Http.Config` limits, connection cap, and HTTP timeouts. -/
+  httpConfig : Std.Http.Config := {}
   /-- Optional callback invoked when an application handler throws an unexpected `IO.Error`. -/
   onHandlerError : IO.Error → IO Unit := fun _ ↦ pure ()
 
-/-- Configuration for making HTTPS/1.1 client requests backed by OpenSSL. -/
+/-- Derive the effective `Std.Http.Config` with bounded wire headroom above `maxBodyBytes`. -/
+def TlsServerConfig.effectiveHttpConfig (cfg : TlsServerConfig) : Std.Http.Config :=
+  { cfg.httpConfig with
+    maxBodySize := wireBodyAllowance cfg.maxBodyBytes
+    maxChunkSize := max 4096 (min cfg.httpConfig.maxChunkSize cfg.maxBodyBytes) }
+
+/-- Configuration for making HTTPS/1.1 client requests backed by OpenSSL memory BIOs. -/
 structure TlsClientConfig where
   /-- Target host or IP address (defaults to `"127.0.0.1"`). -/
   host : String := "127.0.0.1"
@@ -55,7 +60,7 @@ structure TlsClientConfig where
   maxResponseBytes : Nat := 8 * 1024 * 1024
   /-- Read buffer chunk size in bytes. -/
   recvChunkSize : UInt32 := 8192
-  /-- Connect/read/write socket timeout in milliseconds (`0` disables timeout). -/
+  /-- Connect/read/write timeout in milliseconds (`0` disables timeout). -/
   ioTimeoutMs : UInt32 := 30000
   /-- Underlying HTTP/1.1 framing configuration. -/
   h1Config : Std.Http.Protocol.H1.Config := {}
@@ -64,10 +69,19 @@ structure TlsClientConfig where
 def TlsClientConfig.effectiveHostHeader (cfg : TlsClientConfig) : String :=
   match cfg.hostHeader with
   | some h => h
-  | none =>
-    if cfg.serverName.contains ':' && !cfg.serverName.startsWith "[" then
-      s!"[{cfg.serverName}]:{cfg.port}"
-    else
-      s!"{cfg.serverName}:{cfg.port}"
+  | none => formatHostHeader cfg.serverName cfg.port
+
+/-- Project `cfg` into a transport-agnostic `ClientConfig` for dialing and H1 exchange. -/
+def TlsClientConfig.toClientConfig (cfg : TlsClientConfig) : ClientConfig :=
+  let timeout? := if cfg.ioTimeoutMs == 0 then none else some cfg.ioTimeoutMs.toNat
+  { hostName? := some cfg.host
+    port := cfg.port
+    hostHeader := some cfg.effectiveHostHeader
+    maxResponseBytes := cfg.maxResponseBytes
+    recvChunkSize := cfg.recvChunkSize.toUInt64
+    connectTimeoutMs := timeout?
+    readTimeoutMs := timeout?
+    requestTimeoutMs := timeout?
+    h1Config := cfg.h1Config }
 
 end PolyFunServer.Tls
