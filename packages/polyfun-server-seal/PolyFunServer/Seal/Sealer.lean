@@ -190,36 +190,72 @@ namespace Sealer
 
 variable {C : Type u} {E : Type v}
 
-/-- Domain-separation tag byte distinguishing `Sealer.hmac` MAC inputs from
+/-- Abstract MAC backend pairing a tag computation with an equality check. -/
+structure MacBackend where
+  /-- Compute the authentication tag for `msg` under `key`. -/
+  mac : ByteArray → ByteArray → ByteArray
+  /-- Compare a presented tag with an expected tag. -/
+  eqTag : ByteArray → ByteArray → Bool
+
+/-- Lawfulness: `eqTag` accepts iff the two byte arrays are equal. -/
+class MacBackend.Lawful (B : MacBackend) : Prop where
+  /-- `eqTag` returns `true` iff both byte arrays are equal. -/
+  eqTag_eq_true : ∀ a b, B.eqTag a b = true ↔ a = b
+
+/-- Pure-Lean HMAC-SHA256 backend using `hmacSha256` and `constantTimeEq`. -/
+def MacBackend.pureHmacSha256 : MacBackend where
+  mac := hmacSha256
+  eqTag := constantTimeEq
+
+instance : MacBackend.pureHmacSha256.Lawful where
+  eqTag_eq_true := constantTimeEq_eq_true_iff
+
+/-- Domain-separation tag byte distinguishing `Sealer.hmac` / `Sealer.ofMac` MAC inputs from
 `KeyedToken.macInput` (`0x01`) even if key bytes are shared. -/
 def domainTag : ByteArray := ByteArray.mk #[0x00]
 
-/-- Canonical domain-separated MAC input for `Sealer.hmac`. -/
+/-- Canonical domain-separated MAC input for `Sealer.ofMac` and `Sealer.hmac`. -/
 def macInput (payload : ByteArray) : ByteArray :=
   domainTag ++ payload
 
-/-- The HMAC-SHA256 sealer: the tag is `HMAC(key, 0x00 || payload)`. Deterministic (`Seed := Unit`).
-Tags are verified in constant time with `constantTimeEq`. -/
-def hmac (key : ByteArray) (codec : ByteCodec C E) : Sealer C SealedToken Unit (SealError E) where
-  mint c _ := let payload := codec.encode c; ⟨payload, hmacSha256 key (macInput payload)⟩
+/-- Generic MAC-backed sealer: the tag is `B.mac key (0x00 || payload)`. Deterministic
+(`Seed := Unit`). -/
+def ofMac (B : MacBackend) (key : ByteArray) (codec : ByteCodec C E) :
+    Sealer C SealedToken Unit (SealError E) where
+  mint c _ := let payload := codec.encode c; ⟨payload, B.mac key (macInput payload)⟩
   verify t :=
-    if constantTimeEq t.tag (hmacSha256 key (macInput t.payload)) then
+    if B.eqTag t.tag (B.mac key (macInput t.payload)) then
       (codec.decode t.payload).mapError .badPayload
     else
       .error .badTag
 
-instance (key : ByteArray) (codec : ByteCodec C E) [codec.Lawful] : (hmac key codec).Lawful where
+instance (B : MacBackend) [B.Lawful] (key : ByteArray) (codec : ByteCodec C E) [codec.Lawful] :
+    (ofMac B key codec).Lawful where
   verify_mint c _ := by
-    simp [hmac, Except.mapError]
+    simp [ofMac, MacBackend.Lawful.eqTag_eq_true, Except.mapError]
+
+/-- Exact acceptance characterization for `Sealer.ofMac` with a lawful `MacBackend`. -/
+theorem ofMac_verify_eq_ok_iff {B : MacBackend} [B.Lawful] {key : ByteArray}
+    {codec : ByteCodec C E} {t : SealedToken} {c : C} :
+    (ofMac B key codec).verify t = .ok c ↔
+      t.tag = B.mac key (macInput t.payload) ∧ codec.decode t.payload = .ok c := by
+  by_cases ht : t.tag = B.mac key (macInput t.payload) <;>
+    cases hd : codec.decode t.payload <;>
+    simp [ofMac, MacBackend.Lawful.eqTag_eq_true, ht, hd, Except.mapError]
+
+/-- The pure-Lean HMAC-SHA256 sealer: the tag is `HMAC(key, 0x00 || payload)`. -/
+def hmac (key : ByteArray) (codec : ByteCodec C E) : Sealer C SealedToken Unit (SealError E) :=
+  ofMac .pureHmacSha256 key codec
+
+instance (key : ByteArray) (codec : ByteCodec C E) [codec.Lawful] : (hmac key codec).Lawful :=
+  inferInstanceAs (ofMac .pureHmacSha256 key codec).Lawful
 
 /-- A token is accepted by the HMAC sealer iff its tag is the domain-separated HMAC of its payload
 and the payload decodes to `c`. -/
 theorem hmac_verify_eq_ok_iff {key : ByteArray} {codec : ByteCodec C E} {t : SealedToken} {c : C} :
     (hmac key codec).verify t = .ok c ↔
-      t.tag = hmacSha256 key (macInput t.payload) ∧ codec.decode t.payload = .ok c := by
-  by_cases ht : t.tag = hmacSha256 key (macInput t.payload) <;>
-    cases hd : codec.decode t.payload <;>
-    simp [hmac, ht, hd, Except.mapError]
+      t.tag = hmacSha256 key (macInput t.payload) ∧ codec.decode t.payload = .ok c :=
+  ofMac_verify_eq_ok_iff
 
 /-- The test-only unsigned sealer: the token is the encoded value itself. Anyone can forge
 tokens for it, so it must never be used in production. -/
@@ -231,5 +267,28 @@ instance (codec : ByteCodec C E) [codec.Lawful] : (unsigned codec).Lawful where
   verify_mint c _ := ByteCodec.Lawful.decode_encode c
 
 end Sealer
+
+/-- Text serialization codec for carrying tokens in HTTP headers or other text channels. -/
+structure TokenTextCodec (Tok : Type) where
+  /-- Serialize a token to text. -/
+  toText : Tok → String
+  /-- Parse a token from text. -/
+  ofText : String → Except String Tok
+
+/-- Lawfulness: `ofText` inverts `toText`. -/
+class TokenTextCodec.Lawful {Tok : Type} (codec : TokenTextCodec Tok) : Prop where
+  /-- Parsing a serialized token recovers it. -/
+  ofText_toText : ∀ t, codec.ofText (codec.toText t) = .ok t
+
+attribute [simp] TokenTextCodec.Lawful.ofText_toText
+
+/-- Canonical text codec for `SealedToken`. -/
+def TokenTextCodec.sealedToken : TokenTextCodec SealedToken where
+  toText := SealedToken.toText
+  ofText s := (SealedToken.ofText s).mapError reprStr
+
+instance : TokenTextCodec.sealedToken.Lawful where
+  ofText_toText t := by
+    simp [TokenTextCodec.sealedToken, SealedToken.ofText_toText, Except.mapError]
 
 end PolyFunServer.Seal

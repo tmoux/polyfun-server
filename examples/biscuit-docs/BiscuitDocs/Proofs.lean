@@ -110,7 +110,7 @@ instance : docsVerifierCodec.Lawful :=
 
 /-- Every wire request triggers at most one workspace application handler call. -/
 theorem docShare_atMostOneAppCall (cfg : AuthConfig DocSessionState Nat) :
-    (compile (Id := Nat) (Tok := BiscuitToken)
+    (compile (Id := Nat) (Tok := BiscuitSessionToken)
       (TokErr := BiscuitError DecodeError)
       cfg docShareCodec).WithinCharge appCallCharge (fun _ ↦ 1) :=
   compile_atMostOneAppCall cfg docShareCodec
@@ -118,22 +118,22 @@ theorem docShare_atMostOneAppCall (cfg : AuthConfig DocSessionState Nat) :
 /-- Adversarial ideal-world token safety across any trace of HTTP envelopes: no consumed
 login/logout token can be replayed, and no revoked token can be reused on `.borrow` calls. -/
 theorem docShare_ideal_run_safe (cfg : AuthConfig DocSessionState Nat)
-    (oracle : IdealOracle docShareProto Nat Nat BiscuitToken (BiscuitError DecodeError))
-    (envs : List (Envelope BiscuitToken (HttpRequest HttpBody))) :
+    (oracle : IdealOracle docShareProto Nat Nat BiscuitSessionToken (BiscuitError DecodeError))
+    (envs : List (Envelope BiscuitSessionToken (HttpRequest HttpBody))) :
     SafeGhost cfg.checkRevocationOnBorrow (runIdealTrace cfg docShareCodec oracle envs {}) :=
   ideal_run_safe cfg docShareCodec oracle envs
 
 /-- Every wire request to the verifier microservice triggers at most one app handler call. -/
 theorem docsVerifier_atMostOneAppCall (cfg : AuthConfig DocSessionState Nat) :
-    (compile (Id := Nat) (Tok := BiscuitToken)
+    (compile (Id := Nat) (Tok := BiscuitSessionToken)
       (TokErr := BiscuitError DecodeError)
       cfg docsVerifierCodec).WithinCharge appCallCharge (fun _ ↦ 1) :=
   compile_atMostOneAppCall cfg docsVerifierCodec
 
 /-- Adversarial ideal-world token safety across any trace on the verifier microservice. -/
 theorem docsVerifier_ideal_run_safe (cfg : AuthConfig DocSessionState Nat)
-    (oracle : IdealOracle docsVerifierProto Nat Nat BiscuitToken (BiscuitError DecodeError))
-    (envs : List (Envelope BiscuitToken (HttpRequest HttpBody))) :
+    (oracle : IdealOracle docsVerifierProto Nat Nat BiscuitSessionToken (BiscuitError DecodeError))
+    (envs : List (Envelope BiscuitSessionToken (HttpRequest HttpBody))) :
     SafeGhost cfg.checkRevocationOnBorrow (runIdealTrace cfg docsVerifierCodec oracle envs {}) :=
   ideal_run_safe cfg docsVerifierCodec oracle envs
 

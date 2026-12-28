@@ -33,7 +33,7 @@ def parseIPv4 (s : String) : Except String Std.Net.IPAddr :=
     | _ => .error s!"expected IPv4 address or 'localhost', got '{s}'"
 
 open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
-open PolyFunServer.Auth PolyFunServer.Http PolyFunServer.Biscuit
+open PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Http PolyFunServer.Biscuit
 
 /-- Errors returned by the typed BiscuitDocs HTTP client. -/
 inductive DocClientError where

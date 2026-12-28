@@ -159,4 +159,44 @@ example (c : Nat × Nat) :
   Sealer.hmacKeyRing_rotate_verifies_old kr1 (utf8 "secret-key-two")
     (ByteCodec.binary (Nat × Nat)) (by decide) c
 
+/-! ## `GenericKeyRing`, `HasVerifyKey`, `MacBackend`, and `TokenTextCodec` checks -/
+
+private structure DemoPair where
+  sk : Nat
+  pk : Nat
+  deriving DecidableEq
+
+private instance : HasVerifyKey DemoPair Nat where
+  verifyKey p := p.pk
+
+private def demoAsym1 : GenericKeyRing (Option UInt32) DemoPair Nat :=
+  GenericKeyRing.single (some 1) ⟨100, 10⟩
+
+private def demoAsym2 : GenericKeyRing (Option UInt32) DemoPair Nat :=
+  demoAsym1.rotate (some 2) ⟨200, 20⟩
+
+#guard demoAsym2.lookup (some 1) == some 10
+#guard demoAsym2.lookup (some 2) == some 20
+#guard demoAsym2.toVerifyRing.lookup (some 1) == some 10
+#guard (demoAsym2.rotate? (some 1) ⟨300, 30⟩).isNone
+#guard ((demoAsym2.prune (some 1)).lookup (some 1)).isNone
+#guard (KeyRing.ofEntries? "k1" (utf8 "a") [("k2", utf8 "b")]).isSome
+#guard (KeyRing.ofEntries? "k1" (utf8 "a") [("k1", utf8 "b")]).isNone
+#guard (KeyRing.ofEntries? "k1" (utf8 "a") [("k2", utf8 "b"), ("k2", utf8 "c")]).isNone
+#guard (TokenTextCodec.keyedToken.ofText (TokenTextCodec.keyedToken.toText t1)).toOption ==
+  some t1
+
+example (kr : GenericKeyRing (Option UInt32) DemoPair Nat) (hd : kr.DistinctKids)
+    (kid : Option UInt32) : (kr.prune kid).DistinctKids :=
+  GenericKeyRing.distinctKids_prune kid hd
+
+example {activeKid : String} {activeKey : ByteArray} {retired : List (String × ByteArray)}
+    {kr : KeyRing} (h : KeyRing.ofEntries? activeKid activeKey retired = some kr) :
+    kr.DistinctKids :=
+  GenericKeyRing.distinctKids_of_ofEntries?_eq_some h
+
+example (t : SealedToken) :
+    TokenTextCodec.sealedToken.ofText (TokenTextCodec.sealedToken.toText t) = .ok t :=
+  TokenTextCodec.Lawful.ofText_toText t
+
 end PolyFunServer.SealTest.Vectors

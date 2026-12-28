@@ -7,11 +7,11 @@ import BiscuitDocs.Model
 
 Provides:
 * Salted iterated HMAC-SHA256 password hashing (reusing `PolyFunServer.Seal`).
-* Ed25519 `KeyPair` / `PublicKey` generation, base64url parsing, and `PublicKeyRingResp`
-  conversion with strict 32-byte key-size and `UInt32` `rootKeyId` checks.
-* Shared `docShareBiscuitConfig` and structured `currentTimeFact`.
-* Pure **offline** client-side Biscuit attenuation and inspection helpers requiring **only**
-  `BiscuitPublicKeyRing` (never the root secret key and never making network calls).
+* `PublicKeyRingResp` wire conversion and key-spec CLI parsing with strict 32-byte key-size and
+  `UInt32` `rootKeyId` checks (reusing Ed25519 helpers from `PolyFunServer.Biscuit`).
+* Shared `docShareBiscuitConfig`.
+* Convenience `Except String`-returning wrappers around offline Biscuit attenuation, sealing, and
+  inspection helpers requiring **only** `BiscuitPublicKeyRing` (never secret keys or network).
 -/
 
 namespace BiscuitDocs
@@ -49,45 +49,7 @@ def derivePasswordHash (salt password : String) (rounds : Nat := 1000) : String 
 def verifyPasswordHash (salt password expectedHash : String) (rounds : Nat := 1000) : Bool :=
   constantTimeStrEq (derivePasswordHash salt password rounds) expectedHash
 
-/-! ## Ed25519 key-pair and key-ring helpers -/
-
-/-- Generate a fresh Ed25519 root key pair using `libsodium` via `BiscuitExtern.suite`. -/
-def genEd25519KeyPair : IO KeyPair := do
-  match ← BiscuitExtern.suite.keygen .ed25519 with
-  | .ok kp => pure kp
-  | .error e => throw (IO.userError s!"Ed25519 keygen failed: {reprStr e}")
-
-/-- Construct an Ed25519 `KeyPair` from a raw 32-byte secret key. -/
-def keyPairFromSecretBytes (skBytes : ByteArray) : Except String KeyPair := do
-  if skBytes.size != Algorithm.ed25519.secretKeySize then
-    throw s!"expected 32-byte Ed25519 secret key, got {skBytes.size} bytes"
-  let sk : SecretKey := { algorithm := .ed25519, bytes := skBytes }
-  match BiscuitExtern.suite.publicFromSk sk with
-  | .ok pk => pure ⟨pk, sk⟩
-  | .error e => throw s!"invalid Ed25519 secret key: {reprStr e}"
-
-/-- Encode an Ed25519 public key as base64url. -/
-def encodePublicKeyB64 (pk : PublicKey) : String :=
-  base64UrlEncode pk.bytes
-
-/-- Encode an Ed25519 secret key as base64url. -/
-def encodeSecretKeyB64 (sk : SecretKey) : String :=
-  base64UrlEncode sk.bytes
-
-/-- Decode and validate a base64url-encoded 32-byte Ed25519 public key. -/
-def decodePublicKeyB64 (s : String) : Except String PublicKey := do
-  let bytes ← match base64UrlDecode s with
-    | .ok bs => pure bs
-    | .error err => throw s!"invalid base64url public key: {reprStr err}"
-  if bytes.size != Algorithm.ed25519.publicKeySize then
-    throw s!"expected 32-byte Ed25519 public key, got {bytes.size} bytes"
-  pure { algorithm := .ed25519, bytes := bytes }
-
-/-- Decode a base64url-encoded 32-byte Ed25519 secret key into a `KeyPair`. -/
-def decodeSecretKeyB64 (s : String) : Except String KeyPair := do
-  match base64UrlDecode s with
-  | .error err => throw s!"invalid base64url secret key: {reprStr err}"
-  | .ok bs => keyPairFromSecretBytes bs
+/-! ## Key-ring wire conversions and shared Biscuit configuration -/
 
 /-- Checked conversion from `Nat` to `UInt32`. -/
 def natToUInt32? (n : Nat) : Option UInt32 :=
@@ -105,9 +67,7 @@ def parseKeyIdOpt (s : String) : Except String (Option UInt32) :=
       | none => .error s!"keyId out of UInt32 range: {s}"
     | none => .error s!"invalid keyId: {s}"
 
-/-- Split `"<keyId>:<b64url>"` (or bare `"<b64url>"`) into `(Option UInt32, String)`.
-Rejects empty key IDs when a colon is present, and redacts the input string on error when
-`redact` is `true` so secret keys are never echoed in diagnostics. -/
+/-- Split `"<keyId>:<b64url>"` (or bare `"<b64url>"`) into `(Option UInt32, String)`. -/
 private def splitKeySpec (spec : String) (redact : Bool := false) :
     Except String (Option UInt32 × String) :=
   match spec.splitOn ":" with
@@ -120,10 +80,8 @@ private def splitKeySpec (spec : String) (redact : Bool := false) :
       | .ok kid => .ok (kid, b64)
       | .error err => .error err
   | _ =>
-    if redact then
-      .error "expected '<keyId>:<b64url>' or '<b64url>' (secret key redacted)"
-    else
-      .error s!"expected '<keyId>:<b64url>' or '<b64url>', got '{spec}'"
+    if redact then .error "expected '<keyId>:<b64url>' or '<b64url>' (secret key redacted)"
+    else .error s!"expected '<keyId>:<b64url>' or '<b64url>', got '{spec}'"
 
 /-- Parse a public key spec (`"<keyId>:<b64url>"` or `"<b64url>"`). -/
 def parsePublicKeySpec (spec : String) : Except String (Option UInt32 × PublicKey) := do
@@ -145,18 +103,15 @@ def formatPublicKeySpec (kid : Option UInt32) (pk : PublicKey) : String :=
 
 /-- Convert a `BiscuitPublicKeyRing` into its wire `PublicKeyRingResp` representation. -/
 def toPublicKeyRingResp (kr : BiscuitPublicKeyRing) : PublicKeyRingResp :=
-  { active := ⟨kr.activeKeyId.map (·.toNat), encodePublicKeyB64 kr.activePublicKey⟩
-    retired := kr.retiredPublicKeys.map fun (kid, pk) ↦
+  { active := ⟨kr.activeKid.map (·.toNat), encodePublicKeyB64 kr.activeKey⟩
+    retired := kr.retiredKeys.map fun (kid, pk) ↦
       ⟨kid.map (·.toNat), encodePublicKeyB64 pk⟩ }
 
 /-- Ensure all `Option UInt32` key IDs across active and retired entries are pairwise distinct. -/
 def checkDistinctKeyIds (activeId : Option UInt32) (retiredIds : List (Option UInt32)) :
-    Except String Unit := do
-  let mut seen : List (Option UInt32) := [activeId]
-  for kid in retiredIds do
-    if seen.contains kid then
-      throw s!"duplicate rootKeyId in key ring: {reprStr kid}"
-    seen := kid :: seen
+    Except String Unit :=
+  if PolyFunServer.Seal.GenericKeyRing.listNodupB (activeId :: retiredIds) then .ok ()
+  else .error "duplicate rootKeyId in key ring"
 
 /-- Convert a wire `PublicKeyRingResp` back into a `BiscuitPublicKeyRing`, validating every
 key length, `UInt32` key ID bound, and pairwise distinctness of key IDs. -/
@@ -172,33 +127,21 @@ def ofPublicKeyRingResp (resp : PublicKeyRingResp) : Except String BiscuitPublic
     pure (kid, pk)
   let (actKid, actPk) ← parseEntry resp.active
   let retired ← resp.retired.mapM parseEntry
-  checkDistinctKeyIds actKid (retired.map Prod.fst)
-  pure ⟨actKid, actPk, retired⟩
-
-/-! ## Shared Biscuit configuration and time fact -/
+  match BiscuitPublicKeyRing.ofEntries? actKid actPk retired with
+  | some kr => pure kr
+  | none => throw "duplicate rootKeyId in key ring"
 
 /-- Default Biscuit configuration for BiscuitDocs: tags every minted authority block with
-`app("docshare");` and requires `app("docshare")` in the authorizer so tokens minted for
-other services under a shared root key are rejected. -/
+`app("docshare");` and requires `app("docshare")` in the authorizer. -/
 def docShareBiscuitConfig : BiscuitConfig :=
   { claimsPredicate := "polyfun_claims"
     extraAuthorityCode := "app(\"docshare\");"
     authorizerCode := "allow if app(\"docshare\");" }
 
-/-- Structured `current_time(<unix_seconds>)` Datalog fact injected into the authorizer.
-Clamps out-of-range timestamps to `Int64.maxValue` (fail-closed for deadline checks). -/
-def currentTimeFact (nowSec : Nat) : DatalogFact :=
-  { predicate := "current_time", args := [.int ((natToInt64? nowSec).getD Int64.maxValue)] }
-
 /-! ## Offline client-side Biscuit attenuation & inspection -/
 
-/-- Helper converting `BiscuitError Unit` to a readable string error. -/
 private def formatBiscuitErr {E : Type} [Repr E] (err : BiscuitError E) : String :=
-  match err with
-  | .unknownRootKey kid => s!"unknown rootKeyId: {reprStr kid}"
-  | .biscuit _ => "Biscuit cryptographic or Datalog verification failed"
-  | .missingClaims => "missing or malformed authority claims fact"
-  | .badPayload e => s!"claims payload decode failed: {reprStr e}"
+  reprStr err
 
 /-- Attenuate a token offline with arbitrary Datalog check code using only `pkRing`. -/
 def attenuateDatalog (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
@@ -210,8 +153,10 @@ def attenuateDatalog (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
 
 /-- Offline read-only attenuation: permits only safe read methods (`GET`, `HEAD`, `OPTIONS`). -/
 def attenuateReadOnly (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
-    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) :=
-  attenuateDatalog pkRing tok "check if operation(\"read\");" {} cfg
+    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) := do
+  match ← PolyFunServer.Biscuit.attenuateReadOnly pkRing tok cfg with
+  | .ok tok' => pure (.ok tok')
+  | .error err => pure (.error (formatBiscuitErr err))
 
 /-- Offline single-document attenuation: permits only `/docs/:id` for the specified `docId`. -/
 def attenuateDocId (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (docId : Nat)
@@ -220,30 +165,19 @@ def attenuateDocId (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (docId :
   let code := "check if route_template(\"/docs/:id\"); check if resource_id({id});"
   attenuateDatalog pkRing tok code params cfg
 
-/-- Offline time-bounded attenuation: rejects requests once `current_time > deadlineSec`.
-Rejects deadlines exceeding `Int64.maxValue` to avoid signed wrap-around. -/
+/-- Offline time-bounded attenuation: rejects requests once `current_time > deadlineSec`. -/
 def attenuateExpiresAt (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (deadlineSec : Nat)
     (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) := do
-  let some deadline64 := natToInt64? deadlineSec
-    | return .error s!"deadline exceeds signed Int64 range: {deadlineSec}"
-  let params : Params := { terms := #[("deadline", .integer deadline64)] }
-  attenuateDatalog pkRing tok "check if current_time($t), $t <= {deadline};" params cfg
+  match ← PolyFunServer.Biscuit.attenuateExpiresAt pkRing tok deadlineSec cfg with
+  | .ok tok' => pure (.ok tok')
+  | .error err => pure (.error (formatBiscuitErr err))
 
 /-- Seal an unsealed `BiscuitToken` offline so no further attenuation blocks can be appended. -/
 def sealBiscuitToken (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
     (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) := do
-  let raw ← match _root_.Biscuit.Format.Protobuf.decodeRawToken tok.bytes cfg.decodeLimits with
-    | .ok r => pure r
-    | .error _ => return .error "failed to decode Biscuit token"
-  let some rootPk := pkRing.lookupPublicKey raw.rootKeyId
-    | return .error s!"unknown rootKeyId: {reprStr raw.rootKeyId}"
-  let parsed ← match _root_.Biscuit.parseToken
-      BiscuitExtern.suite rootPk tok.bytes false cfg.decodeLimits with
-    | .ok t => pure t
-    | .error _ => return .error "cannot seal invalid or already-sealed Biscuit token"
-  match ← _root_.Biscuit.sealToken BiscuitExtern.suite parsed with
-  | .ok sealed => pure (.ok ⟨sealed.toBytes⟩)
-  | .error _ => pure (.error "failed to seal Biscuit token")
+  match ← sealBiscuit BiscuitExtern.suite pkRing cfg tok with
+  | .ok sealed => pure (.ok sealed)
+  | .error err => pure (.error (formatBiscuitErr err))
 
 /-- Summary returned by offline `inspectBiscuitToken`. -/
 structure TokenInspection where
@@ -256,32 +190,16 @@ structure TokenInspection where
   /-- Verified session claims extracted strictly from authority block 0. -/
   claims : TokenClaims DocSessionState Nat Nat
 
-/-- Verify and inspect a `BiscuitToken` offline using only `BiscuitPublicKeyRing`
-(does not run request-specific Datalog checks). -/
+/-- Verify and inspect a `BiscuitToken` offline using only `BiscuitPublicKeyRing`. -/
 def inspectBiscuitToken (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
     (cfg : BiscuitConfig := docShareBiscuitConfig) : Except String TokenInspection := do
-  let raw ← match _root_.Biscuit.Format.Protobuf.decodeRawToken tok.bytes cfg.decodeLimits with
-    | .ok r => pure r
-    | .error _ => throw "failed to decode Biscuit token"
-  let some rootPk := pkRing.lookupPublicKey raw.rootKeyId
-    | throw s!"unknown rootKeyId: {reprStr raw.rootKeyId}"
-  let parsed ← match _root_.Biscuit.parseToken
-      BiscuitExtern.suite rootPk tok.bytes cfg.allowSealed cfg.decodeLimits with
-    | .ok t => pure t
-    | .error _ => throw "invalid Biscuit signature chain"
-  let claimsBytes ← match extractAuthorityClaims (E := DecodeError) parsed cfg.claimsPredicate with
-    | .ok bs => pure bs
-    | .error err => throw (formatBiscuitErr err)
   let codec := ByteCodec.binaryBounded (TokenClaims DocSessionState Nat Nat) cfg.binaryLimits
-  let claims ← match codec.decode claimsBytes with
-    | .ok c => pure c
-    | .error err => throw s!"claims decode failed: {reprStr err}"
-  let isSealed := match raw.proof with | .finalSignature _ => true | .nextSecret _ => false
-  pure {
-    rootKeyId := raw.rootKeyId.map (·.toNat)
-    blockCount := parsed.blocks.size
-    isSealed := isSealed
-    claims := claims
-  }
+  match inspectBiscuit BiscuitExtern.suite pkRing cfg codec tok with
+  | .error err => throw (formatBiscuitErr err)
+  | .ok info =>
+    pure { rootKeyId := info.rootKeyId.map (·.toNat)
+           blockCount := info.blockCount
+           isSealed := info.isSealed
+           claims := info.claims }
 
 end BiscuitDocs

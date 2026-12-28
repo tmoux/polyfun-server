@@ -159,7 +159,7 @@ def main (args : List String) : IO UInt32 := do
       match ofPublicKeyRingResp resp with
       | .error e => IO.eprintln e; return 1
       | .ok kr =>
-        IO.println (formatPublicKeySpec kr.activeKeyId kr.activePublicKey)
+        IO.println (formatPublicKeySpec kr.activeKid kr.activeKey)
         return 0
     | .error e => IO.eprintln (reprStr e); return 1
   | ["public-keys", "--save", path] =>
@@ -169,8 +169,8 @@ def main (args : List String) : IO UInt32 := do
       match ofPublicKeyRingResp resp with
       | .error e => IO.eprintln e; return 1
       | .ok kr =>
-        let activeLine := formatPublicKeySpec kr.activeKeyId kr.activePublicKey
-        let retiredLines := kr.retiredPublicKeys.map fun (kid, pk) ↦ formatPublicKeySpec kid pk
+        let activeLine := formatPublicKeySpec kr.activeKid kr.activeKey
+        let retiredLines := kr.retiredKeys.map fun (kid, pk) ↦ formatPublicKeySpec kid pk
         let content := String.intercalate "\n" (activeLine :: retiredLines) ++ "\n"
         let tmpPath : System.FilePath := s!"{path}.tmp.{(← IO.monoNanosNow)}"
         IO.FS.writeFile tmpPath content
@@ -264,7 +264,7 @@ def main (args : List String) : IO UInt32 := do
   | ["attenuate-readonly", inPath, outPath] =>
     let pkRing ← loadPubKeyRing o
     let tok ← loadToken inPath
-    match ← attenuateReadOnly pkRing tok with
+    match ← BiscuitDocs.attenuateReadOnly pkRing tok with
     | .ok tok' =>
       saveToken outPath tok'
       IO.println s!"offline read-only attenuation saved to {outPath}"
@@ -284,7 +284,7 @@ def main (args : List String) : IO UInt32 := do
     let some dl := dlStr.toNat? | IO.eprintln s!"invalid deadline: {dlStr}"; return 1
     let pkRing ← loadPubKeyRing o
     let tok ← loadToken inPath
-    match ← attenuateExpiresAt pkRing tok dl with
+    match ← BiscuitDocs.attenuateExpiresAt pkRing tok dl with
     | .ok tok' =>
       saveToken outPath tok'
       IO.println s!"offline expiry attenuation (<= {dl}) saved to {outPath}"

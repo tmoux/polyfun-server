@@ -68,7 +68,7 @@ private def unwrapStr {α : Type} (label : String) (r : Except String α) : IO �
 private def runAttenuationTests (port : UInt16) (pkRing : BiscuitPublicKeyRing)
     (aliceTok : BiscuitToken) (d1Id d2Id : Nat) (nowRef : IO.Ref Nat) : IO Unit := do
   -- 4. Offline read-only attenuation (using ONLY public key!).
-  let roTok ← unwrapStr "attenuateReadOnly" (← attenuateReadOnly pkRing aliceTok)
+  let roTok ← unwrapStr "attenuateReadOnly" (← BiscuitDocs.attenuateReadOnly pkRing aliceTok)
   let roInfo ← unwrapStr "inspect roTok" (inspectBiscuitToken pkRing roTok)
   check "offline attenuation increments blockCount to 2" (roInfo.blockCount == 2)
   let roList ← rawBearerReq port .get ["docs"] (some roTok)
@@ -99,7 +99,8 @@ private def runAttenuationTests (port : UInt16) (pkRing : BiscuitPublicKeyRing)
   check "Datalog injection payload in URL segment denied (403)" <|
     rInjectDeny.status.toCode == 403
   -- 6. Offline time-bounded attenuation (`current_time($t), $t <= deadline`).
-  let expTok ← unwrapStr "attenuateExpiresAt" (← attenuateExpiresAt pkRing roTok 1700000060)
+  let expTok ← unwrapStr "attenuateExpiresAt"
+    (← BiscuitDocs.attenuateExpiresAt pkRing roTok 1700000060)
   nowRef.set 1700000050
   let rBefore ← rawBearerReq port .get ["docs", toString d1Id] (some expTok)
   nowRef.set 1700000061
@@ -111,7 +112,7 @@ private def runAttenuationTests (port : UInt16) (pkRing : BiscuitPublicKeyRing)
   let sealedTok ← unwrapStr "sealBiscuitToken" (← sealBiscuitToken pkRing doc1Tok)
   let sealedInfo ← unwrapStr "inspect sealedTok" (inspectBiscuitToken pkRing sealedTok)
   let rSealedOk ← rawBearerReq port .get ["docs", toString d1Id] (some sealedTok)
-  let attSealed ← attenuateReadOnly pkRing sealedTok
+  let attSealed ← BiscuitDocs.attenuateReadOnly pkRing sealedTok
   check "sealed token accepted by server and rejects further attenuation" <|
     sealedInfo.isSealed && rSealedOk.status.toCode == 200 &&
     (match attSealed with | .error _ => true | .ok _ => false)
@@ -140,7 +141,7 @@ private def runRotationAndExtraTests (cfg1 : DocShareServerConfig) (dbRatePath :
         | .error e => throw (IO.userError s!"delegate under kr2 failed: {reprStr e}")
       let newInfo ← unwrapStr "inspect newTok" (inspectBiscuitToken pkRing2 newTok)
       check "rotated server (k2 active, k1 retired) accepts k1, keeps revocation, mints k2" <|
-        pkRing2.activeKeyId == some 2 &&
+        pkRing2.activeKid == some 2 &&
         rOld.status.toCode == 200 &&
         rRevoked.status.toCode == 409 &&
         newInfo.rootKeyId == some 2
@@ -224,7 +225,7 @@ def main : IO UInt32 := do
           | .error e => throw (IO.userError s!"fetchPublicKeys failed: {reprStr e}")
         let pkRing ← unwrapStr "ofPublicKeyRingResp" (ofPublicKeyRingResp pkResp)
         check "GET /auth/public-keys publishes active rootKeyId=1" <|
-          pkRing.activeKeyId == some 1 && pkRing.activePublicKey == kp1.publicKey
+          pkRing.activeKid == some 1 && pkRing.activeKey == kp1.publicKey
         let regBad ← c.register ⟨"bad user", "pw123"⟩
         check "invalid username rejected with DocError.invalidInput" <|
           match regBad with
@@ -315,7 +316,7 @@ def main : IO UInt32 := do
           | .ok (_, some t) => pure t
           | .ok (_, none) => throw (IO.userError "delegate returned no token")
           | .error e => throw (IO.userError s!"delegate failed: {reprStr e}")
-        let delRoTok ← unwrapStr "del roTok" (← attenuateReadOnly pkRing delTok)
+        let delRoTok ← unwrapStr "del roTok" (← BiscuitDocs.attenuateReadOnly pkRing delTok)
         let delScopedTok ← unwrapStr "del doc1Tok" (← attenuateDocId pkRing delRoTok d1.id)
         let rDelOk ← rawBearerReq port .get ["docs", toString d1.id] (some delScopedTok)
         check "delegated attenuated child token works before revocation"

@@ -142,4 +142,48 @@ def main : IO Unit := do
     | .error .badTag => true
     | _ => false
 
+  -- Argon2id password hashing (`crypto_pwhash_ALG_ARGON2ID13`).
+  let pwHash ← Sodium.hashPassword "correct horse battery staple" .testFast
+  check "Argon2id hash has $argon2id$ prefix" (pwHash.startsWith "$argon2id$")
+  check "Argon2id verifies matching password"
+    (← Sodium.verifyPassword pwHash "correct horse battery staple")
+  check "Argon2id rejects wrong password"
+    !(← Sodium.verifyPassword pwHash "wrong password")
+  check "Argon2id rejects malformed hash"
+    !(← Sodium.verifyPassword "not-a-valid-hash" "pw")
+  check "Argon2id rejects oversized hash"
+    !(← Sodium.verifyPassword (String.ofList (List.replicate 200 'x')) "pw")
+  check "Argon2id needsRehash false for matching params"
+    !(← Sodium.passwordNeedsRehash pwHash .testFast)
+  check "Argon2id needsRehash true for stronger params"
+    (← Sodium.passwordNeedsRehash pwHash .interactive)
+  check "Argon2id needsRehash true for malformed hash"
+    (← Sodium.passwordNeedsRehash "bad" .testFast)
+  let badParamsErr ←
+    try
+      let _ ← Sodium.hashPassword "pw" ⟨0, 8192⟩
+      pure false
+    catch _ => pure true
+  check "Argon2id rejects opsLimit=0" badParamsErr
+  let badMemErr ←
+    try
+      let _ ← Sodium.hashPassword "pw" ⟨1, 4096⟩
+      pure false
+    catch _ => pure true
+  check "Argon2id rejects memLimit<MEMLIMIT_MIN" badMemErr
+  let badRehashErr ←
+    try
+      let _ ← Sodium.passwordNeedsRehash pwHash ⟨0, 8192⟩
+      pure false
+    catch _ => pure true
+  check "Argon2id needsRehash rejects opsLimit=0" badRehashErr
+  let emptyHash ← Sodium.hashPassword "" .testFast
+  check "Argon2id empty password round-trip" (← Sodium.verifyPassword emptyHash "")
+  let nulHash ← Sodium.hashPassword "ab\x00cd" .testFast
+  check "Argon2id embedded-NUL password matches exact bytes"
+    ((← Sodium.verifyPassword nulHash "ab\x00cd") && !(← Sodium.verifyPassword nulHash "ab"))
+  check "Argon2id rejects embedded-NUL stored hash"
+    (!(← Sodium.verifyPassword (pwHash ++ "\x00extra") "correct horse battery staple") &&
+      (← Sodium.passwordNeedsRehash (pwHash ++ "\x00extra") .testFast))
+
   IO.println "All PolyFunServer.Crypto tests passed!"

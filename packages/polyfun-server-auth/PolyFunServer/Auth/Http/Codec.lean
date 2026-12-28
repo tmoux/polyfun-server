@@ -11,9 +11,9 @@ Bridges stateful `PolyFunServer.Api.ApiSpec S S` specifications and `PolyFunServ
 tokens (`SealedToken`, `KeyedToken`) onto HTTP wire types:
 
 * `ApiSpec.toProtocolCodec` and `ApiSpec.toProtocolCodec_lawful`.
-* `TokenTextCodec` and `TokenTextCodec.Lawful`.
-* `TokenTextCodec.sealedToken` and `TokenTextCodec.keyedToken` (both kernel-verified `Lawful`),
-  plus bounded wire parser `TokenTextCodec.keyedTokenBounded`.
+* Re-exported `PolyFunServer.Seal.TokenTextCodec` (note: callers using dot-names such as
+  `TokenTextCodec.sealedToken` or `TokenTextCodec.keyedToken` must also `open PolyFunServer.Seal`
+  or qualify `PolyFunServer.Seal.TokenTextCodec.*`).
 * `formatAuthScheme`, `stripAuthScheme`, `stripAuthScheme_formatAuthScheme`, and
   `extractHeader_eq_none_of_lookupHeader_none`.
 -/
@@ -58,44 +58,7 @@ namespace PolyFunServer.Auth
 
 open PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Api
 
-/-- Text serialization codec for carrying tokens in HTTP headers. -/
-structure TokenTextCodec (Tok : Type) where
-  /-- Serialize a token to an HTTP header value. -/
-  toText : Tok → String
-  /-- Parse a token from an HTTP header value. -/
-  ofText : String → Except String Tok
-
-/-- Lawfulness: `ofText` inverts `toText`. -/
-class TokenTextCodec.Lawful {Tok : Type} (codec : TokenTextCodec Tok) : Prop where
-  /-- Parsing a serialized token recovers it. -/
-  ofText_toText : ∀ t, codec.ofText (codec.toText t) = .ok t
-
-attribute [simp] TokenTextCodec.Lawful.ofText_toText
-
-/-- Canonical text codec for `PolyFunServer.Seal.SealedToken`. -/
-def TokenTextCodec.sealedToken : TokenTextCodec SealedToken where
-  toText := SealedToken.toText
-  ofText s := (SealedToken.ofText s).mapError reprStr
-
-instance : TokenTextCodec.sealedToken.Lawful where
-  ofText_toText t := by
-    simp [TokenTextCodec.sealedToken, SealedToken.ofText_toText, Except.mapError]
-
-/-- Canonical text codec for key-ID-tagged `PolyFunServer.Seal.KeyedToken`. -/
-def TokenTextCodec.keyedToken : TokenTextCodec KeyedToken where
-  toText := KeyedToken.toText
-  ofText s := (KeyedToken.ofText s).mapError reprStr
-
-instance : TokenTextCodec.keyedToken.Lawful where
-  ofText_toText t := by
-    simp [TokenTextCodec.keyedToken, KeyedToken.ofText_toText, Except.mapError]
-
-/-- Bounded text codec for untrusted `KeyedToken` headers enforcing raw token and `kid` size
-limits before decoding `kid` or verifying the MAC. -/
-def TokenTextCodec.keyedTokenBounded (maxKidBytes : Nat := KeyedToken.defaultMaxKidBytes)
-    (maxTokenBytes : Nat := KeyedToken.defaultMaxTokenBytes) : TokenTextCodec KeyedToken where
-  toText := KeyedToken.toText
-  ofText s := (KeyedToken.ofTextBounded s maxKidBytes maxTokenBytes).mapError reprStr
+export PolyFunServer.Seal (TokenTextCodec)
 
 /-- Format an HTTP `Authorization` header value from a scheme name and token string.
 When `scheme` is empty, returns `tokText` directly; otherwise returns `scheme ++ " " ++ tokText`. -/

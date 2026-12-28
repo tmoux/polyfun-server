@@ -63,8 +63,8 @@ Each user owns private documents stored in SQLite (`id`, `owner`, `title`, `body
 
 ### 3. Offline Attenuation, Sealing & Request-Time Datalog Facts
 
-Before passing a request to `Auth.compile`, `withBiscuitRequestPolicy` runs
-`biscuitRequestPolicyMiddleware` using the public key ring and injects these authorizer facts:
+Before passing a request to `Auth.compile`, `withBiscuitSession` runs
+`biscuitBearerServerMiddleware` using the public key ring and injects these authorizer facts:
 
 - Built-in HTTP & route facts: `http_method`, `http_path`, `http_segment`, `operation` (e.g.,
   `"read"` for `GET`/`HEAD`/`OPTIONS`), `route_template` (e.g., `"/docs/:id"`), `route_param`, and
@@ -143,36 +143,33 @@ Full Server (docshare_server)                  Verifier Microservice (--verifier
        └─ httpThrottle (429 Retry-After)              └─ httpThrottle (429 Retry-After)
             └─ mountPublicAndSession                       └─ mountPublicAndSession
                  ├─ publicApi (TrieRouter)                      ├─ GET /health (TrieRouter)
-                 └─ biscuitRequestPolicyMiddleware              └─ biscuitRequestPolicyMiddleware
-                      └─ bearerServerMiddleware                      └─ bearerServerMiddleware
-                           └─ Auth.compile (BiscuitKeyRing)               └─ Auth.compile
-                                └─ SQLite (users, docs,                      (BiscuitPublicKeyRing
-                                   spent_nullifiers, counter)                + read-only nullifiers)
+                 └─ withBiscuitSession                          └─ withBiscuitSession
+                      └─ Auth.compile (BiscuitKeyRing)               └─ Auth.compile
+                           └─ SQLite (users, docs,                      (BiscuitPublicKeyRing
+                              spent_nullifiers, counter)                + read-only nullifiers)
 ```
 
 Layers from innermost to outermost:
 
 1. **Trie router (`httpServer`):** Dispatches public routes before session routes.
-2. **Bearer + session layer (`bearerServerMiddleware` ∘ `Auth.compile`):** Parses
-   `Authorization: Bearer`, verifies Ed25519 signature chain and authority-block-0 claims via
-   `private verifyBiscuitClaimsHandler`, enforces session state transitions, and checks/burns
-   nullifiers.
-3. **Biscuit policy layer (`withBiscuitRequestPolicy`):** Runs `biscuitRequestPolicyMiddleware`
-   with live HTTP/route facts and `current_time` before Layer 2 so policy denials never burn
-   nullifiers.
-4. **Mount layer (`mountPublicAndSession`):** Dispatches public routes first, falling through to
+2. **Single-pass Biscuit session layer (`withBiscuitSession` ∘ `Auth.compile`):** Parses
+   `Authorization: Bearer`, verifies Ed25519 signature chain and Datalog policies once against
+   live HTTP/route facts and `current_time`, and forwards the `VerifiedBiscuit` into
+   `Auth.compile` so policy denials return `403` without burning nullifiers.
+3. **Mount layer (`mountPublicAndSession`):** Dispatches public routes first, falling through to
    the session pipeline.
-5. **Outer guards (`withOuterGuards`):** Bounded, evicting per-IP fixed-window rate limiter
+4. **Outer guards (`withOuterGuards`):** Bounded, evicting per-IP fixed-window rate limiter
    (higher cost on `/auth/register` and `/auth/login`; `/health` exempt) plus security headers.
 
 > **Security & demo notes:**
-> - `docShareAuthInfra` and `docsVerifierAuthInfra` are `private` so callers cannot pair
->   `verifyBiscuitClaimsHandler` with `Auth.compile` without `withBiscuitRequestPolicy`.
+> - `docShareAuthInfra` and `docsVerifierAuthInfra` are `private` so callers always pair
+>   `biscuitSessionVerifyHandler` with `withBiscuitSession`.
 > - In this single-SQLite demo, `--verifier-only` enforces read-only nullifier access in Lean
 >   (`readOnlyNullifierHandler`) while keeping `docs` writable; production deployments can split
 >   nullifiers into a separate read-only database replica.
-> - Each authenticated request runs full Ed25519 chain verification in Layer 3 (policy) and
->   Layer 2 (claims). Use TLS in front of non-loopback bindings (the server warns otherwise).
+> - Each authenticated request performs a single Ed25519 chain verification and Datalog
+>   authorization pass before `Auth.compile` inspects claims. Use TLS in front of non-loopback
+>   bindings (the server warns otherwise).
 > - Token files written by `docshare_cli` are created atomically with `0600` permissions before
 >   token bytes are written.
 
@@ -180,9 +177,9 @@ Layers from innermost to outermost:
 
 - [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState` (derived
   `StateGuards`), `DocError`, wire records, `OwnedDoc`/`OwnedDocList`, validation, `natToInt64?`.
-- [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): salted HMAC-SHA256 password hashing, Ed25519 key
-  ring parsing/validation, `docShareBiscuitConfig`, `currentTimeFact`, and offline
-  attenuate/seal/inspect helpers.
+- [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): salted HMAC-SHA256 password hashing,
+  `PublicKeyRingResp` parsing/validation, `docShareBiscuitConfig`, and offline
+  attenuate/seal/inspect wrappers (reusing `PolyFunServer.Biscuit` key helpers).
 - [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): named `ApiGroup` route specs (`publicRoutes`,
   `verifierPublicRoutes`, `authRoutes`, `docsRoutes`, `docShareRoutes`, `docsVerifierRoutes`).
 - [BiscuitDocs/Proofs.lean](BiscuitDocs/Proofs.lean): kernel-verified lawfulness, disjointness,
@@ -190,7 +187,7 @@ Layers from innermost to outermost:
 - [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): WAL SQLite + `Std.Mutex` store (`users`,
   `docs`, `spent_nullifiers`, `token_counter`), `nullifierHandler`, `readOnlyNullifierHandler`,
   and out-of-band `setUserRole`.
-- [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): 5-layer HTTP server assembly for both full
+- [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): 4-layer HTTP server assembly for both full
   and public-key-only verifier modes plus lifecycle helpers.
 - [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` over `HttpPool` and
   `TokenTextCodec.biscuitToken`, including the derived `SessionHandle` client.

@@ -1,10 +1,10 @@
 name = "polyfun-server-biscuit"
-defaultTargets = ["PolyFunServer.Biscuit"]
+defaultTargets = ["PolyFunServer.Biscuit", "PolyFunServer.Biscuit.Http"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
 testDriver = "biscuit_adapter_test"
 lintDriver = "batteries/runLinter"
-lintDriverArgs = ["PolyFunServer.Biscuit"]
+lintDriverArgs = ["PolyFunServer.Biscuit", "PolyFunServer.Biscuit.Http"]
 moreLinkArgs = ["-lsodium", "-lcrypto"]
 
 [leanOptions]
@@ -28,6 +28,10 @@ name = "polyfun-server-seal"
 path = "../polyfun-server-seal"
 
 [[require]]
+name = "polyfun-server-api"
+path = "../polyfun-server-api"
+
+[[require]]
 name = "polyfun-server-auth"
 path = "../polyfun-server-auth"
 
@@ -39,7 +43,16 @@ rev = "745d254fda1fb65e52b7a13f36a6338598adac2e"
 [[lean_lib]]
 name = "PolyFunServer.Biscuit"
 roots = ["PolyFunServer.Biscuit"]
-globs = ["PolyFunServer.Biscuit", "PolyFunServer.Biscuit.+"]
+globs = [
+  "PolyFunServer.Biscuit",
+  "PolyFunServer.Biscuit.Sealer",
+  "PolyFunServer.Biscuit.Keys",
+]
+
+[[lean_lib]]
+name = "PolyFunServer.Biscuit.Http"
+roots = ["PolyFunServer.Biscuit.Http"]
+globs = ["PolyFunServer.Biscuit.Http"]
 
 [[lean_exe]]
 name = "biscuit_adapter_test"
