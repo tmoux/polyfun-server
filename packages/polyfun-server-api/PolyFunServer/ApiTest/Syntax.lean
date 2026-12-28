@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Api
 
 /-!
@@ -19,9 +20,7 @@ Exercises:
 
 namespace PolyFunServer.ApiTest.Syntax
 
-set_option linter.hashCommand false
-
-open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
+open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
 open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
 
 /-! ## Shared test state and error types -/
@@ -62,12 +61,6 @@ abbrev stateTag : SvcState → Option String :=
     | .active u => u
     | .locked u => u
     | .closed => "closed"
-
-#guard authedUser (.active "a") == some "a"
-#guard authedUser (.locked "b") == some "b"
-#guard authedUser .anon == none
-#guard anyState .closed == true
-#guard stateTag .anon == some "anon"
 
 /-! ## Declarative `routes` (stateless, stateful, two-index, private, mounts) -/
 
@@ -142,10 +135,6 @@ service HealthService where
 example : Protocol.{0, 0, 0} SvcState := AppService.protocol
 example : AppService.publicVerified.api.Lawful := inferInstance
 example : AppService.sessionVerified.api.Lawful := inferInstance
-#guard AppService.describe.length == 10
-#guard HealthService.describe.length == 2
-#guard (RouteTrie.compile AppService.sessionApi).matchRequestAt (.active "alice")
-    ⟨.get, ["items", "7"], [], [], .empty, none⟩ |>.toExcept.isOk
 
 def pubHandlers : ApiGroup.Server Id PubRoutes.routes :=
   { health := (PlainText.mk "ok" : Id PlainText)
@@ -169,19 +158,7 @@ def appCosts : ApiGroup.Policies Nat AppRoutes.routes :=
 def combinedMatcher : PolicyMatcher Nat :=
   ApiGroup.toPolicyMatcherPair pubCosts appCosts
 
-#guard combinedMatcher.lookup (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit) ==
-  some 0
-#guard combinedMatcher.lookup (⟨.post, ["echo"], [], [], "hi", none⟩ : HttpRequest String) ==
-  some 5
-#guard combinedMatcher.lookup
-  (⟨.post, ["auth", "login"], [], [], (), none⟩ : HttpRequest Unit) == some 10
-#guard combinedMatcher.lookup
-  (⟨.delete, ["items", "42"], [], [], (), none⟩ : HttpRequest Unit) == some 4
-#guard combinedMatcher.lookup
-  (⟨.get, ["unknown"], [], [], (), none⟩ : HttpRequest Unit) == none
-
 def pubMatcher : PolicyMatcher Nat := ApiGroup.toPolicyMatcher pubCosts
-#guard pubMatcher.lookup (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit) == some 0
 
 example (req : HttpRequest Unit) (p : Nat) (h : combinedMatcher.lookup req = some p) :
     ∃ e ∈ combinedMatcher.entries.toList,
@@ -205,8 +182,6 @@ example :
 structure ParamNamedV (v : Type) [HasSchema v] [LawfulHasSchema v] : Type 1 where
   getV : Endpoint := "v" :> Get v
   deriving ApiGroup
-
-#guard (HasApiSpec.toApiSpec ({} : ParamNamedV String)).describe.length == 1
 
 /-! ## Diagnostic tactic and derive negative tests -/
 
@@ -320,26 +295,16 @@ routes OpticWrap (SvcState × Nat) where
     | focusOptic (fun p ↦ some p.1) (fun p s' ↦ (s', p.2)) (fun _ _ h ↦ by cases h; rfl) =>
     AuthRoutes
 
-#guard OpticWrap.api.borrowSafe
-
 /-- Route group declared with an explicit `_root_` prefix. -/
 routes _root_.PolyFunServerApiRootTest where
   /-- Root ping endpoint. -/
   ping : GET "root-ping" => PlainText
-
-#guard PolyFunServerApiRootTest.api.describe.length == 1
 
 /-- Primary-first fallback via `PolicyMatcher.orElse` on overlapping patterns. -/
 def primaryMatcher : PolicyMatcher Nat :=
   PolicyMatcher.ofEntries [((.get, [.capture "id"]), 100)]
 def fallbackMatcher : PolicyMatcher Nat :=
   PolicyMatcher.ofEntries [((.get, [.lit "fixed"]), 1)]
-
-#guard (primaryMatcher.orElse fallbackMatcher
-    (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) == some 100
-#guard (PolicyMatcher.ofEntries
-    [((.get, [.capture "id"]), 100), ((.get, [.lit "fixed"]), 1)]).lookup
-    (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit) == some 1
 
 def badPrefixApi : ApiSpec :=
   ApiSpec.prefixPath ["a/b"] (.ep ("c" :> Get String))
@@ -391,7 +356,7 @@ routes BadFieldName where
   api : GET "r" => String
 
 open Lean Elab Command in
-#eval show CommandElabM Unit from do
+run_cmd do
   let env ← getEnv
   let checkDoc (nm : Name) (isPriv : Bool) (expected : String) : CommandElabM Unit := do
     let full := if isPriv then mkPrivateName env nm else nm
@@ -418,5 +383,41 @@ example : ApiSpec SvcState SvcState := EmptyWithUnivV.api
 example : ApiSpec PUnit PUnit := HasApiSpec.toApiSpec ({} : GroupWithUnivV)
 
 end UniverseV
+
+/-- `LSpec` suite for `routes`/`service` DSL, `PolicyMatcher`, and guards. -/
+def spec : Spec :=
+  describe "Syntax" do
+    it "evaluates when% and prism% guards" do
+      shouldBe (authedUser (.active "a")) (some "a")
+      shouldBe (authedUser (.locked "b")) (some "b")
+      shouldBe (authedUser .anon) none
+      shouldBe (anyState .closed) true
+      shouldBe (stateTag .anon) (some "anon")
+    it "compiles service specs, descriptions, and trie routing" do
+      shouldBe AppService.describe.length 10
+      shouldBe HealthService.describe.length 2
+      expect ((RouteTrie.compile AppService.sessionApi).matchRequestAt (.active "alice")
+        ⟨.get, ["items", "7"], [], [], .empty, none⟩ |>.toExcept.isOk)
+      shouldBe (HasApiSpec.toApiSpec ({} : ParamNamedV String)).describe.length 1
+      expect OpticWrap.api.borrowSafe
+      shouldBe PolyFunServerApiRootTest.api.describe.length 1
+    it "matches policies with PolicyMatcher and orElse" do
+      shouldBe (combinedMatcher.lookup
+        (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
+      shouldBe (combinedMatcher.lookup
+        (⟨.post, ["echo"], [], [], "hi", none⟩ : HttpRequest String)) (some 5)
+      shouldBe (combinedMatcher.lookup
+        (⟨.post, ["auth", "login"], [], [], (), none⟩ : HttpRequest Unit)) (some 10)
+      shouldBe (combinedMatcher.lookup
+        (⟨.delete, ["items", "42"], [], [], (), none⟩ : HttpRequest Unit)) (some 4)
+      shouldBe (combinedMatcher.lookup
+        (⟨.get, ["unknown"], [], [], (), none⟩ : HttpRequest Unit)) none
+      shouldBe (pubMatcher.lookup
+        (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
+      shouldBe (primaryMatcher.orElse fallbackMatcher
+        (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 100)
+      shouldBe ((PolicyMatcher.ofEntries
+        [((.get, [.capture "id"]), 100), ((.get, [.lit "fixed"]), 1)]).lookup
+        (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 1)
 
 end PolyFunServer.ApiTest.Syntax

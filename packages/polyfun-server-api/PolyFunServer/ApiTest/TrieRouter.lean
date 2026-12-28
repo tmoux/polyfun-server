@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Api
 
 /-!
@@ -13,13 +14,11 @@ client-server round-trips.
 
 namespace PolyFunServer.ApiTest.TrieRouter
 
-set_option linter.hashCommand false
-
-open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
+open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
 open scoped PolyFunServer.Api.Notation
 
 /-- Stateless 16-route API spanning shared prefixes, captures, catch-all, and multi-method paths. -/
-private abbrev richApi : ApiSpec PUnit PUnit :=
+abbrev richApi : ApiSpec PUnit PUnit :=
   ("health" :> Get String)
   :<|> ("version" :> Get Nat)
   :<|> ("api" :> "v1" :> "users" :> Get (List String))
@@ -38,19 +37,16 @@ private abbrev richApi : ApiSpec PUnit PUnit :=
   :<|> ("api" :> "v2" :> "users" :> Get String)
   :<|> ("api" :> "v2" :> "status" :> Get String)
 
--- Static route count check (16 endpoints).
-#guard richApi.endpoints.length == 16
-
 private theorem richApi_wf : richApi.WellFormedAt PUnit.unit = true := by
   decide
 
 private theorem richApi_lawful : richApi.Lawful := by
   api_lawful
 
-private def richTrie : RouteTrie richApi :=
+def richTrie : RouteTrie richApi :=
   RouteTrie.compile richApi
 
-private def checkParity {S_in S_out : Type} (api : ApiSpec S_in S_out)
+def checkParity {S_in S_out : Type} (api : ApiSpec S_in S_out)
     (trie : RouteTrie api) (s : S_in) (req : HttpRequest HttpBody) : Bool :=
   match trie.matchRequestAt s req, api.matchRequestAt s req with
   | .ok _, .ok _ => true
@@ -60,64 +56,13 @@ private def checkParity {S_in S_out : Type} (api : ApiSpec S_in S_out)
   | .notFound, .notFound => true
   | _, _ => false
 
--- Exact literal routes & shared prefixes
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["health"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["version"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["api", "v1", "users"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.post, ["api", "v1", "users"], [], [], .json (.str "alice"), none⟩
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["api", "v2", "users"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["api", "v2", "status"], [], [], .empty, none⟩
--- Captures & nested subroutes
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "users", "42"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.put, ["api", "v1", "users", "42"], [], [], .json (.str "bob"), none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.delete, ["api", "v1", "users", "42"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "users", "42", "profile"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "users", "42", "roles"], [("active", some "true")], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["api", "v1", "items"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "items", "7"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.post, ["api", "v1", "items", "7", "archive"], [], [], .empty, none⟩
--- Catch-all (empty and multi-segment)
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["api", "v1", "files"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "files", "a", "b", "c.txt"], [], [], .empty, none⟩
--- 400 Bad Request parity (invalid capture, reversed 405-before-400, missing query, wrong body)
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "users", "not-a-nat"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.put, ["api", "v1", "users", "not-a-nat"], [], [], .json (.str "bob"), none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.delete, ["api", "v1", "users", "not-a-nat"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "search"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.post, ["api", "v1", "users"], [], [], .empty, none⟩
--- 404 Not Found parity
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, [], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit ⟨.get, ["api", "v3", "users"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.get, ["api", "v1", "users", "1", "unknown"], [], [], .empty, none⟩
--- 405 Method Not Allowed parity
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.patch, ["api", "v1", "users", "42"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit ⟨.delete, ["health"], [], [], .empty, none⟩
-#guard checkParity richApi richTrie PUnit.unit
-  ⟨.post, ["api", "v1", "items"], [], [], .empty, none⟩
-
--- Overlapping literal + capture + catch-all + root + duplicate-literal + non-terminal catch-all
 private def nonTerminalEp : Endpoint PUnit PUnit :=
   Endpoint.mk (.elide rfl) [CaptureAll "all" String, .lit "tail"]
     .get .ok (.json (.scalar .string)) (fun _ _ ↦ String) (fun _ _ ↦ inferInstance)
     .borrow none
 
-private abbrev overlapApi : ApiSpec PUnit PUnit :=
+/-- Overlapping API exercising root, literal, capture, catch-all, and duplicate routes. -/
+abbrev overlapApi : ApiSpec PUnit PUnit :=
   Get String
   :<|> ("root" :> Get String)
   :<|> (Capture "x" String :> Get String)
@@ -126,58 +71,19 @@ private abbrev overlapApi : ApiSpec PUnit PUnit :=
   :<|> ("a" :> "a" :> Post String)
   :<|> nonTerminalEp
 
-private def overlapTrie : RouteTrie overlapApi :=
+/-- Compiled prefix trie for `overlapApi`. -/
+def overlapTrie : RouteTrie overlapApi :=
   RouteTrie.compile overlapApi
 
--- Root `[]` hits both `exact` (`Get`) and `catchAll` (`CaptureAll`)
-#guard checkParity overlapApi overlapTrie PUnit.unit ⟨.get, [], [], [], .empty, none⟩
-#guard checkParity overlapApi overlapTrie PUnit.unit ⟨.post, [], [], [], .empty, none⟩
--- Overlapping literal + capture + catch-all at single segment
-#guard checkParity overlapApi overlapTrie PUnit.unit ⟨.get, ["root"], [], [], .empty, none⟩
-#guard checkParity overlapApi overlapTrie PUnit.unit ⟨.get, ["other"], [], [], .empty, none⟩
-#guard checkParity overlapApi overlapTrie PUnit.unit ⟨.post, ["root"], [], [], .empty, none⟩
--- Duplicate literal segments (`"a" :> "a"`)
-#guard checkParity overlapApi overlapTrie PUnit.unit ⟨.get, ["a", "a"], [], [], .empty, none⟩
-#guard checkParity overlapApi overlapTrie PUnit.unit ⟨.patch, ["a", "a"], [], [], .empty, none⟩
--- Non-terminal `.captureAll` is ignored by both linear and trie routing
-#guard
-  match nonTerminalEp.matchRequestAt ⟨.get, ["x", "tail"], [], [], .empty, none⟩ with
-  | .notFound => true
-  | _ => false
-#guard
-  match (RouteTrie.compile (.ep nonTerminalEp)).matchRequestAt PUnit.unit
-      ⟨.get, ["x", "tail"], [], [], .empty, none⟩ with
-  | .notFound => true
-  | _ => false
--- Allow header deduplication when two `GET` routes overlap on `["root"]`
-#guard
-  match (overlapTrie.matchRequestAt PUnit.unit ⟨.delete, ["root"], [], [], .empty, none⟩).toExcept
-  with
-  | .error (.methodNotAllowed ms) => ms == [.get]
-  | _ => false
-
--- Verify exact 405 allowed methods for /api/v1/users/:id
-#guard
-  match richTrie.matchRequestAt PUnit.unit ⟨.patch, ["api", "v1", "users", "42"], [], [], .empty,
-      none⟩ with
-  | .methodNotAllowed ms =>
-    ms.contains .get && ms.contains .put && ms.contains .delete && ms.length == 3
-  | _ => false
-
--- Verify 400 status on bad capture even when PUT/DELETE return 405
-#guard
-  match richTrie.matchRequestAt PUnit.unit ⟨.put, ["api", "v1", "users", "oops"], [], [],
-      .json (.str "bob"), none⟩ with
-  | .badRequest _ => true
-  | _ => false
-
--- Stateful API compiled once and queried across different states.
-private inductive DoorState where
+/-- Two-state door protocol for stateful trie routing parity checks. -/
+inductive DoorState where
+  /-- Door is locked. -/
   | locked
+  /-- Door is open. -/
   | open
   deriving DecidableEq, Repr, StateGuards
 
-private abbrev doorApi : ApiSpec DoorState :=
+abbrev doorApi : ApiSpec DoorState :=
   ApiSpec.when DoorState.lockedPred (.ep <|
     "door" :> "unlock" :> Post String |>.consume fun _ _ ↦ .open)
   :<|> ApiSpec.when DoorState.openPred (.ep <|
@@ -185,15 +91,8 @@ private abbrev doorApi : ApiSpec DoorState :=
   :<|> ApiSpec.when DoorState.openPred (.ep <|
     "door" :> "peek" :> Get String |>.consume fun _ _ ↦ .open)
 
-private def doorTrie : RouteTrie doorApi :=
+def doorTrie : RouteTrie doorApi :=
   RouteTrie.compile doorApi
-
-#guard checkParity doorApi doorTrie .locked ⟨.post, ["door", "unlock"], [], [], .empty, none⟩
-#guard checkParity doorApi doorTrie .locked ⟨.get, ["door", "peek"], [], [], .empty, none⟩
-#guard checkParity doorApi doorTrie .locked ⟨.get, ["door", "unlock"], [], [], .empty, none⟩
-#guard checkParity doorApi doorTrie .open ⟨.get, ["door", "peek"], [], [], .empty, none⟩
-#guard checkParity doorApi doorTrie .open ⟨.post, ["door", "unlock"], [], [], .empty, none⟩
-#guard checkParity doorApi doorTrie .open ⟨.delete, ["door", "peek"], [], [], .empty, none⟩
 
 -- Formal theorem instantiations
 example (req : HttpRequest HttpBody) (v : richApi.toPFunctor.A) :
@@ -240,7 +139,6 @@ example (srv : Handler Id (richApi.toPFunctor.withExcept HttpError)) (req : rich
     ((httpClient richApi).andThen (httpServerExcept richApi)).apply srv req = pure (.ok val) :=
   httpClient_apply_httpServerExcept_ok richApi richApi_lawful richApi_wf srv req val hok
 
--- End-to-end runtime check of trie-backed `httpServer`, `httpServerExcept`, and `ApiGroup`
 private abbrev miniApi : ApiSpec PUnit PUnit :=
   ("ping" :> Get String) :<|> ("fail" :> Get String)
 
@@ -252,29 +150,12 @@ example (srv : Handler Id miniApi.toPFunctor) (req : miniApi.toPFunctor.A) :
   httpClient_apply_httpServer miniApi miniApi_lawful miniApi_wf srv req
 
 private def miniSrv : Handler Id (HttpWire HttpBody) :=
-  (httpServer miniApi).apply ⟨fun
-    | .inl _ => "pong"
-    | .inr _ => "should-not-fail"⟩
-
-#guard
-  let r := miniSrv ⟨.get, ["ping"], [], [], .empty, none⟩
-  r.status.toCode == 200 && r.body == .json (.str "pong")
-#guard (miniSrv ⟨.get, ["missing"], [], [], .empty, none⟩).status.toCode == 404
-#guard
-  let r := miniSrv ⟨.post, ["ping"], [], [], .empty, none⟩
-  r.status.toCode == 405 && lookupHeader r.headers "allow" == some "GET"
+  (httpServer miniApi).apply ⟨fun | .inl _ => "pong" | .inr _ => "should-not-fail"⟩
 
 private def miniExceptSrv : Handler Id (HttpWire HttpBody) :=
   (httpServerExcept miniApi).apply ⟨fun
     | .inl _ => .ok "ok-pong"
     | .inr _ => .error (HttpError.forbidden "denied")⟩
-
-#guard
-  let r := miniExceptSrv ⟨.get, ["ping"], [], [], .empty, none⟩
-  r.status.toCode == 200 && r.body == .json (.str "ok-pong")
-#guard (miniExceptSrv ⟨.get, ["fail"], [], [], .empty, none⟩).status.toCode == 403
-#guard (miniExceptSrv ⟨.get, ["missing"], [], [], .empty, none⟩).status.toCode == 404
-#guard (miniExceptSrv ⟨.post, ["ping"], [], [], .empty, none⟩).status.toCode == 405
 
 private structure TrieGroup where
   ping : Endpoint := "ping" :> Get String
@@ -297,9 +178,100 @@ private def trieGroupSrv : Handler Id (HttpWire HttpBody) :=
 private def trieGroupExceptSrv : Handler Id (HttpWire HttpBody) :=
   ApiGroup.toHttpServerExcept trieGroupExceptHandlers
 
-#guard (trieGroupSrv ⟨.get, ["ping"], [], [], .empty, none⟩).body == .json (.str "pong")
-#guard (trieGroupSrv ⟨.post, ["echo"], [], [], .json (.str "hi"), none⟩).body == .json (.str "hi")
-#guard (trieGroupExceptSrv ⟨.get, ["ping"], [], [], .empty, none⟩).status.toCode == 200
-#guard (trieGroupExceptSrv ⟨.post, ["echo"], [], [], .json (.str "hi"), none⟩).status.toCode == 400
+private def richReqs : List (HttpRequest HttpBody) :=
+  [ ⟨.get, ["health"], [], [], .empty, none⟩
+  , ⟨.get, ["version"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "users"], [], [], .empty, none⟩
+  , ⟨.post, ["api", "v1", "users"], [], [], .json (.str "alice"), none⟩
+  , ⟨.get, ["api", "v2", "users"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v2", "status"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "users", "42"], [], [], .empty, none⟩
+  , ⟨.put, ["api", "v1", "users", "42"], [], [], .json (.str "bob"), none⟩
+  , ⟨.delete, ["api", "v1", "users", "42"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "users", "42", "profile"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "users", "42", "roles"], [("active", some "true")], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "items"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "items", "7"], [], [], .empty, none⟩
+  , ⟨.post, ["api", "v1", "items", "7", "archive"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "files"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "files", "a", "b", "c.txt"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "users", "not-a-nat"], [], [], .empty, none⟩
+  , ⟨.put, ["api", "v1", "users", "not-a-nat"], [], [], .json (.str "bob"), none⟩
+  , ⟨.delete, ["api", "v1", "users", "not-a-nat"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "search"], [], [], .empty, none⟩
+  , ⟨.post, ["api", "v1", "users"], [], [], .empty, none⟩
+  , ⟨.get, [], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v3", "users"], [], [], .empty, none⟩
+  , ⟨.get, ["api", "v1", "users", "1", "unknown"], [], [], .empty, none⟩
+  , ⟨.patch, ["api", "v1", "users", "42"], [], [], .empty, none⟩
+  , ⟨.delete, ["health"], [], [], .empty, none⟩
+  , ⟨.post, ["api", "v1", "items"], [], [], .empty, none⟩ ]
+
+private def richAndOverlapSpec : Spec :=
+  describe "Rich and overlapping tries" do
+    it "matches linear routing across all 16 richApi routes and errors" do
+      shouldBe richApi.endpoints.length 16
+      for req in richReqs do
+        expect (checkParity richApi richTrie PUnit.unit req)
+      expect (match richTrie.matchRequestAt PUnit.unit
+          ⟨.patch, ["api", "v1", "users", "42"], [], [], .empty, none⟩ with
+        | .methodNotAllowed ms =>
+          ms.contains .get && ms.contains .put && ms.contains .delete && ms.length == 3
+        | _ => false)
+      expect (match richTrie.matchRequestAt PUnit.unit
+          ⟨.put, ["api", "v1", "users", "oops"], [], [], .json (.str "bob"), none⟩ with
+        | .badRequest _ => true | _ => false)
+    it "matches linear routing on overlaps, ignores non-terminal catch-all, dedups Allow" do
+      let overlapReqs : List (HttpRequest HttpBody) :=
+        [ ⟨.get, [], [], [], .empty, none⟩, ⟨.post, [], [], [], .empty, none⟩
+        , ⟨.get, ["root"], [], [], .empty, none⟩, ⟨.get, ["other"], [], [], .empty, none⟩
+        , ⟨.post, ["root"], [], [], .empty, none⟩, ⟨.get, ["a", "a"], [], [], .empty, none⟩
+        , ⟨.patch, ["a", "a"], [], [], .empty, none⟩ ]
+      for req in overlapReqs do
+        expect (checkParity overlapApi overlapTrie PUnit.unit req)
+      expect (match nonTerminalEp.matchRequestAt ⟨.get, ["x", "tail"], [], [], .empty, none⟩ with
+        | .notFound => true | _ => false)
+      expect (match (RouteTrie.compile (.ep nonTerminalEp)).matchRequestAt PUnit.unit
+          ⟨.get, ["x", "tail"], [], [], .empty, none⟩ with
+        | .notFound => true | _ => false)
+      expect (match (overlapTrie.matchRequestAt PUnit.unit
+          ⟨.delete, ["root"], [], [], .empty, none⟩).toExcept with
+        | .error (.methodNotAllowed ms) => ms == [.get] | _ => false)
+
+private def statefulAndServerSpec : Spec :=
+  describe "Stateful trie and compiled HTTP servers" do
+    it "matches linear routing across DoorState transitions" do
+      let cases : List (DoorState × HttpRequest HttpBody) :=
+        [ (.locked, ⟨.post, ["door", "unlock"], [], [], .empty, none⟩)
+        , (.locked, ⟨.get, ["door", "peek"], [], [], .empty, none⟩)
+        , (.locked, ⟨.get, ["door", "unlock"], [], [], .empty, none⟩)
+        , (.open, ⟨.get, ["door", "peek"], [], [], .empty, none⟩)
+        , (.open, ⟨.post, ["door", "unlock"], [], [], .empty, none⟩)
+        , (.open, ⟨.delete, ["door", "peek"], [], [], .empty, none⟩) ]
+      for (st, req) in cases do
+        expect (checkParity doorApi doorTrie st req)
+    it "dispatches httpServer, httpServerExcept, and ApiGroup servers" do
+      let rPing := miniSrv ⟨.get, ["ping"], [], [], .empty, none⟩
+      expect (rPing.status.toCode == 200 && rPing.body == .json (.str "pong"))
+      shouldBe (miniSrv ⟨.get, ["missing"], [], [], .empty, none⟩).status.toCode 404
+      let r405 := miniSrv ⟨.post, ["ping"], [], [], .empty, none⟩
+      expect (r405.status.toCode == 405 && lookupHeader r405.headers "allow" == some "GET")
+      let rePing := miniExceptSrv ⟨.get, ["ping"], [], [], .empty, none⟩
+      expect (rePing.status.toCode == 200 && rePing.body == .json (.str "ok-pong"))
+      shouldBe (miniExceptSrv ⟨.get, ["fail"], [], [], .empty, none⟩).status.toCode 403
+      shouldBe (miniExceptSrv ⟨.get, ["missing"], [], [], .empty, none⟩).status.toCode 404
+      shouldBe (miniExceptSrv ⟨.post, ["ping"], [], [], .empty, none⟩).status.toCode 405
+      shouldBe (trieGroupSrv ⟨.get, ["ping"], [], [], .empty, none⟩).body (.json (.str "pong"))
+      shouldBe (trieGroupSrv ⟨.post, ["echo"], [], [], .json (.str "hi"), none⟩).body
+        (.json (.str "hi"))
+      shouldBe (trieGroupExceptSrv ⟨.get, ["ping"], [], [], .empty, none⟩).status.toCode 200
+      shouldBe (trieGroupExceptSrv ⟨.post, ["echo"], [], [], .json (.str "hi"), none⟩).status.toCode
+        400
+
+/-- `LSpec` suite for `PolyFunServer.Api.TrieRouter`. -/
+def spec : Spec :=
+  describe "TrieRouter" do
+    richAndOverlapSpec
+    statefulAndServerSpec
 
 end PolyFunServer.ApiTest.TrieRouter

@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Core
 
 /-!
@@ -12,9 +13,7 @@ Exercises `Protocol.ofPFunctor`, `Protocol.call` with `PolyFun`'s deterministic
 
 namespace PolyFunServer.CoreTest.Core.StatelessEcho
 
-open PolyFunServer.Core
-
-set_option linter.hashCommand false
+open LSpec PolyFunServer.Core
 
 /-- Operations of a minimal in-memory key-value effect. -/
 inductive KvOp : Type where
@@ -96,26 +95,9 @@ def putThenGetIndexed : ClientIndexed KvProtocol () () (Option String) := do
     IPFunctor.FreeM₂.pure
   pure res
 
-#guard Id.run ((runSessionVal (kvServer kvHandler) putThenGet).run {})
-  == (some "hello", { kv := [("greeting", "hello")], logs := [] })
-
-#guard Id.run ((runSessionIndexed (kvServer kvHandler) putThenGetIndexed).run {})
-  == (some "hi", { kv := [("greeting", "hi")], logs := [] })
-
--- Verify `PFunctor.Handler.sum` dispatches both `KvEffect` and `LogEffect`.
-#guard Id.run ((runSessionVal (loggingKvServer appHandler) putThenGet).run {})
-  == (some "hello",
-      { kv := [("greeting", "hello")]
-        logs := ["get:greeting", "put:greeting=hello"] })
-
--- Verify handlers lift cleanly into `ReaderT`.
+/-- Verify handlers lift cleanly into `ReaderT`. -/
 def readerAppHandler : PFunctor.Handler (ReaderT String (StateM MemState)) AppEffect :=
   ⟨fun op ↦ liftM (appHandler op)⟩
-
-#guard Id.run (((runSessionVal (loggingKvServer readerAppHandler) putThenGet).run "ctx").run {})
-  == (some "hello",
-      { kv := [("greeting", "hello")]
-        logs := ["get:greeting", "put:greeting=hello"] })
 
 /-- Same server instantiated at `PFunctor.FreeM AppEffect`. -/
 def freeProgram : PFunctor.FreeM AppEffect (Option String) :=
@@ -125,10 +107,26 @@ def freeProgram : PFunctor.FreeM AppEffect (Option String) :=
 def freeResult : Option String × MemState :=
   Id.run ((PFunctor.FreeM.liftM (m := StateM MemState) appHandler freeProgram).run {})
 
-#guard freeResult
-  == (some "hello",
-      { kv := [("greeting", "hello")]
-        logs := ["get:greeting", "put:greeting=hello"] })
+/-- `LSpec` suite for `StatelessEcho`. -/
+def spec : Spec :=
+  describe "StatelessEcho" do
+    it "runs deterministic and indexed KV sessions" do
+      shouldBe (Id.run ((runSessionVal (kvServer kvHandler) putThenGet).run {}))
+        (some "hello", { kv := [("greeting", "hello")], logs := [] })
+      shouldBe (Id.run ((runSessionIndexed (kvServer kvHandler) putThenGetIndexed).run {}))
+        (some "hi", { kv := [("greeting", "hi")], logs := [] })
+    it "dispatches summed effects, ReaderT lifting, and FreeM interpretation" do
+      let expected : Option String × MemState :=
+        (some "hello", { kv := [("greeting", "hello")]
+                         logs := ["get:greeting", "put:greeting=hello"] })
+      shouldBe (Id.run ((runSessionVal (loggingKvServer appHandler) putThenGet).run {})) expected
+      shouldBe
+        (Id.run (((runSessionVal (loggingKvServer readerAppHandler) putThenGet).run "ctx").run {}))
+        expected
+      shouldBe freeResult expected
+    it "assigns borrow to get and spawn to put" do
+      shouldBe (KvProtocol.usage () (.get "k")) .borrow
+      shouldBe (KvProtocol.usage () (.put "k" "v")) .spawn
 
 /-- Verify `runSession_eq_liftM_toSigmaFreeM` applies to `putThenGet`. -/
 theorem putThenGet_eq_sigma :
@@ -143,9 +141,5 @@ theorem putThenGet_val_eq_sigma :
       (IPFunctor.FreeM.toSigmaFreeM KvProtocol.toIPFunctor putThenGet).liftM
         (kvServer kvHandler) :=
   runSessionVal_eq_liftM_toSigmaFreeM _ _
-
--- Verify `get` uses `.borrow` and `put` uses `.spawn`.
-#guard KvProtocol.usage () (.get "k") == .borrow
-#guard KvProtocol.usage () (.put "k" "v") == .spawn
 
 end PolyFunServer.CoreTest.Core.StatelessEcho

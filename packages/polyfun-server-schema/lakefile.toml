@@ -2,7 +2,7 @@ name = "polyfun-server-schema"
 defaultTargets = ["PolyFunServer.Schema"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
-testDriver = "PolyFunServer.SchemaTest"
+testDriver = "schema_test"
 lintDriver = "batteries/runLinter"
 lintDriverArgs = ["PolyFunServer.Schema"]
 
@@ -19,6 +19,16 @@ name = "batteries"
 git = "https://github.com/leanprover-community/batteries"
 rev = "18769424d1fbdc9c879be31a1c59d2f3aa5622b1"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
+[[require]]
+name = "plausible"
+git = "https://github.com/leanprover-community/plausible"
+rev = "a8bf4891aaf66ddc65658bd750547a9bf92d24e9"
+
 [[lean_lib]]
 name = "PolyFunServer.Schema"
 roots = ["PolyFunServer.Schema"]
@@ -28,3 +38,7 @@ globs = ["PolyFunServer.Schema", "PolyFunServer.Schema.+"]
 name = "PolyFunServer.SchemaTest"
 roots = ["PolyFunServer.SchemaTest"]
 globs = ["PolyFunServer.SchemaTest.+"]
+
+[[lean_exe]]
+name = "schema_test"
+root = "PolyFunServer.SchemaTest.Main"

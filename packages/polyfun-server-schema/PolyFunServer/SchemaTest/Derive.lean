@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Schema
 
 /-!
@@ -11,11 +12,12 @@ Verifies automatic `HasSchema` and kernel-verified `LawfulHasSchema` derivation 
 * Custom `def` type aliases with custom `HasSchema` instances (ensuring aliases are not unfolded).
 * Cross-namespace `deriving instance` under namespace shadowing.
 * Canonical JSON encoding with real field names and constructor tag names, plus round-tripping.
+* Negative `#guard_msgs` diagnostics for unsupported recursive, indexed, `Prop`, and `Type 1` types.
 -/
 
 namespace PolyFunServer.SchemaTest.Derive
 
-open PolyFunServer.Schema
+open LSpec PolyFunServer.Schema
 
 structure EmptyRec where
   deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
@@ -109,7 +111,6 @@ inductive ResultPair (α β : Type) where
   | both (a : α) (b : β)
   deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
--- Cross-namespace `deriving instance` under shadowing.
 namespace OrigNS
 structure RemoteRec where
   code : Nat
@@ -124,6 +125,24 @@ end OrigNS
 deriving instance HasSchema, LawfulHasSchema for
   _root_.PolyFunServer.SchemaTest.Derive.OrigNS.RemoteRec
 end ShadowNS
+
+/-- Sample record testing bundled `deriving Wire`. -/
+structure WireRec where
+  /-- Item name. -/
+  name : String
+  /-- Item count. -/
+  count : Nat
+  deriving DecidableEq, Repr, Wire
+
+/-- Sample inductive with an unused phantom type parameter testing `deriving Wire`. -/
+inductive PhantomSum (α : Type) where
+  /-- Empty variant. -/
+  | empty
+  /-- Numeric tag variant. -/
+  | tag (n : Nat)
+  /-- Paired variant. -/
+  | pair (a : Nat) (b : String)
+  deriving DecidableEq, Wire
 
 -- Verify all `LawfulHasSchema` instances synthesize automatically.
 example : LawfulHasSchema EmptyRec := inferInstance
@@ -144,98 +163,6 @@ example : LawfulHasSchema ProtoState := inferInstance
 example : LawfulHasSchema ImplicitCtor := inferInstance
 example : LawfulHasSchema (ResultPair String Nat) := inferInstance
 example : LawfulHasSchema OrigNS.RemoteRec := inferInstance
-
-private def isOkEq {ε α : Type} [BEq α] (r : Except ε α) (expected : α) : Bool :=
-  match r with
-  | .ok v => v == expected
-  | .error _ => false
-
--- Verify custom `def` alias `HasSchema` instance is preserved (rejects non-email!).
-#guard
-  match HasSchema.decodeJson (α := AccountRec) (HasSchema.encodeJson (α := AccountRec) ⟨"not-an-email"⟩) with
-  | .error _ => true
-  | .ok _ => false
-
-#guard
-  match HasSchema.decodeJson (α := AccountRec) (HasSchema.encodeJson (α := AccountRec) ⟨"a@b.com"⟩) with
-  | .ok acc =>
-    let s : String := acc.email
-    s == "a@b.com"
-  | .error _ => false
-
--- Verify JSON round-trip AND human-readable field/tag names.
-#guard
-  let u : UserRec := ⟨"alice", 30, some "ali"⟩
-  let j := HasSchema.encodeJson u
-  isOkEq (j.getObjValAs? String "username") "alice" &&
-  isOkEq (j.getObjValAs? Nat "age") 30 &&
-  isOkEq (HasSchema.decodeJson (α := UserRec) j) u
-
-#guard
-  let n : NestedRec := ⟨⟨"bob", 25, none⟩, ⟨7⟩⟩
-  isOkEq (HasSchema.decodeJson (α := NestedRec) (HasSchema.encodeJson n)) n
-
-#guard
-  let e : ExtendedRec := { id := 5, extra := "hi" }
-  isOkEq (HasSchema.decodeJson (α := ExtendedRec) (HasSchema.encodeJson e)) e
-
-#guard
-  let nb : NatBoxExt := { item := 12, label := "ext", flag := true }
-  isOkEq (HasSchema.decodeJson (α := NatBoxExt) (HasSchema.encodeJson nb)) nb
-
-#guard
-  let bs : BoundedSlot 4 := ⟨⟨2, by decide⟩⟩
-  isOkEq (HasSchema.decodeJson (α := BoundedSlot 4) (HasSchema.encodeJson bs)) bs
-
-#guard
-  let ic1 : ImplicitCtor := @ImplicitCtor.one 7
-  let ic2 : ImplicitCtor := @ImplicitCtor.two 9 "ok"
-  isOkEq (HasSchema.decodeJson (α := ImplicitCtor) (HasSchema.encodeJson ic1)) ic1 &&
-  isOkEq (HasSchema.decodeJson (α := ImplicitCtor) (HasSchema.encodeJson ic2)) ic2
-
-#guard
-  let r : OrigNS.RemoteRec := ⟨42⟩
-  isOkEq (HasSchema.decodeJson (α := OrigNS.RemoteRec) (HasSchema.encodeJson r)) r
-
-#guard
-  let b : Box (Option Nat) := ⟨some 42, "answer"⟩
-  isOkEq (HasSchema.decodeJson (α := Box (Option Nat)) (HasSchema.encodeJson b)) b
-
-#guard
-  let states : List ProtoState :=
-    [.unauth, .mfaPending "alice" 3, .active "bob", .anon "x" true, .collide 1 "a", .closed]
-  states.all fun s ↦
-    isOkEq (HasSchema.decodeJson (α := ProtoState) (HasSchema.encodeJson s)) s
-
-#guard
-  isOkEq ((HasSchema.encodeJson (ProtoState.mfaPending "alice" 3)).getObjValAs? String "tag")
-    "mfaPending"
-
-#guard
-  let vals : List (ResultPair String Nat) := [.left "hi", .right 7, .both "ok" 9]
-  vals.all fun v ↦
-    isOkEq (HasSchema.decodeJson (α := ResultPair String Nat) (HasSchema.encodeJson v)) v
-
-#guard
-  isOkEq (HasSchema.decodeJson (α := EmptyRec) (HasSchema.encodeJson ({} : EmptyRec)))
-    ({} : EmptyRec) &&
-  isOkEq (HasSchema.decodeJson (α := SingleRec) (HasSchema.encodeJson (SingleRec.mk 99)))
-    (SingleRec.mk 99) &&
-  isOkEq (HasSchema.decodeJson (α := Color) (HasSchema.encodeJson Color.green)) Color.green
-
-/-! ## `deriving Wire`, phantom type parameters, and validated string primitives -/
-
-structure WireRec where
-  name : String
-  count : Nat
-  deriving DecidableEq, Repr, Wire
-
-inductive PhantomSum (α : Type) where
-  | empty
-  | tag (n : Nat)
-  | pair (a : Nat) (b : String)
-  deriving DecidableEq, Wire
-
 example : LawfulHasSchema WireRec := inferInstance
 example : LawfulHasSchema (PhantomSum String) := inferInstance
 example : LawfulHasAtom NonEmptyString := inferInstance
@@ -245,18 +172,112 @@ example : LawfulHasSchema NonEmptyString := inferInstance
 example : LawfulHasSchema (BoundedString 1 8) := inferInstance
 example : LawfulHasSchema NoNulString := inferInstance
 
-#guard
-  let vals : List (PhantomSum String) := [.empty, .tag 7, .pair 3 "ok"]
-  vals.all fun v ↦
-    isOkEq (HasSchema.decodeJson (α := PhantomSum String) (HasSchema.encodeJson v)) v
+private def isOkEq {ε α : Type} [BEq α] (r : Except ε α) (expected : α) : Bool :=
+  match r with
+  | .ok v => v == expected
+  | .error _ => false
 
-#guard (HasAtom.decodeText (α := NonEmptyString) "").toOption.isNone
-#guard (HasAtom.decodeText (α := NonEmptyString) "ok").toOption.map Subtype.val == some "ok"
-#guard (HasAtom.decodeText (α := BoundedString 1 8) "").toOption.isNone
-#guard (HasAtom.decodeText (α := BoundedString 1 8) "123456789").toOption.isNone
-#guard
-  (HasAtom.decodeText (α := BoundedString 1 8) "hello").toOption.map Subtype.val == some "hello"
-#guard (HasAtom.decodeText (α := NoNulString) "a\x00b").toOption.isNone
-#guard (HasAtom.decodeText (α := NoNulString) "ab").toOption.map Subtype.val == some "ab"
+private def structRoundTripSpec : Spec :=
+  describe "Structures and custom aliases" do
+    it "preserves custom def alias HasSchema instances" do
+      let badJ := HasSchema.encodeJson (α := AccountRec) ⟨"not-an-email"⟩
+      expect (HasSchema.decodeJson (α := AccountRec) badJ matches .error _)
+      let okJ := HasSchema.encodeJson (α := AccountRec) ⟨"a@b.com"⟩
+      expect (match HasSchema.decodeJson (α := AccountRec) okJ with
+        | .ok acc =>
+          let s : String := acc.email
+          s == "a@b.com"
+        | .error _ => false)
+    it "round-trips derived structs with real field names" do
+      let u : UserRec := ⟨"alice", 30, some "ali"⟩
+      let j := HasSchema.encodeJson u
+      expect (isOkEq (j.getObjValAs? String "username") "alice")
+      expect (isOkEq (j.getObjValAs? Nat "age") 30)
+      expect (isOkEq (HasSchema.decodeJson (α := UserRec) j) u)
+      let n : NestedRec := ⟨⟨"bob", 25, none⟩, ⟨7⟩⟩
+      expect (isOkEq (HasSchema.decodeJson (α := NestedRec) (HasSchema.encodeJson n)) n)
+      let e : ExtendedRec := { id := 5, extra := "hi" }
+      expect (isOkEq (HasSchema.decodeJson (α := ExtendedRec) (HasSchema.encodeJson e)) e)
+      let nb : NatBoxExt := { item := 12, label := "ext", flag := true }
+      expect (isOkEq (HasSchema.decodeJson (α := NatBoxExt) (HasSchema.encodeJson nb)) nb)
+      let bs : BoundedSlot 4 := ⟨⟨2, by decide⟩⟩
+      expect (isOkEq (HasSchema.decodeJson (α := BoundedSlot 4) (HasSchema.encodeJson bs)) bs)
+      let r : OrigNS.RemoteRec := ⟨42⟩
+      expect (isOkEq (HasSchema.decodeJson (α := OrigNS.RemoteRec) (HasSchema.encodeJson r)) r)
+      let b : Box (Option Nat) := ⟨some 42, "answer"⟩
+      expect (isOkEq (HasSchema.decodeJson (α := Box (Option Nat)) (HasSchema.encodeJson b)) b)
+      expect (isOkEq (HasSchema.decodeJson (α := EmptyRec) (HasSchema.encodeJson ({} : EmptyRec)))
+        ({} : EmptyRec))
+      expect (isOkEq
+        (HasSchema.decodeJson (α := SingleRec) (HasSchema.encodeJson (SingleRec.mk 99)))
+        (SingleRec.mk 99))
+
+private def sumAndPrimitivesSpec : Spec :=
+  describe "Inductives and validated string primitives" do
+    it "round-trips derived enums, sums, implicit ctors, and phantom params" do
+      expect (isOkEq (HasSchema.decodeJson (α := Color) (HasSchema.encodeJson Color.green)) .green)
+      let ic1 : ImplicitCtor := @ImplicitCtor.one 7
+      let ic2 : ImplicitCtor := @ImplicitCtor.two 9 "ok"
+      expect (isOkEq (HasSchema.decodeJson (α := ImplicitCtor) (HasSchema.encodeJson ic1)) ic1)
+      expect (isOkEq (HasSchema.decodeJson (α := ImplicitCtor) (HasSchema.encodeJson ic2)) ic2)
+      let states : List ProtoState :=
+        [.unauth, .mfaPending "alice" 3, .active "bob", .anon "x" true, .collide 1 "a", .closed]
+      for s in states do
+        expect (isOkEq (HasSchema.decodeJson (α := ProtoState) (HasSchema.encodeJson s)) s)
+      let pJ := HasSchema.encodeJson (ProtoState.mfaPending "alice" 3)
+      expect (isOkEq (pJ.getObjValAs? String "tag") "mfaPending")
+      for v in ([.left "hi", .right 7, .both "ok" 9] : List (ResultPair String Nat)) do
+        expect (isOkEq (HasSchema.decodeJson (α := ResultPair String Nat)
+          (HasSchema.encodeJson v)) v)
+      for v in ([.empty, .tag 7, .pair 3 "ok"] : List (PhantomSum String)) do
+        expect (isOkEq (HasSchema.decodeJson (α := PhantomSum String) (HasSchema.encodeJson v)) v)
+    it "validates NonEmptyString, BoundedString, and NoNulString" do
+      expect (HasAtom.decodeText (α := NonEmptyString) "").toOption.isNone
+      expect ((HasAtom.decodeText (α := NonEmptyString) "ok").toOption.map Subtype.val == some "ok")
+      expect (HasAtom.decodeText (α := BoundedString 1 8) "").toOption.isNone
+      expect (HasAtom.decodeText (α := BoundedString 1 8) "123456789").toOption.isNone
+      expect ((HasAtom.decodeText (α := BoundedString 1 8) "hello").toOption.map Subtype.val ==
+        some "hello")
+      expect (HasAtom.decodeText (α := NoNulString) "a\x00b").toOption.isNone
+      expect ((HasAtom.decodeText (α := NoNulString) "ab").toOption.map Subtype.val == some "ab")
+
+/-- `LSpec` suite for `Schema/Derive`. -/
+def spec : Spec :=
+  describe "Derive" do
+    structRoundTripSpec
+    sumAndPrimitivesSpec
+
+/-! ## Negative `#guard_msgs` derive diagnostics -/
+
+/-- error: cannot derive HasSchema for recursive/nested inductive -/
+#guard_msgs (substring := true) in
+inductive BadRec where
+  | nil
+  | cons (next : BadRec)
+  deriving HasSchema
+
+/-- error: cannot derive HasSchema for indexed inductive -/
+#guard_msgs (substring := true) in
+inductive BadIdx : Nat → Type where
+  | zero : BadIdx 0
+  deriving HasSchema
+
+/--
+error: cannot derive HasSchema for `PolyFunServer.SchemaTest.Derive.BadPropField`:
+expected a `Type 0` type
+-/
+#guard_msgs (whitespace := normalized) in
+structure BadPropField where
+  proof : True
+  deriving HasSchema
+
+/--
+error: cannot derive HasSchema for `PolyFunServer.SchemaTest.Derive.BadType1Field`:
+expected a `Type 0` type
+-/
+#guard_msgs (whitespace := normalized) in
+structure BadType1Field where
+  ty : Type
+  deriving HasSchema
 
 end PolyFunServer.SchemaTest.Derive

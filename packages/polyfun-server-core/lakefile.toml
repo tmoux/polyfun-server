@@ -2,7 +2,7 @@ name = "polyfun-server-core"
 defaultTargets = ["PolyFunServer.Core"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
-testDriver = "PolyFunServer.CoreTest"
+testDriver = "core_test"
 lintDriver = "batteries/runLinter"
 lintDriverArgs = ["PolyFunServer.Core"]
 
@@ -19,6 +19,11 @@ name = "PolyFun"
 git = "https://github.com/Verified-zkEVM/PolyFun"
 rev = "82cc20d97ede5b8b38d4eaf36a9ce34614d511b1"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
 [[lean_lib]]
 name = "PolyFunServer.Core"
 roots = ["PolyFunServer.Core"]
@@ -28,3 +33,7 @@ globs = ["PolyFunServer.Core", "PolyFunServer.Core.+"]
 name = "PolyFunServer.CoreTest"
 roots = ["PolyFunServer.CoreTest"]
 globs = ["PolyFunServer.CoreTest.+"]
+
+[[lean_exe]]
+name = "core_test"
+root = "PolyFunServer.CoreTest.Main"

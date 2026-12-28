@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Core
 import PolyFun.PFunctor.Handler.CacheMeter
 
@@ -11,9 +12,7 @@ Exercises `Middleware.apply`, `Middleware.andThen`, `Middleware.sumMap`, `Middle
 
 namespace PolyFunServer.CoreTest.Core.MiddlewareBasics
 
-open PolyFunServer.Core PFunctor
-
-set_option linter.hashCommand false
+open LSpec PolyFunServer.Core PFunctor
 
 /-- A one-endpoint API: send a number, get a number back. -/
 abbrev NumApi : PFunctor.{0, 0} := ⟨Nat, fun _ ↦ Nat⟩
@@ -42,41 +41,21 @@ def twice : Middleware NumApi NumApi :=
 def bracket : Middleware NameApi NameApi :=
   ⟨fun s ↦ FreeM.lift (P := NameApi) s!"[{s}]"⟩
 
-#guard (Id.run ((bump.apply double).toFun 3) : Nat) == 9
-#guard (Id.run (((bump.andThen twice).apply double).toFun 3) : Nat) == 17
-#guard (Id.run (((twice.andThen bump).apply double).toFun 3) : Nat) == 18
-
 /-- `onLeft` applies `bump` to the numeric endpoint only. -/
 def mixed : Handler Id (NumApi + NameApi : PFunctor.{0, 0}) :=
   (Middleware.onLeft bump).apply (Handler.sum double shout)
-
-#guard (Id.run (mixed.toFun (Sum.inl 3)) : Nat) == 9
-#guard (Id.run (mixed.toFun (Sum.inr "hi")) : String) == "hi!"
 
 /-- `onRight` applies `bracket` to the string endpoint only. -/
 def mixedRight : Handler Id (NumApi + NameApi : PFunctor.{0, 0}) :=
   (Middleware.onRight bracket).apply (Handler.sum double shout)
 
-#guard (Id.run (mixedRight.toFun (Sum.inl 3)) : Nat) == 6
-#guard (Id.run (mixedRight.toFun (Sum.inr "hi")) : String) == "[hi]!"
-
 /-- `sumMap` applies independent middleware to both summands. -/
 def mixedBoth : Handler Id (NumApi + NameApi : PFunctor.{0, 0}) :=
   (Middleware.sumMap bump bracket).apply (Handler.sum double shout)
 
-#guard (Id.run (mixedBoth.toFun (Sum.inl 3)) : Nat) == 9
-#guard (Id.run (mixedBoth.toFun (Sum.inr "hi")) : String) == "[hi]!"
-
 /-- `WithCtx.curryEquiv` and `WithCtx.provide` compose directly with handlers. -/
 def ctxSrv : Handler Id (WithCtx Nat NumApi) :=
   (WithCtx.curryEquiv Nat NumApi).symm fun c ↦ ⟨fun n ↦ pure (c + n)⟩
-
-#guard (Id.run ((ctxSrv.comapLens (WithCtx.provide NumApi 10)).toFun 4) : Nat) == 14
-
-/-- `toMiddleware` on a lens substitution matches `Handler.ofLens`. -/
-example {P Q : IPFunctor.Endo.{0, 0, 0} Nat} (l : IPFunctor.Lens P Q) :
-    CommandSubstitution.toMiddleware l.toSubstitution = Handler.ofLens (lensSigmaLens l) :=
-  CommandSubstitution.toMiddleware_toSubstitution l
 
 /-- A server in `StateM Nat` that counts how many times it is called. -/
 def countingDouble : Handler (StateM Nat) NumApi :=
@@ -92,13 +71,33 @@ def askThrice : FreeM NumApi Nat := do
 /-- Memoizing handler linked in front of the counting server. -/
 def cached := (Handler.cache (P := NumApi)).link countingDouble
 
--- Through the cache the answer is unchanged but the server is called only once.
-#guard
-  let (answer, _cache, calls) := ((askThrice.liftM cached).run ([], 0)).run
-  answer = 30 ∧ calls = 1
-#guard
-  let (answer, calls) := ((askThrice.liftM countingDouble).run 0).run
-  answer = 30 ∧ calls = 3
+/-- `LSpec` suite for `MiddlewareBasics`. -/
+def spec : Spec :=
+  describe "MiddlewareBasics" do
+    it "composes middleware via andThen" do
+      shouldBe (Id.run ((bump.apply double).toFun 3) : Nat) 9
+      shouldBe (Id.run (((bump.andThen twice).apply double).toFun 3) : Nat) 17
+      shouldBe (Id.run (((twice.andThen bump).apply double).toFun 3) : Nat) 18
+    it "applies onLeft, onRight, sumMap, and WithCtx.provide" do
+      shouldBe (Id.run (mixed.toFun (Sum.inl 3)) : Nat) 9
+      shouldBe (Id.run (mixed.toFun (Sum.inr "hi")) : String) "hi!"
+      shouldBe (Id.run (mixedRight.toFun (Sum.inl 3)) : Nat) 6
+      shouldBe (Id.run (mixedRight.toFun (Sum.inr "hi")) : String) "[hi]!"
+      shouldBe (Id.run (mixedBoth.toFun (Sum.inl 3)) : Nat) 9
+      shouldBe (Id.run (mixedBoth.toFun (Sum.inr "hi")) : String) "[hi]!"
+      shouldBe (Id.run ((ctxSrv.comapLens (WithCtx.provide NumApi 10)).toFun 4) : Nat) 14
+    it "memoizes repeated calls via Handler.cache" do
+      let (answerC, _cache, callsC) := ((askThrice.liftM cached).run ([], 0)).run
+      shouldBe answerC 30
+      shouldBe callsC 1
+      let (answer, calls) := ((askThrice.liftM countingDouble).run 0).run
+      shouldBe answer 30
+      shouldBe calls 3
+
+/-- `toMiddleware` on a lens substitution matches `Handler.ofLens`. -/
+example {P Q : IPFunctor.Endo.{0, 0, 0} Nat} (l : IPFunctor.Lens P Q) :
+    CommandSubstitution.toMiddleware l.toSubstitution = Handler.ofLens (lensSigmaLens l) :=
+  CommandSubstitution.toMiddleware_toSubstitution l
 
 /-- `Protocol.withError` lets an error leave the state unchanged. -/
 example (P : Protocol.{0, 0, 0} Nat) (s : Nat) (r : P.Req s) :

@@ -2,7 +2,7 @@ name = "polyfun-server-seal"
 defaultTargets = ["PolyFunServer.Seal"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
-testDriver = "PolyFunServer.SealTest"
+testDriver = "seal_test"
 lintDriver = "batteries/runLinter"
 lintDriverArgs = ["PolyFunServer.Seal"]
 
@@ -18,6 +18,16 @@ weak.linter.style.longFile = 1500
 name = "polyfun-server-schema"
 path = "../polyfun-server-schema"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
+[[require]]
+name = "plausible"
+git = "https://github.com/leanprover-community/plausible"
+rev = "a8bf4891aaf66ddc65658bd750547a9bf92d24e9"
+
 [[lean_lib]]
 name = "PolyFunServer.Seal"
 roots = ["PolyFunServer.Seal"]
@@ -27,3 +37,7 @@ globs = ["PolyFunServer.Seal", "PolyFunServer.Seal.+"]
 name = "PolyFunServer.SealTest"
 roots = ["PolyFunServer.SealTest"]
 globs = ["PolyFunServer.SealTest.+"]
+
+[[lean_exe]]
+name = "seal_test"
+root = "PolyFunServer.SealTest.Main"

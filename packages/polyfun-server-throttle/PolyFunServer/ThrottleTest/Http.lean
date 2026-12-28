@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Throttle.Http
 
 /-!
@@ -11,9 +12,7 @@ and `mkConcurrentFixedWindow`.
 
 namespace PolyFunServer.ThrottleTest.Http
 
-open PFunctor PolyFunServer.Core PolyFunServer.Api PolyFunServer.Throttle
-
-set_option linter.hashCommand false
+open LSpec PFunctor PolyFunServer.Core PolyFunServer.Api PolyFunServer.Throttle
 
 /-- Per-client-IP HTTP throttling config that exempts `/health` and charges cost `2` on
 `POST` requests and `1` otherwise. -/
@@ -52,72 +51,56 @@ def runReq (now : Nat) (req : HttpRequest HttpBody) (st : WindowState String Nat
   let ((resp, st'), calls') := ((throttledServer now req).run st).run calls
   (resp, st', calls')
 
--- 1. Exempted `/health` route bypasses rate limiting indefinitely and invokes the app.
-#guard
-  let req : HttpRequest HttpBody := ⟨.get, ["health"], [], [], .empty, some "1.2.3.4"⟩
-  let (r1, st1, c1) := runReq 5 req WindowState.empty 0
-  let (r2, st2, c2) := runReq 5 req st1 c1
-  let (r3, _, c3) := runReq 5 req st2 c2
-  r1.status.toCode == 200 && r2.status.toCode == 200 && r3.status.toCode == 200 && c3 == 3
+private def httpThrottleSpec : Spec :=
+  describe "HTTP throttling middleware" do
+    it "bypasses exempted /health requests" do
+      let req : HttpRequest HttpBody := ⟨.get, ["health"], [], [], .empty, some "1.2.3.4"⟩
+      let (r1, st1, c1) := runReq 5 req WindowState.empty 0
+      let (r2, st2, c2) := runReq 5 req st1 c1
+      let (r3, _, c3) := runReq 5 req st2 c2
+      expect (r1.status.toCode == 200 && r2.status.toCode == 200 &&
+        r3.status.toCode == 200 && c3 == 3)
+    it "enforces limit, returns 429 with Retry-After, isolates IPs, and resets" do
+      let ip1Get : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, some "1.2.3.4"⟩
+      let ip2Post : HttpRequest HttpBody := ⟨.post, ["api"], [], [], .empty, some "5.6.7.8"⟩
+      let (r1, st1, c1) := runReq 5 ip1Get WindowState.empty 0
+      let (r2, st2, c2) := runReq 6 ip1Get st1 c1
+      let (r3, st3, c3) := runReq 7 ip1Get st2 c2
+      let (r4, st4, c4) := runReq 7 ip2Post st3 c3
+      let (r5, st5, c5) := runReq 8 ip2Post st4 c4
+      let (r6, _, c6) := runReq 10 ip1Get st5 c5
+      let okBody := match r3.body with
+        | .json j =>
+          j.getObjValAs? String "code" == .ok "too_many_requests" &&
+          j.getObjValAs? String "message" == .ok "slow down"
+        | _ => false
+      expect (r1.status.toCode == 200 && c1 == 1 && r2.status.toCode == 200 && c2 == 2 &&
+        r3.status.toCode == 429 && c3 == 2 &&
+        lookupHeader r3.headers "retry-after" == some "3" && okBody &&
+        r4.status.toCode == 200 && c4 == 3 && r5.status.toCode == 429 && c5 == 3 &&
+        lookupHeader r5.headers "retry-after" == some "2" && r6.status.toCode == 200 && c6 == 4)
 
--- 2. Keyed requests succeed up to limit (2), deny with 429 + relative Retry-After + JSON body
---    WITHOUT invoking the app, isolate separate IPs, charge cost 2 on POST, and reset at t = 10.
-#guard
-  let ip1Get : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, some "1.2.3.4"⟩
-  let ip2Post : HttpRequest HttpBody := ⟨.post, ["api"], [], [], .empty, some "5.6.7.8"⟩
-  let (r1, st1, c1) := runReq 5 ip1Get WindowState.empty 0
-  let (r2, st2, c2) := runReq 6 ip1Get st1 c1
-  let (r3, st3, c3) := runReq 7 ip1Get st2 c2
-  -- Different IP with cost 2 succeeds once, then is denied without incrementing app calls.
-  let (r4, st4, c4) := runReq 7 ip2Post st3 c3
-  let (r5, st5, c5) := runReq 8 ip2Post st4 c4
-  -- Next window (t = 10) resets ip1's quota.
-  let (r6, _, c6) := runReq 10 ip1Get st5 c5
-  let okBody := match r3.body with
-    | .json j =>
-      j.getObjValAs? String "code" == .ok "too_many_requests" &&
-      j.getObjValAs? String "message" == .ok "slow down"
-    | _ => false
-  r1.status.toCode == 200 && c1 == 1 &&
-  r2.status.toCode == 200 && c2 == 2 &&
-  r3.status.toCode == 429 && c3 == 2 &&
-  lookupHeader r3.headers "retry-after" == some "3" &&
-  okBody &&
-  r4.status.toCode == 200 && c4 == 3 &&
-  r5.status.toCode == 429 && c5 == 3 &&
-  lookupHeader r5.headers "retry-after" == some "2" &&
-  r6.status.toCode == 200 && c6 == 4
-
--- 3. `delaySecondsFromMillis` computes ceiling delay-seconds and `extractClientIp` strips ports.
-#guard
-  delaySecondsFromMillis 1000 1000 == 0 &&
-  delaySecondsFromMillis 1000 1001 == 1 &&
-  delaySecondsFromMillis 1000 2000 == 1 &&
-  delaySecondsFromMillis 1000 2001 == 2 &&
-  extractClientIp (some "127.0.0.1:54321") == "127.0.0.1" &&
-  extractClientIp (some "127.0.0.1") == "127.0.0.1" &&
-  extractClientIp (some "[::1]:54321") == "::1" &&
-  extractClientIp (some "::1") == "::1" &&
-  extractClientIp none == "unknown" &&
-  extractClientIp (some "") == "unknown" &&
-  extractClientIp (some ":54321") == "unknown" &&
-  extractClientIp (some "[]:1234") == "unknown" &&
-  extractClientIp (some "[::1") == "unknown" &&
-  extractClientIp (some "[2001:0DB8::0001]:443") == "2001:db8::1" &&
-  extractClientIp (some "[::1]junk") == "unknown" &&
-  extractClientIp (some "127.0.0.1:abc") == "unknown" &&
-  extractClientIp (some "127.0.0.1:99999") == "unknown" &&
-  extractClientIp (some "[127.0.0.1]:80") == "unknown" &&
-  extractClientIp (some "not:an:ip:junk") == "unknown" &&
-  extractClientIp (some "127.0.0.1:") == "unknown" &&
-  extractClientIp (some "[::1]:") == "unknown" &&
-  extractClientIp (some "[::1]:99999") == "unknown" &&
-  extractClientIp (some "[::1]:abc") == "unknown" &&
-  extractClientIp (some "127.0.0.1:65535") == "127.0.0.1" &&
-  extractClientIp (some "127.0.0.1:65536") == "unknown" &&
-  extractClientIp (some "[::1]") == "::1" &&
-  extractClientIp (some "[::1]]") == "unknown" &&
-  extractClientIp (some "   ") == "unknown"
+private def clientIpSpec : Spec :=
+  describe "delaySecondsFromMillis and extractClientIp" do
+    it "computes ceiling delay seconds and parses valid/invalid client addresses" do
+      shouldBe (delaySecondsFromMillis 1000 1000) 0
+      shouldBe (delaySecondsFromMillis 1000 1001) 1
+      shouldBe (delaySecondsFromMillis 1000 2000) 1
+      shouldBe (delaySecondsFromMillis 1000 2001) 2
+      let goodCases : List (Option String × String) :=
+        [ (some "127.0.0.1:54321", "127.0.0.1"), (some "127.0.0.1", "127.0.0.1")
+        , (some "[::1]:54321", "::1"), (some "::1", "::1")
+        , (some "[2001:0DB8::0001]:443", "2001:db8::1")
+        , (some "127.0.0.1:65535", "127.0.0.1"), (some "[::1]", "::1") ]
+      for (inp, exp) in goodCases do
+        shouldBe (extractClientIp inp) exp
+      let badCases : List (Option String) :=
+        [ none, some "", some ":54321", some "[]:1234", some "[::1", some "[::1]junk"
+        , some "127.0.0.1:abc", some "127.0.0.1:99999", some "[127.0.0.1]:80"
+        , some "not:an:ip:junk", some "127.0.0.1:", some "[::1]:", some "[::1]:99999"
+        , some "[::1]:abc", some "127.0.0.1:65536", some "[::1]]", some "   " ]
+      for inp in badCases do
+        shouldBe (extractClientIp inp) "unknown"
 
 -- 4. Instantiate all kernel-verified HTTP throttle laws.
 example (app : Handler Id (HttpWire HttpBody)) (limiter : Handler Id (RateLimitE String Nat))
@@ -144,21 +127,29 @@ example :
       (fun _ ↦ 1) :=
   httpThrottle_withinCharge testHttpThrottleCfg (fun _ ↦ 1)
 
--- 5. `HttpThrottleConfig.perIp` and `ThrottlePolicy.perIp` / `wrap`.
-#guard
-  let cfg := HttpThrottleConfig.perIp
-    (exempt := fun r ↦ r.path == ["ping"])
-    (cost := fun r ↦ if r.method == .post then 3 else 1)
-    (message := "throttled")
-  let ping : HttpRequest HttpBody := ⟨.get, ["ping"], [], [], .empty, some "127.0.0.1:1234"⟩
-  let post : HttpRequest HttpBody := ⟨.post, ["api"], [], [], .empty, some "[::1]:54321"⟩
-  let noAddr : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, none⟩
-  let badAddr : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, some "[::1]junk"⟩
-  let pol := ThrottlePolicy.perIp 10 60000
-  cfg.key ping == none && cfg.key post == some "::1" && cfg.cost post == 3 &&
-  cfg.key noAddr == some "unknown" && cfg.key badAddr == some "unknown" &&
-  cfg.retryAfterHeader 0 == "1" && cfg.retryAfterHeader 5 == "5" && cfg.message == "throttled" &&
-  pol.window.limit == 10 && pol.window.windowEnd 0 == 60000
+private def policySpec : Spec :=
+  describe "HttpThrottleConfig.perIp and ThrottlePolicy.perIp" do
+    it "extracts IP keys, honors exemptions and cost, and clamps retry-after" do
+      let cfg := HttpThrottleConfig.perIp
+        (exempt := fun r ↦ r.path == ["ping"])
+        (cost := fun r ↦ if r.method == .post then 3 else 1)
+        (message := "throttled")
+      let ping : HttpRequest HttpBody := ⟨.get, ["ping"], [], [], .empty, some "127.0.0.1:1234"⟩
+      let post : HttpRequest HttpBody := ⟨.post, ["api"], [], [], .empty, some "[::1]:54321"⟩
+      let noAddr : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, none⟩
+      let badAddr : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, some "[::1]junk"⟩
+      let pol := ThrottlePolicy.perIp 10 60000
+      expect (cfg.key ping == none && cfg.key post == some "::1" && cfg.cost post == 3 &&
+        cfg.key noAddr == some "unknown" && cfg.key badAddr == some "unknown" &&
+        cfg.retryAfterHeader 0 == "1" && cfg.retryAfterHeader 5 == "5" &&
+        cfg.message == "throttled" && pol.window.limit == 10 && pol.window.windowEnd 0 == 60000)
+
+/-- `LSpec` suite for `PolyFunServer.Throttle.Http`. -/
+def spec : Spec :=
+  describe "Throttle.Http" do
+    httpThrottleSpec
+    clientIpSpec
+    policySpec
 
 /-- Typecheck `ThrottlePolicy.wrap` instantiation in `IO` with millisecond clock. -/
 def wrapWithPolicy (clockMs : IO Nat) (inner : Handler IO (HttpWire HttpBody)) :

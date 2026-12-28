@@ -51,10 +51,14 @@ private def pad (msg : ByteArray) : ByteArray := Id.run do
     out := out.push ((bitLen >>> (UInt64.ofNat (8 * (7 - i)))).toUInt8)
   return out
 
+/-- Bounds-checked byte read returning `0` past the end of `bytes`. -/
+@[inline] private def byteAt (bytes : ByteArray) (i : Nat) : UInt8 :=
+  if h : i < bytes.size then bytes[i] else 0
+
 /-- Read the big-endian 32-bit word at byte offset `off`. -/
 @[inline] private def readWord (bytes : ByteArray) (off : Nat) : UInt32 :=
-  (bytes.get! off).toUInt32 <<< 24 ||| (bytes.get! (off + 1)).toUInt32 <<< 16 |||
-    (bytes.get! (off + 2)).toUInt32 <<< 8 ||| (bytes.get! (off + 3)).toUInt32
+  (byteAt bytes off).toUInt32 <<< 24 ||| (byteAt bytes (off + 1)).toUInt32 <<< 16 |||
+    (byteAt bytes (off + 2)).toUInt32 <<< 8 ||| (byteAt bytes (off + 3)).toUInt32
 
 /-- Process one `blockSize`-byte block starting at byte offset `off`. -/
 private def compress (h : Array UInt32) (bytes : ByteArray) (off : Nat) : Array UInt32 := Id.run do
@@ -62,23 +66,23 @@ private def compress (h : Array UInt32) (bytes : ByteArray) (off : Nat) : Array 
   for i in [0:16] do
     w := w.push (readWord bytes (off + 4 * i))
   for i in [16:blockSize] do
-    let w15 := w[i - 15]!
-    let w2 := w[i - 2]!
+    let w15 := w.getD (i - 15) 0
+    let w2 := w.getD (i - 2) 0
     let s0 := rotr w15 7 ^^^ rotr w15 18 ^^^ (w15 >>> 3)
     let s1 := rotr w2 17 ^^^ rotr w2 19 ^^^ (w2 >>> 10)
-    w := w.push (w[i - 16]! + s0 + w[i - 7]! + s1)
-  let mut a := h[0]!
-  let mut b := h[1]!
-  let mut c := h[2]!
-  let mut d := h[3]!
-  let mut e := h[4]!
-  let mut f := h[5]!
-  let mut g := h[6]!
-  let mut hh := h[7]!
+    w := w.push (w.getD (i - 16) 0 + s0 + w.getD (i - 7) 0 + s1)
+  let mut a := h.getD 0 0
+  let mut b := h.getD 1 0
+  let mut c := h.getD 2 0
+  let mut d := h.getD 3 0
+  let mut e := h.getD 4 0
+  let mut f := h.getD 5 0
+  let mut g := h.getD 6 0
+  let mut hh := h.getD 7 0
   for i in [0:blockSize] do
     let S1 := rotr e 6 ^^^ rotr e 11 ^^^ rotr e 25
     let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-    let t1 := hh + S1 + ch + K[i]! + w[i]!
+    let t1 := hh + S1 + ch + K.getD i 0 + w.getD i 0
     let S0 := rotr a 2 ^^^ rotr a 13 ^^^ rotr a 22
     let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
     let t2 := S0 + maj
@@ -90,8 +94,8 @@ private def compress (h : Array UInt32) (bytes : ByteArray) (off : Nat) : Array 
     c := b
     b := a
     a := t1 + t2
-  return #[h[0]! + a, h[1]! + b, h[2]! + c, h[3]! + d,
-    h[4]! + e, h[5]! + f, h[6]! + g, h[7]! + hh]
+  return #[h.getD 0 0 + a, h.getD 1 0 + b, h.getD 2 0 + c, h.getD 3 0 + d,
+    h.getD 4 0 + e, h.getD 5 0 + f, h.getD 6 0 + g, h.getD 7 0 + hh]
 
 /-- Serialize the hash state as 32 big-endian bytes. -/
 private def digestBytes (h : Array UInt32) : ByteArray := Id.run do

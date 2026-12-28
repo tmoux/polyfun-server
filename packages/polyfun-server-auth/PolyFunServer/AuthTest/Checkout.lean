@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Auth
 
 /-!
@@ -17,9 +18,7 @@ instantiations of `runRemote_compile`, `compile_atMostOneAppCall`, and `ideal_ru
 
 namespace PolyFunServer.AuthTest.Checkout
 
-open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth
-
-set_option linter.hashCommand false
+open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth
 
 /-- Protocol states for the checkout workflow. -/
 inductive CheckoutState : Type where
@@ -224,121 +223,88 @@ def remoteResult :
         (refBackend checkoutServer (pure 100) checkoutSealer (fun _ ↦ ())))
       checkoutClient).run (none, {})
 
--- 1. Remote run matches local `runSession` result.
-#guard
-  match remoteResult, Id.run (runSession checkoutServer checkoutClient) with
-  | .ok ⟨s₁, v₁⟩, ⟨s₂, v₂⟩ => s₁ == s₂ && v₁ == v₂
-  | _, _ => false
-
--- 2. Replaying `pay` with the same cart token returns `.error .replayed`.
-#guard
+private def loginAndCart (now : Nat := 100) : Option (SealedToken × RefStore) :=
   let loginEnv : Envelope SealedToken Lean.Json :=
     ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
-  let (r1, st1) := callWire 100 loginEnv {}
+  let (r1, st1) := callWire now loginEnv {}
   match r1 with
-  | .ok ⟨_, some cartTok⟩ =>
-    let payEnv : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
-    let (r2, st2) := callWire 105 payEnv st1
-    let (r3, _) := callWire 106 payEnv st2
-    (r2 matches .ok _) && (r3 matches .error .replayed)
-  | _ => false
+  | .ok ⟨_, some cartTok⟩ => some (cartTok, st1)
+  | _ => none
 
--- 3. Calling `viewCart` (`.borrow`) succeeds and returns `newToken = none`.
-#guard
-  let loginEnv : Envelope SealedToken Lean.Json :=
-    ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
-  let (r1, st1) := callWire 100 loginEnv {}
-  match r1 with
-  | .ok ⟨_, some cartTok⟩ =>
-    let viewEnv : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
-    let (r2, _) := callWire 105 viewEnv st1
-    match r2 with
-    | .ok ⟨_, none⟩ => true
-    | _ => false
-  | _ => false
+private def checkoutCoreSpec : Spec :=
+  describe "Session equivalence, replay, borrow, tamper, and expiry" do
+    it "matches local runSession result" do
+      expect (match remoteResult, Id.run (runSession checkoutServer checkoutClient) with
+        | .ok ⟨s₁, v₁⟩, ⟨s₂, v₂⟩ => s₁ == s₂ && v₁ == v₂
+        | _, _ => false)
+    it "rejects replayed pay with .replayed and returns none on borrow" do
+      match loginAndCart with
+      | none => fail "login failed"
+      | some (cartTok, st1) =>
+        let payEnv : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
+        let (r2, st2) := callWire 105 payEnv st1
+        let (r3, _) := callWire 106 payEnv st2
+        expect ((r2 matches .ok _) && (r3 matches .error .replayed))
+        let viewEnv : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
+        let (rv, _) := callWire 105 viewEnv st1
+        expect (rv matches .ok ⟨_, none⟩)
+    it "rejects tampered, expired, and missing-token wrong-state requests" do
+      match loginAndCart with
+      | none => fail "login failed"
+      | some (cartTok, st1) =>
+        let badTok : SealedToken := { cartTok with payload := "tampered".toUTF8 }
+        let badEnv : Envelope SealedToken Lean.Json :=
+          ⟨some badTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
+        expect ((callWire 105 badEnv st1).1 matches .error (.badToken .badTag))
+        let expEnv : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
+        expect ((callWire 160 expEnv st1).1 matches .error .expired)
+        let payEnv : Envelope SealedToken Lean.Json :=
+          ⟨none, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
+        expect ((callWire 100 payEnv {}).1 matches .error (.badRequest _))
 
--- 4. A tampered token returns `.error (.badToken .badTag)`.
-#guard
-  let loginEnv : Envelope SealedToken Lean.Json :=
-    ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
-  let (r1, st1) := callWire 100 loginEnv {}
-  match r1 with
-  | .ok ⟨_, some cartTok⟩ =>
-    let badTok : SealedToken := { cartTok with payload := "tampered".toUTF8 }
-    let viewEnv : Envelope SealedToken Lean.Json :=
-      ⟨some badTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
-    let (r2, _) := callWire 105 viewEnv st1
-    (r2 matches .error (.badToken .badTag))
-  | _ => false
+private def checkoutLifecycleSpec : Spec :=
+  describe "Spawn reuse and borrow/spawn revocation checks" do
+    it "allows repeated spawn calls with the same cart token" do
+      match loginAndCart with
+      | none => fail "login failed"
+      | some (cartTok, st1) =>
+        let addEnv1 : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "book")⟩
+        let addEnv2 : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "pen")⟩
+        let (r2, st2) := callWire 105 addEnv1 st1
+        let (r3, _) := callWire 106 addEnv2 st2
+        expect ((r2 matches .ok ⟨_, some _⟩) && (r3 matches .ok ⟨_, some _⟩))
+    it "enforces checkRevocationOnBorrow for borrow and spawn after consume" do
+      match loginAndCart with
+      | none => fail "login failed"
+      | some (cartTok, st1) =>
+        let payEnv : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
+        let (r2, st2) := callWire 105 payEnv st1
+        let viewEnv : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
+        let spawnEnv : Envelope SealedToken Lean.Json :=
+          ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "post-pay")⟩
+        let (rBorrowStrict, _) := callWire 106 viewEnv st2
+        let (rSpawnStrict, _) := callWire 106 spawnEnv st2
+        let looseCfg : AuthConfig CheckoutState Nat :=
+          AuthConfig.ofTtl (fun _ ↦ some 60) (checkRevocationOnBorrow := false)
+        let runLoose (env : Envelope SealedToken Lean.Json) :=
+          (Id.run <| ((compile looseCfg checkoutCodec).apply
+            (refBackend checkoutServer (pure 106) checkoutSealer (fun _ ↦ ())) env).run st2).1
+        expect ((r2 matches .ok _) && (rBorrowStrict matches .error .replayed) &&
+          (rSpawnStrict matches .error .replayed) &&
+          (runLoose viewEnv matches .ok _) && (runLoose spawnEnv matches .ok _))
 
--- 5. Presenting a token at `now ≥ exp` (issued at 100, ttl 60 → exp 160) returns `.error .expired`.
-#guard
-  let loginEnv : Envelope SealedToken Lean.Json :=
-    ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
-  let (r1, st1) := callWire 100 loginEnv {}
-  match r1 with
-  | .ok ⟨_, some cartTok⟩ =>
-    let viewEnv : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
-    let (r2, _) := callWire 160 viewEnv st1
-    (r2 matches .error .expired)
-  | _ => false
-
--- 6. Sending a `pay` body with `token := none` (expected `.anon` request) returns `.badRequest`.
-#guard
-  let payEnv : Envelope SealedToken Lean.Json :=
-    ⟨none, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
-  let (r, _) := callWire 100 payEnv {}
-  r matches .error (.badRequest _)
-
--- 7. Calling `addItem` (`.spawn`) twice with the same cart token succeeds both times.
-#guard
-  let loginEnv : Envelope SealedToken Lean.Json :=
-    ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
-  let (r1, st1) := callWire 100 loginEnv {}
-  match r1 with
-  | .ok ⟨_, some cartTok⟩ =>
-    let addEnv1 : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "book")⟩
-    let addEnv2 : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "pen")⟩
-    let (r2, st2) := callWire 105 addEnv1 st1
-    let (r3, _) := callWire 106 addEnv2 st2
-    (r2 matches .ok ⟨_, some _⟩) && (r3 matches .ok ⟨_, some _⟩)
-  | _ => false
-
--- 8. After `pay` (`.consume`), both `.borrow` (`viewCart`) and `.spawn` (`addItem`) with the
---    consumed cart token are rejected with `.replayed` when `checkRevocationOnBorrow = true`,
---    and allowed when `false`.
-#guard
-  let loginEnv : Envelope SealedToken Lean.Json :=
-    ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
-  let (r1, st1) := callWire 100 loginEnv {}
-  match r1 with
-  | .ok ⟨_, some cartTok⟩ =>
-    let payEnv : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
-    let (r2, st2) := callWire 105 payEnv st1
-    let viewEnv : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
-    let spawnEnv : Envelope SealedToken Lean.Json :=
-      ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "post-pay")⟩
-    let (rBorrowStrict, _) := callWire 106 viewEnv st2
-    let (rSpawnStrict, _) := callWire 106 spawnEnv st2
-    let looseCfg : AuthConfig CheckoutState Nat :=
-      AuthConfig.ofTtl (fun _ ↦ some 60) (checkRevocationOnBorrow := false)
-    let (rBorrowLoose, _) :=
-      Id.run <| ((compile looseCfg checkoutCodec).apply
-        (refBackend checkoutServer (pure 106) checkoutSealer (fun _ ↦ ())) viewEnv).run st2
-    let (rSpawnLoose, _) :=
-      Id.run <| ((compile looseCfg checkoutCodec).apply
-        (refBackend checkoutServer (pure 106) checkoutSealer (fun _ ↦ ())) spawnEnv).run st2
-    (r2 matches .ok _) && (rBorrowStrict matches .error .replayed) &&
-      (rSpawnStrict matches .error .replayed) &&
-      (rBorrowLoose matches .ok _) && (rSpawnLoose matches .ok _)
-  | _ => false
+/-- `LSpec` suite for the checkout protocol. -/
+def spec : Spec :=
+  describe "Checkout" do
+    checkoutCoreSpec
+    checkoutLifecycleSpec
 
 -- Proof instantiation: round-trip correctness for any lawful sealer on `checkoutProtocol`.
 example {Tok Seed TokErr : Type}

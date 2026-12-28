@@ -2,7 +2,7 @@ name = "polyfun-server-auth"
 defaultTargets = ["PolyFunServer.Auth", "PolyFunServer.Auth.Http"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
-testDriver = "PolyFunServer.AuthTest"
+testDriver = "auth_test"
 lintDriver = "batteries/runLinter"
 lintDriverArgs = ["PolyFunServer.Auth", "PolyFunServer.Auth.Http"]
 
@@ -30,6 +30,11 @@ path = "../polyfun-server-seal"
 name = "polyfun-server-api"
 path = "../polyfun-server-api"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
 [[lean_lib]]
 name = "PolyFunServer.Auth"
 roots = ["PolyFunServer.Auth"]
@@ -53,3 +58,7 @@ globs = ["PolyFunServer.Auth.Http", "PolyFunServer.Auth.Http.+"]
 name = "PolyFunServer.AuthTest"
 roots = ["PolyFunServer.AuthTest"]
 globs = ["PolyFunServer.AuthTest.+"]
+
+[[lean_exe]]
+name = "auth_test"
+root = "PolyFunServer.AuthTest.Main"

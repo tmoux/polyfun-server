@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Schema
 
 /-!
@@ -11,45 +12,10 @@ configurable JSON encoding options (`.adjacent`, `.external`, `.internal`, `.nul
 
 namespace PolyFunServer.SchemaTest.MapRecursiveWire
 
-open Lean PolyFunServer.Schema
-
-/-! ## `JsonMap` & `Std.HashMap` round-trips -/
+open Lean LSpec PolyFunServer.Schema
 
 private def sampleMap : JsonMap Nat :=
   (JsonMap.empty.insert "zebra" 3).insert "alpha" 1 |>.insert "middle" 2
-
-#guard sampleMap.entries == [("alpha", 1), ("middle", 2), ("zebra", 3)]
-#guard sampleMap.get? "alpha" == some 1
-#guard sampleMap.get? "missing" == none
-#guard (sampleMap.insert "alpha" 99).get? "alpha" == some 99
-#guard (sampleMap.insert "alpha" 99).entries.length == 3
-#guard (JsonMap.ofSorted? [("b", 1), ("a", 2)]).isNone
-#guard (JsonMap.ofSorted? [("a", 1), ("a", 2)]).isNone
-#guard (JsonMap.ofSorted? [("a", 1), ("b", 2)]).isSome
-
-#guard
-  let hm : Std.HashMap String Nat :=
-    ((Std.HashMap.emptyWithCapacity 4).insert "k2" 20).insert "k1" 10
-  let jm := JsonMap.ofHashMap hm
-  let hm' := jm.toHashMap
-  jm.entries == [("k1", 10), ("k2", 20)] &&
-  hm'.get? "k1" == some 10 && hm'.get? "k2" == some 20 && hm'.size == 2
-
-#guard (HasSchema.decodeJson (α := JsonMap Nat) (HasSchema.encodeJson sampleMap)).toOption ==
-  some sampleMap
-#guard (HasSchema.decodeBinary (α := JsonMap Nat) (HasSchema.encodeBinary sampleMap)).toOption ==
-  some sampleMap
-
--- Unsorted binary `.dict` payload rejected by `decodeBinary`.
-#guard
-  let badDictBytes : ByteArray := ByteArray.mk <| (
-    encodeVarNat 2 ++
-    Scalar.encodeBinaryBytes .string "b" ++ Scalar.encodeBinaryBytes .nat 1 ++
-    Scalar.encodeBinaryBytes .string "a" ++ Scalar.encodeBinaryBytes .nat 2
-  ).toArray
-  HasSchema.decodeBinary (α := JsonMap Nat) badDictBytes matches .error _
-
-/-! ## Recursive ADT via `HasSchema.ofRecPrism` -/
 
 private inductive Folder where
   | node (name : String) (children : List Folder)
@@ -81,62 +47,25 @@ private def Folder.toJsonVal : Folder → JsonVal
 private def Folder.ofJsonValRaw : Nat → JsonValRaw → Except DecodeError Folder
   | 0, _ => .error (.parseError "Folder" "nesting depth exceeded")
   | fuel + 1, .obj fields => do
-    let nameVal ← match fields.lookup "name" with
-      | some v => pure v
-      | none => .error (.missingField "name")
-    let name ← match nameVal with
-      | .str s => pure s
-      | _ => .error (.parseError "string" "expected folder name")
-    let kidsVal ← match fields.lookup "children" with
-      | some v => pure v
-      | none => .error (.missingField "children")
-    let kids ← match kidsVal with
-      | .arr xs => xs.mapM (Folder.ofJsonValRaw fuel)
-      | _ => .error (.parseError "array" "expected children array")
-    pure (.node name kids)
+    let some nameVal := fields.lookup "name" | .error (.missingField "name")
+    let .str name := nameVal | .error (.parseError "string" "expected folder name")
+    let some kidsVal := fields.lookup "children" | .error (.missingField "children")
+    let .arr xs := kidsVal | .error (.parseError "array" "expected children array")
+    pure (.node name (← xs.mapM (Folder.ofJsonValRaw fuel)))
   | _ + 1, _ => .error (.parseError "Folder" "expected object")
 
 private def Folder.ofJsonVal (v : JsonVal) : Except DecodeError Folder :=
   Folder.ofJsonValRaw 64 v.val
 
 private def sampleFolder : Folder :=
-  .node "root"
-    [ .node "docs" [.node "specs" []]
-    , .node "bin" [] ]
+  .node "root" [ .node "docs" [.node "specs" []], .node "bin" [] ]
 
 private instance : HasSchema Folder :=
   HasSchema.ofRecPrism folderRecSchema Folder.toJsonVal Folder.ofJsonVal
 
--- Bounded `Folder` round-trip checks (JSON & binary).
-#guard
-  match HasSchema.decodeJson (α := Folder) (HasSchema.encodeJson sampleFolder) with
-  | .ok f => Folder.beq f sampleFolder
-  | .error _ => false
-
-#guard
-  match HasSchema.decodeBinary (α := Folder) (HasSchema.encodeBinary sampleFolder) with
-  | .ok f => Folder.beq f sampleFolder
-  | .error _ => false
-
--- Unbounded `JsonVal` round-trip via `LawfulHasSchema`.
-example (v : JsonVal) : HasSchema.decodeJson (HasSchema.encodeJson v) = .ok v :=
-  LawfulHasSchema.decodeJson_encodeJson v
-
-example (v : JsonVal) : HasSchema.decodeBinary (HasSchema.encodeBinary v) = .ok v :=
-  LawfulHasSchema.decodeBinary_encodeBinary v
-
--- Bounded depth test: deeply nested `JsonVal` rejected by `BinaryLimits.maxDepth`.
 private def nestArr : Nat → JsonVal
   | 0 => JsonVal.int 1
   | n + 1 => JsonVal.arr [nestArr n]
-
-#guard
-  let deep := nestArr 5
-  let bs := HasSchema.encodeBinary deep
-  (HasSchema.decodeBinaryBounded (α := JsonVal) bs { maxDepth := 3 }) matches .error _ &&
-  (HasSchema.decodeBinaryBounded (α := JsonVal) bs { maxDepth := 16 }).toOption == some deep
-
-/-! ## `HasSchema.ofRecPrism` / `LawfulHasSchema.ofRecPrism` theorem instantiation -/
 
 private structure BoundedTree where
   val : JsonVal
@@ -151,16 +80,6 @@ private local instance : HasSchema BoundedTree :=
 private local instance : LawfulHasSchema BoundedTree :=
   LawfulHasSchema.ofRecPrism boundedTreeSchema (by decide) BoundedTree.val (fun v ↦ .ok ⟨v⟩)
     (fun _ ↦ rfl)
-
-#guard (Schema.dynamic (.recDef "BoundedTree" [])).WF == false
-
-example (t : BoundedTree) : HasSchema.decodeJson (HasSchema.encodeJson t) = .ok t :=
-  LawfulHasSchema.decodeJson_encodeJson t
-
-example (t : BoundedTree) : HasSchema.decodeBinary (HasSchema.encodeBinary t) = .ok t :=
-  LawfulHasSchema.decodeBinary_encodeBinary t
-
-/-! ## Configurable JSON `JsonEncodingOptions` -/
 
 private structure PointRec where
   x : Int
@@ -197,45 +116,156 @@ private def optsInt : JsonEncodingOptions :=
 private def sampleShape : Shape := .rect { width := 10, height := 20 }
 private def sampleEvent : Event := .move { x := -3, y := 7 }
 
--- Default adjacent style.
-#guard
-  let j := HasSchema.encodeJsonWith optsAdjDefault sampleEvent
-  (j.getObjValAs? String "tag").toOption == some "move" &&
-  (HasSchema.decodeJsonWith optsAdjDefault j).toOption == some sampleEvent
+private def namedInternalSchema : Schema :=
+  .tagged <|
+    .cons "ok" none (.named "OkRec" none (.record (.cons "id" none (.scalar .nat) .nil))) .nil
 
--- Custom adjacent field names.
-#guard
-  let j := HasSchema.encodeJsonWith optsAdjCustom sampleEvent
-  (j.getObjValAs? String "kind").toOption == some "move" &&
-  (j.getObjVal? "data").isOk &&
-  (HasSchema.decodeJsonWith optsAdjCustom j).toOption == some sampleEvent
+private def jsonMapSpec : Spec :=
+  describe "JsonMap and Std.HashMap" do
+    it "keeps entries sorted and rejects unsorted/duplicate inputs" do
+      shouldBe sampleMap.entries [("alpha", 1), ("middle", 2), ("zebra", 3)]
+      shouldBe (sampleMap.get? "alpha") (some 1)
+      shouldBe (sampleMap.get? "missing") none
+      shouldBe ((sampleMap.insert "alpha" 99).get? "alpha") (some 99)
+      shouldBe (sampleMap.insert "alpha" 99).entries.length 3
+      expect (JsonMap.ofSorted? [("b", 1), ("a", 2)]).isNone
+      expect (JsonMap.ofSorted? [("a", 1), ("a", 2)]).isNone
+      expect (JsonMap.ofSorted? [("a", 1), ("b", 2)]).isSome
+    it "round-trips Std.HashMap, JSON, and binary encodings" do
+      let hm : Std.HashMap String Nat :=
+        ((Std.HashMap.emptyWithCapacity 4).insert "k2" 20).insert "k1" 10
+      let jm := JsonMap.ofHashMap hm
+      let hm' := jm.toHashMap
+      shouldBe jm.entries [("k1", 10), ("k2", 20)]
+      shouldBe (hm'.get? "k1") (some 10)
+      shouldBe (hm'.get? "k2") (some 20)
+      shouldBe hm'.size 2
+      expect ((HasSchema.decodeJson (α := JsonMap Nat)
+        (HasSchema.encodeJson sampleMap)).toOption == some sampleMap)
+      expect ((HasSchema.decodeBinary (α := JsonMap Nat)
+        (HasSchema.encodeBinary sampleMap)).toOption == some sampleMap)
+    it "rejects unsorted and duplicate binary .dict payloads" do
+      let badDictBytes : ByteArray := ByteArray.mk <| (
+        encodeVarNat 2 ++
+        Scalar.encodeBinaryBytes .string "b" ++ Scalar.encodeBinaryBytes .nat 1 ++
+        Scalar.encodeBinaryBytes .string "a" ++ Scalar.encodeBinaryBytes .nat 2).toArray
+      expect (HasSchema.decodeBinary (α := JsonMap Nat) badDictBytes matches .error _)
+      let dupDictBytes : ByteArray := ByteArray.mk <| (
+        encodeVarNat 2 ++
+        Scalar.encodeBinaryBytes .string "a" ++ Scalar.encodeBinaryBytes .nat 1 ++
+        Scalar.encodeBinaryBytes .string "a" ++ Scalar.encodeBinaryBytes .nat 2).toArray
+      expect (HasSchema.decodeBinary (α := JsonMap Nat) dupDictBytes matches .error _)
 
--- External single-key tagging.
-#guard
-  let j := HasSchema.encodeJsonWith optsExt sampleEvent
-  (j.getObjVal? "move").isOk &&
-  (HasSchema.decodeJsonWith optsExt j).toOption == some sampleEvent
+private def recSchemaSpec : Spec :=
+  describe "RecSchema and JsonVal bounds" do
+    it "round-trips recursive Folder via JSON and binary" do
+      expect (match HasSchema.decodeJson (α := Folder) (HasSchema.encodeJson sampleFolder) with
+        | .ok f => Folder.beq f sampleFolder | .error _ => false)
+      expect (match HasSchema.decodeBinary (α := Folder) (HasSchema.encodeBinary sampleFolder) with
+        | .ok f => Folder.beq f sampleFolder | .error _ => false)
+    it "enforces depth, collection, and byte limits on binary decode" do
+      let deep := nestArr 5
+      let bs := HasSchema.encodeBinary deep
+      expect ((HasSchema.decodeBinaryBounded (α := JsonVal) bs { maxDepth := 3 }) matches .error _)
+      expect ((HasSchema.decodeBinaryBounded (α := JsonVal) bs { maxDepth := 16 }).toOption
+        == some deep)
+      let mapBs := HasSchema.encodeBinary sampleMap
+      expect ((HasSchema.decodeBinaryBounded (α := JsonMap Nat) mapBs { maxCollectionLen := 2 })
+        matches .error _)
+      let nestBs := HasSchema.encodeBinary (nestArr 3)
+      expect ((HasSchema.decodeBinaryBounded (α := JsonVal) nestBs { maxBytesLen := 2 })
+        matches .error _)
+    it "rejects unsorted/trailing dynamic frames and non-integer JSON numbers" do
+      let raw : List UInt8 := encodeJsonValBinaryBytes (.obj [("z", .int 1), ("a", .int 2)])
+      let framed := ByteArray.mk (encodeVarNat raw.length ++ raw).toArray
+      expect (HasSchema.decodeBinary (α := JsonVal) framed matches .error _)
+      let rawTrail : List UInt8 := encodeJsonValBinaryBytes .null ++ [0x00]
+      let framedTrail := ByteArray.mk (encodeVarNat rawTrail.length ++ rawTrail).toArray
+      expect (HasSchema.decodeBinary (α := JsonVal) framedTrail matches .error _)
+      expect (JsonVal.ofJson (Json.num ⟨15, 1⟩) matches .error _)
+    it "validates RecSchema.WF" do
+      expect (folderRecSchema.WF == true)
+      expect (RecSchema.any.WF == true)
+      expect ((Schema.dynamic (.recDef "BoundedTree" [])).WF == false)
+      expect ((RecSchema.recDef "Missing" []).WF == false)
+      expect ((RecSchema.recDef "A" [("A", .ref "Ghost")]).WF == false)
+      expect ((RecSchema.record [("x", .scalar .nat), ("x", .scalar .nat)]).WF == false)
+      expect ((RecSchema.tagged [("t", .scalar .nat), ("t", .scalar .bool)]).WF == false)
+      expect ((RecSchema.recDef "A" [("A", .scalar .nat), ("A", .scalar .bool)]).WF == false)
 
--- Internal tagging merges discriminator directly into record variant object.
-#guard
-  let j := HasSchema.encodeJsonWith optsInt sampleShape
-  (j.getObjValAs? String "type").toOption == some "rect" &&
-  (j.getObjValAs? Nat "width").toOption == some 10 &&
-  (j.getObjValAs? Nat "height").toOption == some 20 &&
-  (HasSchema.decodeJsonWith optsInt j).toOption == some sampleShape
+private def tagStyleSpec : Spec :=
+  describe "JsonEncodingOptions tag styles" do
+    it "round-trips adjacent, custom adjacent, external, and internal tag styles" do
+      let jAdj := HasSchema.encodeJsonWith optsAdjDefault sampleEvent
+      shouldBe (jAdj.getObjValAs? String "tag").toOption (some "move")
+      expect ((HasSchema.decodeJsonWith optsAdjDefault jAdj).toOption == some sampleEvent)
+      let jCust := HasSchema.encodeJsonWith optsAdjCustom sampleEvent
+      shouldBe (jCust.getObjValAs? String "kind").toOption (some "move")
+      expect (jCust.getObjVal? "data").isOk
+      expect ((HasSchema.decodeJsonWith optsAdjCustom jCust).toOption == some sampleEvent)
+      let jExt := HasSchema.encodeJsonWith optsExt sampleEvent
+      expect (jExt.getObjVal? "move").isOk
+      expect ((HasSchema.decodeJsonWith optsExt jExt).toOption == some sampleEvent)
+      let jInt := HasSchema.encodeJsonWith optsInt sampleShape
+      shouldBe (jInt.getObjValAs? String "type").toOption (some "rect")
+      shouldBe (jInt.getObjValAs? Nat "width").toOption (some 10)
+      shouldBe (jInt.getObjValAs? Nat "height").toOption (some 20)
+      expect ((HasSchema.decodeJsonWith optsInt jInt).toOption == some sampleShape)
 
--- `WFFor` rejects non-record variant and colliding `tagField` for `.internal`.
-#guard (HasSchema.schema (α := Event)).WFFor optsInt == false
-#guard (HasSchema.schema (α := Shape)).WFFor { tagStyle := .internal "radius" } == false
-#guard (HasSchema.schema (α := Shape)).WFFor optsInt == true
+private def tagWfAndOptionSpec : Spec :=
+  describe "JsonEncodingOptions WFFor and options" do
+    it "enforces WFFor rules for adjacent, internal, and named records" do
+      expect ((HasSchema.schema (α := Event)).WFFor optsInt == false)
+      expect ((HasSchema.schema (α := Shape)).WFFor { tagStyle := .internal "radius" } == false)
+      expect ((HasSchema.schema (α := Shape)).WFFor optsInt == true)
+      expect ((HasSchema.schema (α := Event)).WFFor { tagStyle := .adjacent "tag" "tag" } == false)
+      expect (namedInternalSchema.WFFor optsInt == true)
+      let v : namedInternalSchema.Denote := .inl (7, ())
+      let j := namedInternalSchema.encodeJsonWith optsInt v
+      shouldBe (j.getObjValAs? String "type").toOption (some "ok")
+      expect ((namedInternalSchema.decodeJsonWith optsInt j).toOption == some v)
+      let badNamed := Schema.tagged (.cons "a" none
+        (.named "Bad" none (.record (.cons "type" none (.scalar .nat) .nil))) .nil)
+      expect (badNamed.WFFor optsInt == false)
+      expect ((Schema.tagged (.cons "a" none (.dict (.scalar .nat)) .nil)).WFFor optsInt == false)
+      expect ((Schema.tagged (.cons "a" none (.tagged .nil) .nil)).WFFor optsInt == false)
+      expect ((Schema.tagged (.cons "a" none (.option (.scalar .nat)) .nil)).WFFor optsInt == false)
+      expect ((Schema.tagged (.cons "a" none (.dynamic .any) .nil)).WFFor optsInt == false)
+    it "handles nullable vs wrapped options and invalid external objects" do
+      expect (HasSchema.encodeJsonWith optsInt (some "hi" : Option String) == Json.str "hi")
+      let jOpt := HasSchema.encodeJsonWith optsExt (some "hi" : Option String)
+      shouldBe (jOpt.getObjValAs? String "some").toOption (some "hi")
+      expect ((HasSchema.decodeJsonWith optsExt jOpt).toOption == some (some "hi" : Option String))
+      expect (HasSchema.encodeJsonWith optsExt (none : Option String) == Json.null)
+      expect (HasSchema.decodeJsonWith optsExt (Json.mkObj []) (α := Event) matches .error _)
+      let multi := Json.mkObj [("ping", Json.num 1), ("extra", Json.num 2)]
+      expect (HasSchema.decodeJsonWith optsExt multi (α := Event) matches .error _)
+      let sNull : Option JsonVal := some JsonVal.null
+      let jNull := HasSchema.encodeJsonWith optsInt sNull
+      expect ((jNull.getObjVal? "some").toOption == some Json.null)
+      expect ((HasSchema.decodeJsonWith optsInt jNull).toOption == some sNull)
+      expect ((HasSchema.decodeJsonWith optsInt Json.null).toOption == some (none : Option JsonVal))
 
--- `.nullable` vs `.wrapped` options.
-#guard HasSchema.encodeJsonWith optsInt (some "hi" : Option String) == Json.str "hi"
-#guard
-  let j := HasSchema.encodeJsonWith optsExt (some "hi" : Option String)
-  (j.getObjValAs? String "some").toOption == some "hi" &&
-  (HasSchema.decodeJsonWith optsExt j).toOption == some (some "hi" : Option String)
-#guard HasSchema.encodeJsonWith optsExt (none : Option String) == Json.null
+/-- `LSpec` suite for `MapRecursiveWire`. -/
+def spec : Spec :=
+  describe "MapRecursiveWire" do
+    jsonMapSpec
+    recSchemaSpec
+    tagStyleSpec
+    tagWfAndOptionSpec
+
+-- Unbounded `JsonVal` round-trip via `LawfulHasSchema`.
+example (v : JsonVal) : HasSchema.decodeJson (HasSchema.encodeJson v) = .ok v :=
+  LawfulHasSchema.decodeJson_encodeJson v
+
+example (v : JsonVal) : HasSchema.decodeBinary (HasSchema.encodeBinary v) = .ok v :=
+  LawfulHasSchema.decodeBinary_encodeBinary v
+
+example (t : BoundedTree) : HasSchema.decodeJson (HasSchema.encodeJson t) = .ok t :=
+  LawfulHasSchema.decodeJson_encodeJson t
+
+example (t : BoundedTree) : HasSchema.decodeBinary (HasSchema.encodeBinary t) = .ok t :=
+  LawfulHasSchema.decodeBinary_encodeBinary t
 
 -- Kernel-verified `LawfulHasSchema.decodeJsonWith_encodeJsonWith` instantiation.
 example (s : Shape) :
@@ -249,86 +279,5 @@ example (e : Event) :
 example (e : Event) :
     HasSchema.decodeJsonWith optsAdjCustom (HasSchema.encodeJsonWith optsAdjCustom e) = .ok e :=
   LawfulHasSchema.decodeJsonWith_encodeJsonWith optsAdjCustom (by decide) e
-
-/-! ## Additional binary decoder edge-case coverage -/
-
--- Duplicate keys rejected by binary `.dict` decoder.
-#guard
-  let dupDictBytes : ByteArray := ByteArray.mk <| (
-    encodeVarNat 2 ++
-    Scalar.encodeBinaryBytes .string "a" ++ Scalar.encodeBinaryBytes .nat 1 ++
-    Scalar.encodeBinaryBytes .string "a" ++ Scalar.encodeBinaryBytes .nat 2
-  ).toArray
-  HasSchema.decodeBinary (α := JsonMap Nat) dupDictBytes matches .error _
-
--- Non-canonical (unsorted) `JsonVal` object rejected by binary `.dynamic` decoder.
-#guard
-  let raw : List UInt8 := encodeJsonValBinaryBytes <|
-    .obj [("z", .int 1), ("a", .int 2)]
-  let framed := ByteArray.mk (encodeVarNat raw.length ++ raw).toArray
-  HasSchema.decodeBinary (α := JsonVal) framed matches .error _
-
--- Inner-frame trailing byte rejected by binary `.dynamic` decoder.
-#guard
-  let raw : List UInt8 := encodeJsonValBinaryBytes .null ++ [0x00]
-  let framed := ByteArray.mk (encodeVarNat raw.length ++ raw).toArray
-  HasSchema.decodeBinary (α := JsonVal) framed matches .error _
-
--- Non-integer JSON number rejected by `JsonVal.ofJson`.
-#guard JsonVal.ofJson (Json.num ⟨15, 1⟩) matches .error _
-
--- `BinaryLimits.maxCollectionLen` on `.dict` and `maxBytesLen` on `.dynamic`.
-#guard
-  let bs := HasSchema.encodeBinary sampleMap
-  (HasSchema.decodeBinaryBounded (α := JsonMap Nat) bs { maxCollectionLen := 2 }) matches .error _
-#guard
-  let bs := HasSchema.encodeBinary (nestArr 3)
-  (HasSchema.decodeBinaryBounded (α := JsonVal) bs { maxBytesLen := 2 }) matches .error _
-
--- `RecSchema.WF` validation.
-#guard folderRecSchema.WF == true
-#guard RecSchema.any.WF == true
-#guard (RecSchema.recDef "Missing" []).WF == false
-#guard (RecSchema.recDef "A" [("A", .ref "Ghost")]).WF == false
-#guard (RecSchema.record [("x", .scalar .nat), ("x", .scalar .nat)]).WF == false
-#guard (RecSchema.tagged [("t", .scalar .nat), ("t", .scalar .bool)]).WF == false
-#guard (RecSchema.recDef "A" [("A", .scalar .nat), ("A", .scalar .bool)]).WF == false
-
--- `.adjacent tf tf` rejected by `WFFor`.
-#guard (HasSchema.schema (α := Event)).WFFor { tagStyle := .adjacent "tag" "tag" } == false
-
--- `.internal` with `.named`-wrapped record accepted; colliding/non-record variants rejected.
-private def namedInternalSchema : Schema :=
-  .tagged <|
-    .cons "ok" none (.named "OkRec" none (.record (.cons "id" none (.scalar .nat) .nil))) .nil
-
-#guard namedInternalSchema.WFFor optsInt == true
-#guard
-  let v : namedInternalSchema.Denote := .inl (7, ())
-  let j := namedInternalSchema.encodeJsonWith optsInt v
-  (j.getObjValAs? String "type").toOption == some "ok" &&
-  (namedInternalSchema.decodeJsonWith optsInt j).toOption == some v
-
-#guard (Schema.tagged (.cons "a" none
-  (.named "Bad" none (.record (.cons "type" none (.scalar .nat) .nil))) .nil)).WFFor optsInt
-  == false
-#guard (Schema.tagged (.cons "a" none (.dict (.scalar .nat)) .nil)).WFFor optsInt == false
-#guard (Schema.tagged (.cons "a" none (.tagged .nil) .nil)).WFFor optsInt == false
-#guard (Schema.tagged (.cons "a" none (.option (.scalar .nat)) .nil)).WFFor optsInt == false
-#guard (Schema.tagged (.cons "a" none (.dynamic .any) .nil)).WFFor optsInt == false
-
--- `.external` rejects `{}` and multi-key objects.
-#guard HasSchema.decodeJsonWith optsExt (Json.mkObj []) (α := Event) matches .error _
-#guard
-  HasSchema.decodeJsonWith optsExt
-    (Json.mkObj [("ping", Json.num 1), ("extra", Json.num 2)]) (α := Event) matches .error _
-
--- `.nullable` distinguishes `some JsonVal.null` (`{"some": null}`) from `none` (`null`).
-#guard
-  let sNull : Option JsonVal := some JsonVal.null
-  let j := HasSchema.encodeJsonWith optsInt sNull
-  (j.getObjVal? "some").toOption == some Json.null &&
-  (HasSchema.decodeJsonWith optsInt j).toOption == some sNull &&
-  (HasSchema.decodeJsonWith optsInt Json.null).toOption == some (none : Option JsonVal)
 
 end PolyFunServer.SchemaTest.MapRecursiveWire

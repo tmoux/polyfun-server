@@ -1,3 +1,4 @@
+import LSpec
 import PolyFunServer.Api
 
 /-!
@@ -11,9 +12,7 @@ curried client generation, first-class `ApiSpec.{prefixPath,focusOptic,focus,foc
 
 namespace PolyFunServer.ApiTest.Basic
 
-set_option linter.hashCommand false
-
-open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
+open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
 open scoped PolyFunServer.Api.Notation
 
 /-! ## Domain types with lawful schemas -/
@@ -49,10 +48,10 @@ private inductive MissingStatusErr where
   | oops
   deriving HasSchema
 
-/-- error: failed to synthesize
+/-- error: failed to synthesize instance of type class
   HttpResponseCodec Std.Http.Status.ok (Except MissingStatusErr String) -/
 #guard_msgs (substring := true) in
-#synth HttpResponseCodec .ok (Except MissingStatusErr String)
+example : HttpResponseCodec .ok (Except MissingStatusErr String) := inferInstance
 
 /-! ## Stateless API specification -/
 
@@ -117,37 +116,6 @@ private def isOkEq {α : Type} [DecidableEq α] (r : Except ClientError α) (exp
   | .ok v => decide (v = expected)
   | .error _ => false
 
-#guard isOkEq statelessClient.left ⟨"ok"⟩
-#guard isOkEq (statelessClient.right.left (some 1) false) [⟨1, "alpha"⟩]
-#guard isOkEq (statelessClient.right.left (some 0) true) []
-#guard isOkEq (statelessClient.right.right.left 1 (some "t-1")) ⟨1, .ok ⟨1, "alpha"⟩⟩
-#guard isOkEq (statelessClient.right.right.left 99 none) ⟨99, .error .notFound⟩
-#guard isOkEq (statelessClient.right.right.right.left "secret" ⟨"beta"⟩) (.ok ⟨42, "beta"⟩)
-#guard isOkEq (statelessClient.right.right.right.left "wrong" ⟨"beta"⟩) (.error .conflict)
-#guard isOkEq (statelessClient.right.right.right.right 1) ()
-
--- Verify error status codes for 404, 405 (with Allow header), and 400.
-#guard
-  (statelessHttpHandler ⟨.get, ["unknown"], [], [], .empty, none⟩).status == .notFound
-
-#guard
-  let resp := statelessHttpHandler ⟨.delete, ["health"], [], [], .empty, none⟩
-  resp.status == .methodNotAllowed && lookupHeader resp.headers "allow" == some "GET"
-
-#guard
-  (statelessHttpHandler ⟨.get, ["items", "not-a-nat"], [], [], .empty, none⟩).status ==
-    .badRequest
-
-#guard
-  (statelessHttpHandler
-    ⟨.post, ["items"], [], [], .json (HasSchema.encodeJson (CreateItem.mk "x")), none⟩).status ==
-    .badRequest
-
--- Multi-method 405: `DELETE /items` matches both `GET /items` and `POST /items`.
-#guard
-  let resp := statelessHttpHandler ⟨.delete, ["items"], [], [], .empty, none⟩
-  resp.status == .methodNotAllowed && lookupHeader resp.headers "allow" == some "GET, POST"
-
 -- Codec edge cases: wrong content-type on `PlainText`, wrong status code on `Except E α`.
 example :
     (HttpResponseCodec.decodeResp (status := .ok) (resp := PlainText)
@@ -185,38 +153,11 @@ def versionedHandlers : versionedApi.ServerT Id :=
 def versionedHttp : Handler Id (HttpWire HttpBody) :=
   (httpServer versionedApi).apply versionedHandlers.toPFunctorHandler
 
-#guard
-  (versionedHttp ⟨.get, ["api", "v1", "health"], [], [], .empty, none⟩).status == .ok
-
-#guard
-  let resp := versionedHttp
-    ⟨.post, ["api", "v1", "upload"], [("name", some "doc.bin")], [],
-      .raw "application/octet-stream" ByteArray.empty, none⟩
-  resp.status == .ok &&
-    resp.body == .raw "text/plain; charset=utf-8" "doc.bin".toUTF8
-
--- Wrong media type on `RawBody` yields `400 Bad Request`.
-#guard
-  (versionedHttp
-    ⟨.post, ["api", "v1", "upload"], [("name", some "doc.bin")], [],
-      .raw "text/plain" ByteArray.empty, none⟩).status == .badRequest
-
--- Missing required query parameter yields `400 Bad Request`.
-#guard
-  (versionedHttp
-    ⟨.post, ["api", "v1", "upload"], [], [],
-      .raw "application/octet-stream" ByteArray.empty, none⟩).status == .badRequest
-
 -- `ServerT.hoist` naturality and `httpAdapter` composition.
 theorem versioned_hoist_comm (req : versionedApi.toTransitionSpec.toIPFunctor.sigmaPFunctor.A) :
     (versionedHandlers.hoist (fun (x : Id _) ↦ Option.some x)).toServer req =
       Option.some (versionedHandlers.toServer req) :=
   ApiSpec.ServerT.toServer_hoist (fun (x : Id _) ↦ Option.some x) versionedHandlers req
-
-#guard
-  isOkEq (α := PlainText) (((httpAdapter statelessApi).link
-    (Handler.Stateful.lift statelessHandlers.toPFunctorHandler)
-    (.inl PUnit.unit)).run (PUnit.unit, PUnit.unit)).1 ⟨"ok"⟩
 
 -- Verify `httpServerExcept` short-circuiting from `ExceptT HttpError Id`.
 /-- Single-endpoint API for testing `ExceptT HttpError` short-circuiting. -/
@@ -236,9 +177,6 @@ def fallibleServer : Handler (ExceptT HttpError Id) fallibleApi.toPFunctor :=
 /-- HTTP handler wired via `httpServerExcept`. -/
 def fallibleHttp : Handler Id (HttpWire HttpBody) :=
   (httpServerExcept fallibleApi).apply (Handler.exceptAnswers fallibleServer)
-
-#guard (fallibleHttp ⟨.get, ["secret", "7"], [], [], .empty, none⟩).status == .ok
-#guard (fallibleHttp ⟨.get, ["secret", "8"], [], [], .empty, none⟩).status == .forbidden
 
 -- Verify API introspection.
 example : statelessApi.describe.length = 5 := rfl
@@ -640,9 +578,6 @@ def nestedClient : ApiGroup.Client Id ClientError nestedRoutes :=
       ((httpServer (HasApiSpec.toApiSpec nestedRoutes)).apply
         (ApiGroup.toPFunctorHandler nestedSrv)))
 
-#guard isOkEq nestedClient.v1.health ⟨"ok"⟩
-#guard isOkEq (nestedClient.delete 3) ()
-
 /-- Stateful inner route group focused under `activePreview` with flat projection. -/
 structure ActiveItemGroup where
   /-- List owned items. -/
@@ -697,10 +632,6 @@ def itemCrudExceptSrv : ApiGroup.ServerExcept Id itemCrudRoutes :=
 def itemCrudHttp : Handler Id (HttpWire HttpBody) :=
   ApiGroup.toHttpServerExcept itemCrudExceptSrv
 
-#guard (itemCrudHttp ⟨.get, ["all"], [], [], .empty, none⟩).status == .ok
-#guard (itemCrudHttp ⟨.get, ["1"], [], [], .empty, none⟩).status == .ok
-#guard (itemCrudHttp ⟨.get, ["2"], [], [], .empty, none⟩).status == .forbidden
-
 -- Mixed `ServerWithCtx`: read ambient context on `health` and ignore it on `list`.
 def mixedCtxSrv : ApiGroup.ServerWithCtx String Id ({} : HealthGroup) :=
   { health := fun tag ↦ (⟨tag⟩ : PlainText)
@@ -733,9 +664,6 @@ private def itemCrudSrv1 : ApiGroup.Server M1 itemCrudRoutes :=
   { list := ⟨[]⟩
     get := fun _ ↦ ⟨none⟩ }
 
-#guard ((ApiGroup.toHttpServer itemCrudSrv1)
-    ⟨.get, ["all"], [], [], .empty, none⟩).down.status == .ok
-
 -- Empty `Type 1` and 1-field `deriving ApiGroup` (both `Endpoint` and wrapped nested group).
 structure EmptyGroup : Type 1 where
   deriving ApiGroup
@@ -765,5 +693,64 @@ example : (ApiGroup.toHandlerWithCtx healthCtxSrv)
     ⟨"ctx", ⟨PUnit.unit, .inl ()⟩⟩ = (⟨"ctx"⟩ : PlainText) := rfl
 
 example : (ApiGroup.toServer outerSrv) ⟨.active 7, .inl ⟨⟨(7 : Nat), rfl⟩, ()⟩⟩ = (99 : Nat) := rfl
+
+private def statelessSpec : Spec :=
+  describe "Stateless client and HTTP error codes" do
+    it "round-trips curried client calls through the wire layer" do
+      expect (isOkEq statelessClient.left ⟨"ok"⟩)
+      expect (isOkEq (statelessClient.right.left (some 1) false) [⟨1, "alpha"⟩])
+      expect (isOkEq (statelessClient.right.left (some 0) true) [])
+      expect (isOkEq (statelessClient.right.right.left 1 (some "t-1")) ⟨1, .ok ⟨1, "alpha"⟩⟩)
+      expect (isOkEq (statelessClient.right.right.left 99 none) ⟨99, .error .notFound⟩)
+      expect (isOkEq (statelessClient.right.right.right.left "secret" ⟨"beta"⟩) (.ok ⟨42, "beta"⟩))
+      expect (isOkEq (statelessClient.right.right.right.left "wrong" ⟨"beta"⟩) (.error .conflict))
+      expect (isOkEq (statelessClient.right.right.right.right 1) ())
+    it "returns 404, 405 with Allow, and 400 status codes" do
+      shouldBe (statelessHttpHandler ⟨.get, ["unknown"], [], [], .empty, none⟩).status .notFound
+      let r405a := statelessHttpHandler ⟨.delete, ["health"], [], [], .empty, none⟩
+      expect (r405a.status == .methodNotAllowed && lookupHeader r405a.headers "allow" == some "GET")
+      shouldBe (statelessHttpHandler ⟨.get, ["items", "not-a-nat"], [], [], .empty, none⟩).status
+        .badRequest
+      shouldBe (statelessHttpHandler
+        ⟨.post, ["items"], [], [], .json (HasSchema.encodeJson (CreateItem.mk "x")), none⟩).status
+        .badRequest
+      let r405b := statelessHttpHandler ⟨.delete, ["items"], [], [], .empty, none⟩
+      expect (r405b.status == .methodNotAllowed &&
+        lookupHeader r405b.headers "allow" == some "GET, POST")
+
+private def versionedAndGroupsSpec : Spec :=
+  describe "Versioned routes, adapters, fallible servers, and ApiGroup" do
+    it "handles RawBody, required Query, httpAdapter, and httpServerExcept" do
+      shouldBe (versionedHttp ⟨.get, ["api", "v1", "health"], [], [], .empty, none⟩).status .ok
+      let rUp := versionedHttp
+        ⟨.post, ["api", "v1", "upload"], [("name", some "doc.bin")], [],
+          .raw "application/octet-stream" ByteArray.empty, none⟩
+      expect (rUp.status == .ok &&
+        rUp.body == .raw "text/plain; charset=utf-8" "doc.bin".toUTF8)
+      shouldBe (versionedHttp
+        ⟨.post, ["api", "v1", "upload"], [("name", some "doc.bin")], [],
+          .raw "text/plain" ByteArray.empty, none⟩).status .badRequest
+      shouldBe (versionedHttp
+        ⟨.post, ["api", "v1", "upload"], [], [],
+          .raw "application/octet-stream" ByteArray.empty, none⟩).status .badRequest
+      expect (isOkEq (α := PlainText) (((httpAdapter statelessApi).link
+        (Handler.Stateful.lift statelessHandlers.toPFunctorHandler)
+        (.inl PUnit.unit)).run (PUnit.unit, PUnit.unit)).1 ⟨"ok"⟩)
+      shouldBe (fallibleHttp ⟨.get, ["secret", "7"], [], [], .empty, none⟩).status .ok
+      shouldBe (fallibleHttp ⟨.get, ["secret", "8"], [], [], .empty, none⟩).status .forbidden
+    it "dispatches nested, CRUD, and universe-lifted ApiGroup servers" do
+      expect (isOkEq nestedClient.v1.health ⟨"ok"⟩)
+      expect (isOkEq (nestedClient.delete 3) ())
+      shouldBe (itemCrudHttp ⟨.get, ["all"], [], [], .empty, none⟩).status .ok
+      shouldBe (itemCrudHttp ⟨.get, ["1"], [], [], .empty, none⟩).status .ok
+      shouldBe (itemCrudHttp ⟨.get, ["2"], [], [], .empty, none⟩).status .forbidden
+      shouldBe ((ApiGroup.toHttpServer itemCrudSrv1)
+        ⟨.get, ["all"], [], [], .empty, none⟩).down.status .ok
+
+/-- `LSpec` suite for `PolyFunServer.ApiTest.Basic`. -/
+def spec : Spec :=
+  describe "Basic" do
+    statelessSpec
+    versionedAndGroupsSpec
 
 end PolyFunServer.ApiTest.Basic
