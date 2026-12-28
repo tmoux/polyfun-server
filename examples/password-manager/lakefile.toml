@@ -56,6 +56,11 @@ name = "Cli"
 git = "https://github.com/leanprover/lean4-cli"
 rev = "v4.37.0"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
 [[lean_lib]]
 name = "PasswordManager"
 roots = ["PasswordManager"]
@@ -68,6 +73,10 @@ globs = [
   "PasswordManager.Server",
   "PasswordManager.Client",
 ]
+
+[[lean_lib]]
+name = "PasswordManagerTest"
+globs = ["PasswordManagerTest.+"]
 
 [[lean_exe]]
 name = "vault_server"

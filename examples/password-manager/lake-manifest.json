@@ -245,7 +245,7 @@
       "name": "LSpec",
       "manifestFile": "lake-manifest.json",
       "inputRev": "5a5b03a3918164b14ecb7c172c8109e4a73500ac",
-      "inherited": true,
+      "inherited": false,
       "configFile": "lakefile.toml"
     }
   ],

@@ -11,7 +11,8 @@ test vectors in the test driver.
 ## Main definitions
 
 * `PolyFunServer.Seal.hmacSha256 key msg`: the 32-byte authentication tag of `msg` under `key`.
-* `PolyFunServer.Seal.constantTimeEq a b`: constant-time byte-array equality (`constantTimeEq_eq_true_iff`).
+* `PolyFunServer.Seal.constantTimeEq a b`: constant-time byte-array equality
+  (`constantTimeEq_eq_true_iff`).
 -/
 
 @[expose] public section
@@ -59,8 +60,9 @@ private theorem uint8_or_eq_zero_iff (x y : UInt8) :
       have := congrArg (·[k]) hbv
       simp only [BitVec.getElem_or, BitVec.getElem_zero, Bool.or_eq_false_iff] at this
       exact this
-    exact ⟨UInt8.eq_of_toBitVec_eq (BitVec.eq_of_getElem_eq fun k hk ↦ by simpa using (hbit k hk).1),
-      UInt8.eq_of_toBitVec_eq (BitVec.eq_of_getElem_eq fun k hk ↦ by simpa using (hbit k hk).2)⟩
+    exact
+      ⟨UInt8.eq_of_toBitVec_eq (BitVec.eq_of_getElem_eq fun k hk ↦ by simpa using (hbit k hk).1),
+       UInt8.eq_of_toBitVec_eq (BitVec.eq_of_getElem_eq fun k hk ↦ by simpa using (hbit k hk).2)⟩
   · rintro ⟨rfl, rfl⟩
     rfl
 

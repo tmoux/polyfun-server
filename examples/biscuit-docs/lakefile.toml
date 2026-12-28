@@ -60,6 +60,11 @@ name = "Cli"
 git = "https://github.com/leanprover/lean4-cli"
 rev = "v4.37.0"
 
+[[require]]
+name = "LSpec"
+git = "https://github.com/argumentcomputer/LSpec"
+rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
+
 [[lean_lib]]
 name = "BiscuitDocs"
 roots = ["BiscuitDocs"]
@@ -72,6 +77,10 @@ globs = [
   "BiscuitDocs.Server",
   "BiscuitDocs.Client",
 ]
+
+[[lean_lib]]
+name = "BiscuitDocsTest"
+globs = ["BiscuitDocsTest.+"]
 
 [[lean_exe]]
 name = "docshare_server"
