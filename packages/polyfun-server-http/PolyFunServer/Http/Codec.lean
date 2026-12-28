@@ -60,11 +60,22 @@ def decodeWireBody (contentType? : Option String) (bytes : ByteArray)
         .ok (.raw ct bytes)
     | none => .ok (.raw "application/octet-stream" bytes)
 
-/-- Extract decoded path segments from a `Std.Http.RequestTarget` (`/` maps to `[]`). -/
+/-- Extract decoded path segments from a `Std.Http.RequestTarget` (`/` parses to `[]`). -/
 def extractPathSegments (target : Std.Http.RequestTarget) : List String :=
-  match target.path.toDecodedSegments.toList with
-  | [""] => []
-  | segs => segs
+  target.path.toDecodedSegments.toList
+
+/-- Validate an incoming HTTP/1.1 request method and target form, rejecting `CONNECT`,
+`asterisk-form`, and `authority-form` requests cleanly with `400 Bad Request`. -/
+def validateRequestTarget (head : Std.Http.Request.Head) : Except HttpError Unit :=
+  if head.method == .connect then
+    .error (HttpError.badRequest "CONNECT method is not supported")
+  else
+    match head.uri with
+    | .asteriskForm =>
+      .error (HttpError.badRequest "asterisk-form request target is not supported")
+    | .authorityForm _ =>
+      .error (HttpError.badRequest "authority-form request target is not supported")
+    | .originForm _ _ | .absoluteForm _ => .ok ()
 
 /-- Extract decoded query parameters from a `Std.Http.RequestTarget`. -/
 def extractQueryParams (target : Std.Http.RequestTarget) : List (String × Option String) :=
@@ -118,19 +129,19 @@ def fromStdRequestHead (head : Std.Http.Request.Head) (body : HttpBody)
   remoteAddr := remoteAddr
 
 /-- Convert a pure `HttpRequest HttpBody` into a `Std.Http.Request.Head` and payload bytes,
-stripping transport-managed framing headers, validating headers and `Host`, and adding a
-default `Content-Type` as needed. -/
+rejecting ambiguous `[""]` origin-form paths, stripping framing headers, validating headers and
+`Host`, and adding a default `Content-Type` as needed. -/
 def toStdRequestHead (hostHeader : String) (req : HttpRequest HttpBody) :
     Except String (Std.Http.Request.Head × ByteArray) := do
+  if req.path == [""] then
+    .error "cannot encode single empty path segment in origin-form URI"
   let (bytes, defaultCt?) := encodeWireBody req.body
   let baseHeaders := stripFramingHeaders (← pairsToHeaders? req.headers)
   let headers ←
     match baseHeaders.getAll? Std.Http.Header.Name.host with
     | some vals =>
-      if vals.size > 1 then
-        .error "duplicate Host header"
-      else
-        .ok baseHeaders
+      if vals.size > 1 then .error "duplicate Host header"
+      else .ok baseHeaders
     | none =>
       match baseHeaders.insert? "host" hostHeader with
       | some next => .ok next
@@ -138,8 +149,7 @@ def toStdRequestHead (hostHeader : String) (req : HttpRequest HttpBody) :
   let headers ←
     match defaultCt? with
     | some ct =>
-      if headers.contains Std.Http.Header.Name.contentType then
-        .ok headers
+      if headers.contains Std.Http.Header.Name.contentType then .ok headers
       else
         match headers.insert? "content-type" ct with
         | some next => .ok next
@@ -151,27 +161,46 @@ def toStdRequestHead (hostHeader : String) (req : HttpRequest HttpBody) :
             headers := headers }, bytes)
 
 /-- Convert a pure `HttpResponse HttpBody` into a `Std.Http.Response Std.Http.Body.Any`,
-stripping transport-managed framing headers and using `Body.Empty` for zero-byte payloads. -/
-def toStdResponse (resp : HttpResponse HttpBody) :
-    Std.Async.Async (Std.Http.Response Std.Http.Body.Any) := do
+rejecting interim `1xx` statuses and invalid headers instead of dropping them silently. -/
+def toStdResponse? (resp : HttpResponse HttpBody) :
+    Std.Async.Async (Except String (Std.Http.Response Std.Http.Body.Any)) := do
+  if resp.status.isInformational then
+    return .error "handler returned interim 1xx status"
   let (bytes, defaultCt?) := encodeWireBody resp.body
-  let baseHeaders := stripFramingHeaders (pairsToHeaders resp.headers)
-  let headers :=
-    match defaultCt? with
+  let baseHeaders ← match pairsToHeaders? resp.headers with
+    | .ok hs => pure (stripFramingHeaders hs)
+    | .error msg => return .error msg
+  let headers ← match defaultCt? with
     | some ct =>
-      if baseHeaders.contains Std.Http.Header.Name.contentType then baseHeaders
-      else (baseHeaders.insert? "content-type" ct).getD baseHeaders
-    | none => baseHeaders
+      if baseHeaders.contains Std.Http.Header.Name.contentType then pure baseHeaders
+      else
+        match baseHeaders.insert? "content-type" ct with
+        | some next => pure next
+        | none => return .error s!"invalid Content-Type header '{ct}'"
+    | none => pure baseHeaders
   if bytes.isEmpty then
     let stdResp : Std.Http.Response Std.Http.Body.Empty :=
-      { line := { status := resp.status, version := .v11, headers := headers }
-        body := {} }
-    return (stdResp : Std.Http.Response Std.Http.Body.Any)
-  else
-    let full ← Std.Http.Body.Full.ofByteArray bytes
+      { line := { status := resp.status, version := .v11, headers := headers }, body := {} }
+    return .ok (stdResp : Std.Http.Response Std.Http.Body.Any)
+  let full ← Std.Http.Body.Full.ofByteArray bytes
+  let stdResp : Std.Http.Response Std.Http.Body.Full :=
+    { line := { status := resp.status, version := .v11, headers := headers }, body := full }
+  return .ok (stdResp : Std.Http.Response Std.Http.Body.Any)
+
+/-- Convert a pure `HttpResponse HttpBody` into a `Std.Http.Response Std.Http.Body.Any`.
+On invalid headers or interim `1xx` status, emits a clean `500 Internal Server Error` response
+instead of silently dropping headers. -/
+def toStdResponse (resp : HttpResponse HttpBody) :
+    Std.Async.Async (Std.Http.Response Std.Http.Body.Any) := do
+  match ← toStdResponse? resp with
+  | .ok stdResp => return stdResp
+  | .error _ =>
+    let errBytes := (Lean.Json.compress (Lean.Json.mkObj
+      [("code", "internal_error"), ("message", "internal server error")])).toUTF8
+    let full ← Std.Http.Body.Full.ofByteArray errBytes
+    let base := (Std.Http.Headers.empty.insert? "content-type" "application/json").getD .empty
     let stdResp : Std.Http.Response Std.Http.Body.Full :=
-      { line := { status := resp.status, version := .v11, headers := headers }
-        body := full }
+      { line := { status := .internalServerError, version := .v11, headers := base }, body := full }
     return (stdResp : Std.Http.Response Std.Http.Body.Any)
 
 /-- Join a reverse-ordered list of byte chunks into a single contiguous `ByteArray`

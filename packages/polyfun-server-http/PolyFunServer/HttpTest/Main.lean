@@ -393,6 +393,80 @@ private def runPoolConcurrencyTests : IO Unit := do
     let (curFinal, _) ← stats.atomically get
     assertEq "all handlers exited after concurrency tests" curFinal 0
 
+private def runCodecAndTimeoutRegressionTests : IO Unit := do
+  let smallSrvCfg := ServerConfig.loopbackEphemeral (maxBodyBytes := 1024)
+  assertEq "effectiveHttpConfig maxBodySize bounded"
+    smallSrvCfg.effectiveHttpConfig.maxBodySize (1024 + 4096)
+  assertEq "effectiveHttpConfig maxChunkSize bounded"
+    smallSrvCfg.effectiveHttpConfig.maxChunkSize 4096
+  for _ in [0:50] do
+    match ← Std.Async.Async.block (withTimeout (some 100) (pure (.ok (42 : Nat)))) with
+    | .ok n => assertEq "withTimeout stress value" n 42
+    | .error e => throw (IO.userError s!"spurious withTimeout error: {e}")
+  let connectHead : Std.Http.Request.Head :=
+    { method := .connect, version := .v11
+      uri := .originForm { segments := #[], absolute := true } none, headers := .empty }
+  assertEq "validateRequestTarget rejects CONNECT" (validateRequestTarget connectHead).isOk false
+  let authHead : Std.Http.Request.Head :=
+    { method := .get, version := .v11
+      uri := .authorityForm
+        { host := .ipv4 (Std.Net.IPv4Addr.ofParts 127 0 0 1), port := .value 443 }
+      headers := .empty }
+  assertEq "validateRequestTarget rejects authorityForm"
+    (validateRequestTarget authHead).isOk false
+  assertEq "toStdRequestHead rejects [\"\"] path"
+    (toStdRequestHead "127.0.0.1:80" ⟨.get, [""], [], [], .empty, none⟩).isOk false
+  match ← Std.Async.Async.block (toStdResponse? ⟨.ok, [("bad\r\nhdr", "x")], .empty⟩) with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError "expected toStdResponse? error on invalid header")
+
+private def runPoolAndAppRegressionTests : IO Unit := do
+  let (mockCli, mockSrv) ← Std.Http.Internal.Mock.new
+  let srvMockTask ← IO.asTask do
+    Std.Async.Async.block do
+      let _ ← mockSrv.recv?
+      let respStr :=
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nmock"
+      mockSrv.send respStr.toUTF8
+      Std.Http.Transport.close mockSrv
+  TransportPool.withPool { client := ClientConfig.loopback 0, maxIdle := 1 }
+      (fun _ ↦ pure (.ok mockCli)) fun mpool ↦ do
+    match ← mpool.send ⟨.get, ["m"], [], [], .empty, none⟩ with
+    | .ok r => assertEq "Mock TransportPool status" r.status.toCode 200
+    | .error e => throw (IO.userError s!"Mock TransportPool error: {e}")
+  let _ ← IO.wait srvMockTask
+  match ← Std.Async.Async.block (resolveTarget (ClientConfig.forHost "localhost" 8080)) with
+  | .ok addrs =>
+    if addrs.isEmpty then throw (IO.userError "expected localhost DNS addresses")
+  | .error e => throw (IO.userError s!"DNS resolve localhost failed: {e}")
+  -- releaseSocket evicts expired idle sockets before enforcing maxIdle.
+  withRawServer [
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true)
+  ] fun evPort evAccepts ↦ do
+    HttpPool.withPool { client := ClientConfig.loopback evPort, maxIdle := 1, idleTimeoutMs := 25 }
+        fun pool ↦ do
+      let _ ← pool.send ⟨.get, ["a"], [], [], .empty, none⟩
+      IO.sleep 45
+      let _ ← pool.send ⟨.get, ["b"], [], [], .empty, none⟩
+      let _ ← pool.send ⟨.get, ["c"], [], [], .empty, none⟩
+      assertEq "releaseSocket evicted expired socket and reused fresh" (← evAccepts.get) 2
+  let app :=
+    (HttpApp.ofApi testApi testHandlers)
+      |>.withStaticJsonRoute ["meta", "spec"] (Lean.Json.mkObj [("ok", true)])
+      |>.withSecurityHeaders {}
+  let tc ← testClient app
+  match ← tc.send ⟨.get, ["meta", "spec"], [], [], .empty, none⟩ with
+  | .ok r =>
+    assertEq "testClient static route 200" r.status.toCode 200
+    assertEq "testClient security header"
+      (lookupHeader r.headers "x-content-type-options") (some "nosniff")
+  | .error e => throw (IO.userError s!"testClient static route error: {e}")
+  match ← ExceptT.run (tc.apiClient testApi).left with
+  | .ok (.ok body) => assertEq "testClient typed apiClient" body.text "alive"
+  | other => throw (IO.userError s!"testClient typed error: {repr other}")
+
 /-- Run all live loopback HTTP/1.1 tests. -/
 def runTests : IO Unit := do
   -- Sanity-check wall and monotonic clocks.
@@ -568,6 +642,9 @@ def runTests : IO Unit := do
   runMiddlewareTests
   -- 10g. Run streaming body and SSE tests.
   runStreamTests
+  -- 10h. Run transport/codec/pool/timeout/DNS/HttpApp regression tests.
+  runCodecAndTimeoutRegressionTests
+  runPoolAndAppRegressionTests
   -- 11. Verify withServer propagates action exceptions cleanly after shutdown.
   let propagated ←
     try

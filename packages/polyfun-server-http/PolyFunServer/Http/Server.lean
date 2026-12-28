@@ -60,13 +60,10 @@ def toStdHandler (handler : Handler IO (HttpWire HttpBody))
     (onHandlerError : IO.Error → IO Unit := fun _ ↦ pure ()) :
     Std.Http.Server.StatelessHandler :=
   Std.Http.Server.Handler.ofFn fun stdReq ↦ do
-    match stdReq.line.uri with
-    | .asteriskForm =>
-      toStdResponse
-        (HttpError.badRequest "asterisk-form request target is not supported").toHttpResponse
-    | _ =>
-      let bodyBytes? ← readBoundedBody stdReq.body maxBodyBytes
-      match bodyBytes? with
+    match validateRequestTarget stdReq.line with
+    | .error err => toStdResponse err.toHttpResponse
+    | .ok () =>
+      match ← readBoundedBody stdReq.body maxBodyBytes with
       | .cancelled =>
         throw (IO.userError "request cancelled while reading body")
       | .tooLarge =>
@@ -89,7 +86,11 @@ def toStdHandler (handler : Handler IO (HttpWire HttpBody))
             catch err =>
               try onHandlerError err catch _ => pure ()
               pure (HttpError.internalServerError "internal server error").toHttpResponse
-          toStdResponse wireResp
+          match ← toStdResponse? wireResp with
+          | .ok stdResp => pure stdResp
+          | .error msg =>
+            try onHandlerError (IO.userError msg) catch _ => pure ()
+            toStdResponse (HttpError.internalServerError "internal server error").toHttpResponse
 
 /-- Start an asynchronous HTTP/1.1 server bound to `config.socketAddress`. -/
 def startServer (config : ServerConfig) (handler : Handler IO (HttpWire HttpBody)) :

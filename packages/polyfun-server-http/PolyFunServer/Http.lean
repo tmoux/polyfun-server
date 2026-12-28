@@ -9,11 +9,12 @@ public import PolyFunServer.Http.Server
 public import PolyFunServer.Http.Stream
 public import PolyFunServer.Http.Client
 public import PolyFunServer.Http.Pool
+public import PolyFunServer.Http.App
 
 /-!
 # `PolyFunServer.Http`
 
-HTTP/1.1 I/O runtime, wall clocks, wire translation codecs, TCP client, and keep-alive
-connection pool (`HttpPool`) bridging `PolyFunServer.Api` onto Lean's `Std.Http.Server`
-and `Std.Async.TCP`.
+HTTP/1.1 I/O runtime, wall clocks, wire translation codecs, middleware, observability,
+`Async`-native streaming, transport-generic client/pool, `HttpApp`, and `HttpClient` bridging
+`PolyFunServer.Api` onto Lean's `Std.Http.Server` and `Std.Async`.
 -/

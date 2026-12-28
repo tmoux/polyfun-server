@@ -39,9 +39,7 @@ private def echoHandler : Handler IO (HttpWire HttpBody) :=
       pure ⟨.ok, [("x-frame-options", "SAMEORIGIN"), ("content-length", "22")],
         .raw "text/plain" s!"ip={ip};body=0123456789".toUTF8⟩⟩
 
-/-- Run all middleware and observability tests. -/
-def runMiddlewareTests : IO Unit := do
-  -- 1. CORS: preflight 204, credentials safety (including Origin: *), duplicate Origin, Vary.
+private def runCorsTests : IO Unit := do
   let corsCfg : CorsConfig :=
     { allowedOrigins := ["https://app.example"]
       allowCredentials := true
@@ -73,13 +71,27 @@ def runMiddlewareTests : IO Unit := do
       [("origin", "https://evil.example"), ("access-control-request-method", "POST")],
       .empty, none⟩
   checkEq "CORS disallowed preflight status" badPfResp.status.toCode 403
-  checkEq "CORS disallowed preflight Vary" (lookupHeader badPfResp.headers "vary") (some "Origin")
+  checkEq "CORS disallowed preflight Vary" (lookupHeader badPfResp.headers "vary")
+    (some "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
   let dupOriginResp ← corsH
     ⟨.options, ["items"], [],
       [("origin", "https://app.example"), ("origin", "https://evil.example"),
        ("access-control-request-method", "POST")],
       .empty, none⟩
   checkEq "CORS duplicate Origin preflight rejected" dupOriginResp.status.toCode 403
+  let badMethodResp ← corsH
+    ⟨.options, ["items"], [],
+      [("origin", "https://app.example"), ("access-control-request-method", "DELETE")],
+      .empty, none⟩
+  checkEq "CORS disallowed method preflight rejected" badMethodResp.status.toCode 403
+  checkEq "CORS disallowed preflight Vary" (lookupHeader badMethodResp.headers "vary")
+    (some "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+  let dupMethodResp ← corsH
+    ⟨.options, ["items"], [],
+      [("origin", "https://app.example"), ("access-control-request-method", "GET"),
+       ("access-control-request-method", "DELETE")],
+      .empty, none⟩
+  checkEq "CORS duplicate method preflight rejected" dupMethodResp.status.toCode 403
   let starCredCfg : CorsConfig := { allowedOrigins := ["*"], allowCredentials := true }
   checkEq "CORS wildcard + credentials rejected (named origin)"
     (starCredCfg.resolveOrigin "https://any.example") none
@@ -94,7 +106,8 @@ def runMiddlewareTests : IO Unit := do
   let noOrigResp ← corsH ⟨.get, ["items"], [], [], .empty, none⟩
   checkEq "CORS missing Origin still emits Vary" (lookupHeader noOrigResp.headers "vary")
     (some "Origin")
-  -- 2. Security headers preserve existing handler headers and add CSP + Referrer-Policy.
+
+private def runSecurityAndProxyTests : IO Unit := do
   let secH := (securityHeadersMiddleware
     { hsts := some "max-age=31536000", contentSecurityPolicy := some "default-src 'none'" }).apply
     echoHandler
@@ -108,9 +121,8 @@ def runMiddlewareTests : IO Unit := do
     (some "default-src 'none'")
   checkEq "HSTS added" (lookupHeader secResp.headers "strict-transport-security")
     (some "max-age=31536000")
-  -- 3. Trusted proxy: IPv4/IPv6 port stripping, case folding, right-to-left walk, untrusted peer.
   let proxyCfg : TrustedProxyConfig :=
-    { trustedProxies := ["10.0.0.1", "10.0.0.2", "2001:DB8::1"] }
+    { trustedProxies := ["10.0.0.1", "10.0.0.2", "2001:0DB8::0001"] }
   let proxyH := (trustedProxyMiddleware proxyCfg).apply echoHandler
   let trustedReq : HttpRequest HttpBody :=
     ⟨.get, [], [],
@@ -127,7 +139,13 @@ def runMiddlewareTests : IO Unit := do
     (.raw "text/plain" "ip=198.51.100.5;body=0123456789".toUTF8)
   checkEq "stripAddressPort rejects malformed suffixes" (stripAddressPort "[::1]junk") none
   checkEq "stripAddressPort rejects non-digit port" (stripAddressPort "127.0.0.1:abc") none
-  -- 4. Compression hook: multi-header Accept-Encoding, duplicate q=0, no-transform, Content-Length.
+  checkEq "stripAddressPort rejects out-of-range port" (stripAddressPort "127.0.0.1:99999") none
+  checkEq "stripAddressPort rejects bracketed IPv4" (stripAddressPort "[127.0.0.1]:80") none
+  checkEq "stripAddressPort rejects invalid IPv6" (stripAddressPort "not:an:ip:junk") none
+  checkEq "stripAddressPort canonicalizes IPv6" (stripAddressPort "[2001:0DB8::0001]:443")
+    (some "2001:db8::1")
+
+private def runCompressionTests : IO Unit := do
   let compH := (compressionMiddleware testCompressor).apply echoHandler
   let compResp ← compH
     ⟨.get, [], [], [("accept-encoding", "gzip"), ("accept-encoding", "fakezip;q=0.5")],
@@ -137,6 +155,20 @@ def runMiddlewareTests : IO Unit := do
   checkEq "compressed vary" (lookupHeader compResp.headers "vary") (some "Accept-Encoding")
   checkEq "compressed strips Content-Length" (lookupHeader compResp.headers "content-length") none
   checkEq "compressed body" compResp.body (.raw "text/plain" (ByteArray.mk #[0xF0, 0x9F]))
+  let headCompResp ← compH
+    ⟨.head, [], [], [("accept-encoding", "fakezip")], .empty, none⟩
+  checkEq "HEAD skips compression" (lookupHeader headCompResp.headers "content-encoding") none
+  let etagResp := compressResponse testCompressor true
+    ⟨.ok, [("etag", "\"abc\"")], .raw "text/plain" "0123456789".toUTF8⟩
+  checkEq "strong ETag weakened on compress" (lookupHeader etagResp.headers "etag")
+    (some "W/\"abc\"")
+  let weakEtagResp := compressResponse testCompressor true
+    ⟨.ok, [("etag", "W/\"abc\"")], .raw "text/plain" "0123456789".toUTF8⟩
+  checkEq "weak ETag preserved on compress" (lookupHeader weakEtagResp.headers "etag")
+    (some "W/\"abc\"")
+  let emptyEtagResp := compressResponse testCompressor true
+    ⟨.ok, [("etag", "")], .raw "text/plain" "0123456789".toUTF8⟩
+  checkEq "empty ETag unchanged on compress" (lookupHeader emptyEtagResp.headers "etag") (some "")
   let dupZeroResp ← compH
     ⟨.get, [], [], [("accept-encoding", "fakezip;q=1, fakezip;q=0")], .empty, none⟩
   checkEq "duplicate q=0 denies compression" (lookupHeader dupZeroResp.headers "content-encoding")
@@ -148,7 +180,8 @@ def runMiddlewareTests : IO Unit := do
       .raw "text/plain" "0123456789".toUTF8⟩
   checkEq "no-transform skips compression" (lookupHeader noTransResp.headers "content-encoding")
     none
-  -- 5. Structured logging: X-Request-Id propagation, invalid replacement, exception logging.
+
+private def runLoggingAndMetricsTests : IO Unit := do
   let logs ← IO.mkRef ([] : List RequestLogEvent)
   let logH ← withRequestLogging echoHandler fun ev ↦ logs.modify (ev :: ·)
   let lr1 ← logH ⟨.get, ["a"], [], [("x-request-id", "trace-42")], .empty, some "127.0.0.1:99"⟩
@@ -159,7 +192,12 @@ def runMiddlewareTests : IO Unit := do
   let recorded ← logs.get
   checkEq "three log events emitted (including throw)" recorded.length 3
   checkEq "throwing request logged with status 500" (recorded.head?.map (·.status)) (some 500)
-  -- 6. Metrics counts 2xx, 5xx, inFlight returns to 0.
+  let pureSrv : PFunctor.Handler Id (HttpWire HttpBody) :=
+    ⟨fun _ ↦ (⟨.ok, [], .empty⟩ : Id (HttpResponse HttpBody))⟩
+  let (trResp, trLog) :=
+    (withRequestLogTrace pureSrv (fun _ ↦ "t-1") ⟨.get, ["p"], [], [], .empty, none⟩).run
+  checkEq "withRequestLogTrace preserves status" trResp.status.toCode 200
+  checkEq "withRequestLogTrace emits 1 event" trLog.length 1
   let metrics ← ServerMetrics.new
   let metH := withMetrics metrics echoHandler
   let _ ← metH ⟨.get, [], [], [], .empty, none⟩
@@ -169,7 +207,8 @@ def runMiddlewareTests : IO Unit := do
   checkEq "metrics status2xx" snap.status2xx 1
   checkEq "metrics status5xx" snap.status5xx 1
   checkEq "metrics inFlight" snap.inFlight 0
-  -- 7. Concurrency cap rejects excess in-flight request with 503 + Retry-After.
+
+private def runAdmissionAndTimeoutTests : IO Unit := do
   let entered ← IO.Promise.new (α := Unit)
   let release ← IO.Promise.new (α := Unit)
   let gatedH : Handler IO (HttpWire HttpBody) :=
@@ -184,11 +223,9 @@ def runMiddlewareTests : IO Unit := do
   checkEq "concurrency cap 503" busyResp.status.toCode 503
   checkEq "concurrency cap Retry-After" (lookupHeader busyResp.headers "retry-after") (some "2")
   release.resolve ()
-  let r1 ← IO.wait t1
-  match r1 with
+  match ← IO.wait t1 with
   | .ok resp => checkEq "first request completed" resp.status.toCode 200
   | .error e => throw e
-  -- 8. Bounded timeout (0ms immediate 504 without running handler; slow 504 holds slot).
   let zeroCalls ← IO.mkRef 0
   let zeroH : Handler IO (HttpWire HttpBody) :=
     ⟨fun _ ↦ do
@@ -197,20 +234,22 @@ def runMiddlewareTests : IO Unit := do
   let zeroToResp ← (withRequestTimeout 0 zeroH) ⟨.get, [], [], [], .empty, none⟩
   checkEq "timeoutMs=0 returns 504" zeroToResp.status.toCode 504
   checkEq "timeoutMs=0 does not invoke handler" (← zeroCalls.get) 0
+  let bigToResp ← (withRequestTimeout (2 ^ 32) zeroH) ⟨.get, [], [], [], .empty, none⟩
+  checkEq "timeoutMs=2^32 does not wrap to 0ms" bigToResp.status.toCode 200
   let toH := withRequestTimeout 40 echoHandler
-  let fastResp ← toH ⟨.get, [], [], [], .empty, none⟩
-  checkEq "fast request 200" fastResp.status.toCode 200
-  let slowResp ← toH ⟨.get, ["slow"], [], [], .empty, none⟩
-  checkEq "slow request 504" slowResp.status.toCode 504
+  checkEq "fast request 200" (← toH ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
+  checkEq "slow request 504" (← toH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
   let boundedH ← withBoundedRequestTimeout 1 40 3 echoHandler
-  let bSlow ← boundedH ⟨.get, ["slow"], [], [], .empty, none⟩
-  checkEq "bounded slow request 504" bSlow.status.toCode 504
-  let bWhileRunning ← boundedH ⟨.get, [], [], [], .empty, none⟩
-  checkEq "timed-out thread still holds concurrency slot (503)" bWhileRunning.status.toCode 503
+  checkEq "bounded slow request 504"
+    (← boundedH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
+  checkEq "timed-out thread still holds concurrency slot (503)"
+    (← boundedH ⟨.get, [], [], [], .empty, none⟩).status.toCode 503
   IO.sleep 260
-  let bAfter ← boundedH ⟨.get, [], [], [], .empty, none⟩
-  checkEq "slot released after timed-out handler finishes" bAfter.status.toCode 200
-  -- 9. Live TCP test combining middleware stack with `withServer`.
+  checkEq "slot released after timed-out handler finishes"
+    (← boundedH ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
+
+private def runLiveMiddlewareTest : IO Unit := do
+  let corsCfg : CorsConfig := { allowedOrigins := ["https://app.example"] }
   let liveHandler :=
     (securityHeadersMiddleware {}).apply ((corsMiddleware corsCfg).apply echoHandler)
   withServer ServerConfig.loopbackEphemeral liveHandler fun srv ↦ do
@@ -227,6 +266,15 @@ def runMiddlewareTests : IO Unit := do
       checkEq "live nosniff header" (lookupHeader r.headers "x-content-type-options")
         (some "nosniff")
     | .error e => throw (IO.userError s!"live middleware error: {e}")
+
+/-- Run all middleware and observability tests. -/
+def runMiddlewareTests : IO Unit := do
+  runCorsTests
+  runSecurityAndProxyTests
+  runCompressionTests
+  runLoggingAndMetricsTests
+  runAdmissionAndTimeoutTests
+  runLiveMiddlewareTest
   IO.println "PolyFunServer.Http middleware & observability tests passed!"
 
 end PolyFunServer.HttpTest

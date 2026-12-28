@@ -14,11 +14,23 @@ HTTP/1.1 client (`ClientConfig`), building directly on Lean's `Std.Net` and `Std
 
 namespace PolyFunServer.Http
 
+/-- Compute HTTP/1.1 wire body allowance with bounded framing headroom above `maxBodyBytes`
+so exact payload caps return structured `413` / `responseTooLarge` errors without inflating
+small limits to a 64 MiB floor. -/
+def wireBodyAllowance (maxBodyBytes : Nat) : Nat :=
+  maxBodyBytes + max 4096 (min maxBodyBytes (64 * 1024))
+
 /-- Combine an IP address and port into a `Std.Net.SocketAddress`. -/
 def mkSocketAddress (host : Std.Net.IPAddr) (port : UInt16) : Std.Net.SocketAddress :=
   match host with
   | .v4 ip => .v4 ⟨ip, port⟩
   | .v6 ip => .v6 ⟨ip, port⟩
+
+/-- Format a host string and port as an HTTP `Host` header value, bracketing bare IPv6 literals. -/
+def formatHostHeader (host : String) (port : UInt16) : String :=
+  let h := host.trimAscii.toString
+  if h.contains ':' && !h.startsWith "[" then s!"[{h}]:{port}"
+  else s!"{h}:{port}"
 
 /-- Configuration for starting an HTTP/1.1 server with `startServer` or `serveBlocking`. -/
 structure ServerConfig where
@@ -47,15 +59,13 @@ def loopbackEphemeral (maxBodyBytes : Nat := 1024 * 1024) : ServerConfig :=
 def socketAddress (cfg : ServerConfig) : Std.Net.SocketAddress :=
   mkSocketAddress cfg.host cfg.port
 
-/-- Derive the effective `Std.Http.Config`, giving the H1 wire parser framing headroom above
-`maxBodyBytes` so `toStdHandler` can enforce the exact decoded payload limit with structured
-JSON `413` responses (including for chunked transfer encoding). -/
+/-- Derive the effective `Std.Http.Config`, giving the H1 wire parser bounded framing headroom
+above `maxBodyBytes` (without a 64 MiB floor) so `toStdHandler` can enforce the exact payload cap
+with structured JSON `413` responses. -/
 def effectiveHttpConfig (cfg : ServerConfig) : Std.Http.Config :=
-  let wireAllowance :=
-    max cfg.httpConfig.maxBodySize (cfg.maxBodyBytes + max 4096 cfg.maxBodyBytes)
   { cfg.httpConfig with
-    maxBodySize := wireAllowance
-    maxChunkSize := max cfg.httpConfig.maxChunkSize cfg.maxBodyBytes }
+    maxBodySize := wireBodyAllowance cfg.maxBodyBytes
+    maxChunkSize := max 4096 (min cfg.httpConfig.maxChunkSize cfg.maxBodyBytes) }
 
 end ServerConfig
 
@@ -63,9 +73,11 @@ end ServerConfig
 structure ClientConfig where
   /-- Target IP address (defaults to IPv4 loopback `127.0.0.1`). -/
   host : Std.Net.IPAddr := .v4 (.ofParts 127 0 0 1)
+  /-- Optional DNS hostname or IP string overriding `host` (resolved via `Std.Async.DNS`). -/
+  hostName? : Option String := none
   /-- Target TCP port. -/
   port : UInt16 := 8080
-  /-- Optional explicit `Host` header value; defaults to `host:port` (or `[ipv6]:port`). -/
+  /-- Optional explicit `Host` header value; defaults to `hostName:port` or `host:port`. -/
   hostHeader : Option String := none
   /-- Maximum response body size in bytes. -/
   maxResponseBytes : Nat := 8 * 1024 * 1024
@@ -88,13 +100,25 @@ def loopback (port : UInt16) (maxResponseBytes : Nat := 8 * 1024 * 1024) : Clien
     port := port
     maxResponseBytes := maxResponseBytes }
 
+/-- Client configuration targeting a DNS hostname or IP string resolved asynchronously. -/
+def forHost (host : String) (port : UInt16) (maxResponseBytes : Nat := 8 * 1024 * 1024) :
+    ClientConfig :=
+  { hostName? := some host
+    port := port
+    maxResponseBytes := maxResponseBytes }
+
 /-- Combine `host` and `port` into a `Std.Net.SocketAddress`. -/
 def socketAddress (cfg : ClientConfig) : Std.Net.SocketAddress :=
   mkSocketAddress cfg.host cfg.port
 
 /-- Effective `Host` header value sent when the request does not already specify one. -/
 def effectiveHostHeader (cfg : ClientConfig) : String :=
-  cfg.hostHeader.getD (toString cfg.socketAddress)
+  match cfg.hostHeader with
+  | some h => h
+  | none =>
+    match cfg.hostName? with
+    | some h => formatHostHeader h cfg.port
+    | none => toString cfg.socketAddress
 
 end ClientConfig
 
