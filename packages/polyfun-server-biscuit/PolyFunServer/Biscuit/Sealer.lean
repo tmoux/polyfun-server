@@ -308,16 +308,21 @@ def mintBiscuit (suite : SignatureSuite m) (kr : BiscuitKeyRing) (cfg : BiscuitC
       { raw, rootAlg := some sk.algorithm, symbols := nextTokenSt, blocks := #[blk] }
     pure (.ok ⟨tok.toBytes⟩)
 
-/-- Decode a raw Biscuit token header, resolve its root key in `kr`, and verify its signature
-chain. -/
+/-- Decode a raw Biscuit token once, resolve its root key in `kr`, verify its signature chain,
+and parse its signed blocks. -/
 private def parseWithKeyRing (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
     (cfg : BiscuitConfig) (allowSealed : Bool) (tok : BiscuitToken) :
     Except (BiscuitError E) (RawToken × _root_.Biscuit.Token) := do
   let raw ← (decodeRawToken tok.bytes cfg.decodeLimits).mapError (.biscuit ∘ .decode)
   let some rootPk := kr.lookup raw.rootKeyId | throw (.unknownRootKey raw.rootKeyId)
-  let parsed ← (_root_.Biscuit.parseToken suite rootPk tok.bytes allowSealed cfg.decodeLimits)
-    |>.mapError .biscuit
-  pure (raw, parsed)
+  if let .error e := _root_.Biscuit.Crypto.verifyChain suite rootPk raw allowSealed then
+    throw (.biscuit (.crypto e))
+  let (tokenSt, decodedBlocks) ←
+    (_root_.Biscuit.parseSignedBlocksLoop cfg.decodeLimits 0
+      (raw.authority :: raw.blocks.toList) SymbolTable.empty
+      (Array.mkEmpty (1 + raw.blocks.size))).mapError .biscuit
+  pure (raw, { raw, rootAlg := some rootPk.algorithm, symbols := tokenSt,
+               blocks := decodedBlocks })
 
 /-- Offline client-side attenuation of an unsealed `BiscuitToken` using only public keys. -/
 def attenuateBiscuit (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg : BiscuitConfig)

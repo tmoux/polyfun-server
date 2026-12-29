@@ -31,6 +31,8 @@ structure BearerConfig where
   /-- Response header tagging protocol-level authentication errors so clients can
   distinguish them from typed `Except E α` endpoint responses. -/
   authErrorHeader : String := "x-auth-error"
+  /-- Optional upper bound on raw serialized bearer token byte length before decoding. -/
+  maxTokenBytes? : Option Nat := some 16384
   deriving DecidableEq, Repr
 
 /-- Typed machine-readable header tags emitted in `BearerConfig.authErrorHeader`. -/
@@ -171,9 +173,12 @@ def parseBearerRequest {Tok : Type} (cfg : BearerConfig) (tokCodec : TokenTextCo
       match stripAuthScheme cfg.scheme rawVal with
       | none => .error "invalid authorization scheme"
       | some rawTok =>
-        match tokCodec.ofText rawTok with
-        | .error msg => .error s!"malformed session token: {msg}"
-        | .ok tok => .ok ⟨some tok, { req with headers := strippedHeaders }⟩
+        if (cfg.maxTokenBytes?.any (rawTok.utf8ByteSize > ·)) then
+          .error "session token exceeds maximum size"
+        else
+          match tokCodec.ofText rawTok with
+          | .error msg => .error s!"malformed session token: {msg}"
+          | .ok tok => .ok ⟨some tok, { req with headers := strippedHeaders }⟩
 
 /-- Server-side HTTP transport middleware bridging `HttpWire HttpBody` onto `StatelessF`,
 precompiling `RouteTrie.compile api` once for state-miss hints. -/
@@ -235,6 +240,8 @@ def decodeBearerResponse {Tok : Type} (cfg : BearerConfig) (tokCodec : TokenText
     | some (rawTok, strippedHeaders) =>
       if (lookupHeader strippedHeaders cfg.newTokenHeader).isSome then
         .error (.badToken "duplicate response token header")
+      else if cfg.maxTokenBytes?.any (rawTok.utf8ByteSize > ·) then
+        .error (.badToken "response token exceeds maximum size")
       else
         match tokCodec.ofText rawTok with
         | .ok tok => .ok ⟨{ resp with headers := strippedHeaders }, some tok⟩
@@ -293,7 +300,9 @@ theorem decodeBearerResponse_attachNewToken (cfg : BearerConfig) (tokCodec : Tok
     (hDistinct : normalizeHeaderName cfg.newTokenHeader ≠ normalizeHeaderName cfg.authErrorHeader)
     (acc : Accepted Tok (HttpResponse HttpBody))
     (hNoErr : lookupHeader acc.body.headers cfg.authErrorHeader = none)
-    (hNoTok : lookupHeader acc.body.headers cfg.newTokenHeader = none) :
+    (hNoTok : lookupHeader acc.body.headers cfg.newTokenHeader = none)
+    (hNewTokSize : ∀ t, acc.newToken = some t →
+      cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false) :
     decodeBearerResponse cfg tokCodec (attachNewToken cfg tokCodec acc) = .ok acc := by
   rcases acc with ⟨body, _ | tok⟩
   · simp only [attachNewToken, decodeBearerResponse, hNoErr]
@@ -304,7 +313,7 @@ theorem decodeBearerResponse_attachNewToken (cfg : BearerConfig) (tokCodec : Tok
       rw [lookupHeader_cons_of_ne _ _ (by
         simpa [normalizeHeaderName, asciiToLower_idem] using hDistinct)]
       exact hNoErr
-    simp [attachNewToken, decodeBearerResponse, hErrNone, hNoTok]
+    simp [attachNewToken, decodeBearerResponse, hErrNone, hNoTok, hNewTokSize tok rfl]
 
 /-- Round-trip: `.expired` auth errors decode back to `.error .expired`. -/
 theorem decodeBearerResponse_authError_expired (api : ApiSpec S S) (cfg : BearerConfig)
@@ -394,7 +403,9 @@ theorem bearerClient_apply_bearerServer_apply {m : Type → Type v} [Monad m] [L
       TokErr RouteError))
     (env : Envelope Tok (HttpRequest HttpBody))
     (hNoAuth : lookupHeader env.body.headers cfg.authHeader = none)
-    (hNoLeadSp : ∀ t, env.token = some t → (tokCodec.toText t).toList.head? ≠ some ' ') :
+    (hNoLeadSp : ∀ t, env.token = some t → (tokCodec.toText t).toList.head? ≠ some ' ')
+    (hTokSize : ∀ t, env.token = some t →
+      cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false) :
     ((bearerClientMiddleware cfg tokCodec).andThen
       (bearerServerMiddleware api cfg tokCodec)).apply srv env =
       (srv env) >>= fun
@@ -415,7 +426,8 @@ theorem bearerClient_apply_bearerServer_apply {m : Type → Type v} [Monad m] [L
         extractHeader_eq_none_of_lookupHeader_none cfg.authHeader body.headers hNoAuth]
     | some tok =>
       simp [bearerClientLens, parseBearerRequest, hNoAuth,
-        stripAuthScheme_formatAuthScheme cfg.scheme (tokCodec.toText tok) (hNoLeadSp tok rfl)]
+        stripAuthScheme_formatAuthScheme cfg.scheme (tokCodec.toText tok) (hNoLeadSp tok rfl),
+        hTokSize tok rfl]
   rw [bearerServerMiddleware_apply, hParse]
   simp only [bearerClientLens, freeM_liftM_liftBind, map_eq_pure_bind, bind_assoc]
   congr 1; funext r; cases r <;> simp
@@ -429,14 +441,19 @@ theorem bearerClient_apply_bearerServer_ok {m : Type → Type v} [Monad m] [Lawf
     (env : Envelope Tok (HttpRequest HttpBody)) (acc : Accepted Tok (HttpResponse HttpBody))
     (hNoAuth : lookupHeader env.body.headers cfg.authHeader = none)
     (hNoLeadSp : ∀ t, env.token = some t → (tokCodec.toText t).toList.head? ≠ some ' ')
+    (hTokSize : ∀ t, env.token = some t →
+      cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false)
+    (hNewTokSize : ∀ t, acc.newToken = some t →
+      cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false)
     (hNoErr : lookupHeader acc.body.headers cfg.authErrorHeader = none)
     (hNoTok : lookupHeader acc.body.headers cfg.newTokenHeader = none)
     (hok : srv env = pure (.ok acc)) :
     ((bearerClientMiddleware cfg tokCodec).andThen
       (bearerServerMiddleware api cfg tokCodec)).apply srv env = pure (.ok acc) := by
-  rw [bearerClient_apply_bearerServer_apply api cfg tokCodec srv env hNoAuth hNoLeadSp, hok,
-    pure_bind]
-  exact congrArg pure (decodeBearerResponse_attachNewToken cfg tokCodec hDistinct acc hNoErr hNoTok)
+  rw [bearerClient_apply_bearerServer_apply api cfg tokCodec srv env hNoAuth hNoLeadSp hTokSize,
+    hok, pure_bind]
+  exact congrArg pure
+    (decodeBearerResponse_attachNewToken cfg tokCodec hDistinct acc hNoErr hNoTok hNewTokSize)
 
 end Laws
 

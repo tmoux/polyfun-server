@@ -58,6 +58,11 @@ opaque tlsEngineNewClient (ctx : @& TlsClientCtx) (serverName : @& String) : IO 
 @[extern "polyfun_tls_engine_feed"]
 opaque tlsEngineFeed (engine : @& TlsEngine) (data : @& ByteArray) : IO Unit
 
+/-- Notify the engine's read BIO that the underlying transport reached EOF so OpenSSL
+distinguishes authenticated `close_notify` from unauthenticated truncation. -/
+@[extern "polyfun_tls_engine_signal_eof"]
+opaque tlsEngineSignalEof (engine : @& TlsEngine) : IO Unit
+
 /-- Advance the TLS handshake by one non-blocking step, returning `(done, hasPendingOut)`. -/
 @[extern "polyfun_tls_engine_handshake_step"]
 opaque tlsEngineHandshakeStep (engine : @& TlsEngine) : IO (Bool × Bool)

@@ -318,6 +318,8 @@ example (s : SessionState) (req : HttpRequest HttpBody) (r : sessionApi.toTransi
 example (tok' : SealedToken)
     (srv : Handler Id (StatelessF SealedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
       (SealError DecodeError) RouteError))
+    (hNewTokSize : bearerCfg.maxTokenBytes?.any
+      ((TokenTextCodec.sealedToken.toText tok').utf8ByteSize > ·) = false)
     (hok : srv ⟨none, loginInnerEp.encodeRequest "alice"⟩ =
       pure (.ok ⟨loginInnerEp.encodeResponse (s := PUnit.unit) (p := "alice") "welcome:alice",
         some tok'⟩)) :
@@ -329,7 +331,31 @@ example (tok' : SealedToken)
   loginInnerEp.callHandleRecover_bearerServer_ok SessionClientError.auth SessionClientError.decode
     sessionApi bearerCfg TokenTextCodec.sealedToken (by decide) srv
     (SessionHandle.init SealedToken PUnit.unit) (some tok') "alice" "welcome:alice" []
-    rfl (fun _ h ↦ nomatch h) rfl rfl (fun _ ↦ rfl) hok
+    rfl (fun _ h ↦ nomatch h) (fun _ h ↦ nomatch h) (fun _ h ↦ by cases h; exact hNewTokSize)
+    rfl rfl (fun _ ↦ rfl) hok
+
+private def maxTokenBytesSpec : Spec :=
+  describe "BearerConfig.maxTokenBytes?" do
+    it "enforces exact boundary, rejects oversize, and allows none on req and resp" do
+      let tok : SealedToken := testSealer.mint ⟨.anon, 1, none⟩ ()
+      let txt := TokenTextCodec.sealedToken.toText tok
+      let sz := txt.utf8ByteSize
+      let req : HttpRequest HttpBody :=
+        ⟨.get, [], [], [(bearerCfg.authHeader, s!"Bearer {txt}")], .empty, none⟩
+      let resp : HttpResponse HttpBody :=
+        ⟨.ok, [(bearerCfg.newTokenHeader, txt)], .empty⟩
+      let cfgOver : BearerConfig := { bearerCfg with maxTokenBytes? := some (sz - 1) }
+      let cfgExact : BearerConfig := { bearerCfg with maxTokenBytes? := some sz }
+      let cfgNone : BearerConfig := { bearerCfg with maxTokenBytes? := none }
+      expect (parseBearerRequest cfgOver TokenTextCodec.sealedToken req matches .error _)
+      expect (parseBearerRequest cfgExact TokenTextCodec.sealedToken req matches .ok ⟨some _, _⟩)
+      expect (parseBearerRequest cfgNone TokenTextCodec.sealedToken req matches .ok ⟨some _, _⟩)
+      expect (decodeBearerResponse cfgOver TokenTextCodec.sealedToken resp matches
+        .error (.badToken _))
+      expect (decodeBearerResponse cfgExact TokenTextCodec.sealedToken resp matches
+        .ok ⟨_, some _⟩)
+      expect (decodeBearerResponse cfgNone TokenTextCodec.sealedToken resp matches
+        .ok ⟨_, some _⟩)
 
 private def recoverySpec : Spec :=
   describe "Token recovery and refinement" do
@@ -395,6 +421,7 @@ def spec : Spec :=
     sessionFlowSpec
     clientMountSpec
     sessionClientSpec
+    maxTokenBytesSpec
     recoverySpec
     errorPropagationSpec
 

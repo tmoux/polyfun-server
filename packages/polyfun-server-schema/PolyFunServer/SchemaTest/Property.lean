@@ -137,10 +137,43 @@ private def binaryAndEncodingSpec : Spec :=
           (parsePathSegments (renderPathSegments segs)).toOption == some segs)
         (seed := 1009) (numInst := 200) (maxSize := 12)
 
+private def edgeValuesSpec : Spec :=
+  describe "Boundary and Unicode edge cases" do
+    it "round-trips ±2^53 Int, Int64 bounds, control chars, non-BMP UTF-8, and nesting" do
+      let safeMax : Int := 9007199254740991
+      let ints : List Int :=
+        [ 0, -1, 1, safeMax, safeMax + 1, -safeMax, -(safeMax + 1)
+        , Int64.minValue.toInt, Int64.maxValue.toInt
+        , Int64.minValue.toInt - 1, Int64.maxValue.toInt + 1 ]
+      for i in ints do
+        expect (jsonWireOk i)
+        expect ((HasSchema.decodeBinaryBounded (α := Int)
+          (HasSchema.encodeBinary i) binaryLimits).toOption == some i)
+      let ctrlStr := String.ofList ((List.range 0x20).map Char.ofNat ++ [Char.ofNat 0x7F])
+      let specialBmp := String.ofList
+        [Char.ofNat 0x2028, Char.ofNat 0x2029, Char.ofNat 0xD7FF,
+         Char.ofNat 0xE000, Char.ofNat 0xFFFD]
+      let nonBmp := "hello-" ++
+        String.ofList [Char.ofNat 0x1F511, '-', Char.ofNat 0x1D11E, '-', Char.ofNat 0x10FFFF] ++
+        "-end"
+      for s in [ctrlStr, specialBmp, nonBmp, "\"\\\x08\x0c\n\r\t"] do
+        expect (jsonWireOk s)
+        expect ((HasSchema.decodeBinaryBounded (α := String)
+          (HasSchema.encodeBinary s) binaryLimits).toOption == some s)
+      let nested : JsonVal :=
+        JsonVal.objOfList
+          [ ("ints", JsonVal.arr (ints.map JsonVal.int))
+          , ("unicode", JsonVal.arr [JsonVal.str ctrlStr, JsonVal.str nonBmp])
+          , ("deep", JsonVal.objOfList [("inner", JsonVal.arr [JsonVal.null, JsonVal.bool true])]) ]
+      expect (jsonWireOk nested)
+      expect ((HasSchema.decodeBinaryBounded (α := JsonVal)
+        (HasSchema.encodeBinary nested) binaryLimits).toOption == some nested)
+
 /-- `LSpec` property-based test suite for `PolyFunServer.Schema`. -/
 def spec : Spec :=
   describe "Schema Properties" do
     codecJsonSpec
     binaryAndEncodingSpec
+    edgeValuesSpec
 
 end PolyFunServer.SchemaTest.Property

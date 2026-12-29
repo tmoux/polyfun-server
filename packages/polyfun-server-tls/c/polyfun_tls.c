@@ -384,7 +384,22 @@ LEAN_EXPORT lean_obj_res polyfun_tls_engine_read(b_lean_obj_arg eng_obj,
     return lean_io_result_mk_ok(
       mk_pair(lean_box(2), mk_pair(lean_alloc_sarray(1, 0, 0), lean_box((size_t)has_out))));
   }
+  if (err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) {
+    return mk_io_err("TLS read failed: unexpected EOF without close_notify");
+  }
   return mk_ssl_err("TLS read failed");
+}
+
+LEAN_EXPORT lean_obj_res polyfun_tls_engine_signal_eof(b_lean_obj_arg eng_obj,
+                                                       lean_obj_arg world) {
+  (void)world;
+  pf_tls_engine *eng = (pf_tls_engine *)lean_get_external_data(eng_obj);
+  pthread_mutex_lock(&eng->mu);
+  if (!eng->closed && eng->rbio) {
+    BIO_set_mem_eof_return(eng->rbio, 0);
+  }
+  pthread_mutex_unlock(&eng->mu);
+  return lean_io_result_mk_ok(lean_box(0));
 }
 
 LEAN_EXPORT lean_obj_res polyfun_tls_engine_write(b_lean_obj_arg eng_obj,

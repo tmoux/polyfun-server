@@ -115,6 +115,27 @@ def isSuccessStatus : Std.Http.Status → Bool
   | .other c => decide (200 ≤ c.code ∧ c.code < 300)
   | _ => false
 
+/-- Exposed 4xx/5xx error status predicate on `Std.Http.Status` (kernel-reducible). -/
+def isErrorStatus : Std.Http.Status → Bool
+  | .continue | .switchingProtocols | .processing | .earlyHints
+  | .ok | .created | .accepted | .nonAuthoritativeInformation | .noContent
+  | .resetContent | .partialContent | .multiStatus | .alreadyReported | .imUsed
+  | .multipleChoices | .movedPermanently | .found | .seeOther | .notModified
+  | .useProxy | .unused | .temporaryRedirect | .permanentRedirect => false
+  | .other c => decide (400 ≤ c.code ∧ c.code < 600)
+  | _ => true
+
+/-- Every 4xx/5xx error status is not a 2xx success status. -/
+theorem isSuccessStatus_eq_false_of_isErrorStatus {s : Std.Http.Status}
+    (h : isErrorStatus s = true) : isSuccessStatus s = false := by
+  cases s with
+  | other c =>
+    simp only [isErrorStatus, decide_eq_true_eq, UInt16.le_iff_toNat_le] at h
+    simp only [isSuccessStatus, decide_eq_false_iff_not, UInt16.lt_iff_toNat_lt]
+    intro ⟨_, hlt⟩
+    exact Nat.not_lt_of_ge h.1 (Nat.lt_trans hlt (by decide))
+  | _ => first | rfl | cases h
+
 /-- Compare two `Std.Http.Status` values by their RFC 9110 numeric status code. -/
 def statusCodeEq (a b : Std.Http.Status) : Bool :=
   a.toCode == b.toCode

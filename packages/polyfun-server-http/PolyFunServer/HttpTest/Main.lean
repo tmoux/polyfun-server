@@ -229,6 +229,12 @@ private def verifyMockStaleRetry
       throw (IO.userError s!"expected POST failure without retry, got {r.status.toCode}")
     checkEq "mock stale POST did not dial 2nd pair" (← postDials.get) 1
 
+private def allocClosedLoopbackPort : IO UInt16 :=
+  withServer ServerConfig.loopbackEphemeral ⟨fun _ ↦ pure ⟨.ok, [], .empty⟩⟩ fun srv ↦
+    match srv.localAddr with
+    | some addr => pure addr.port
+    | none => throw (IO.userError "expected bound localAddr on server")
+
 private def verifyMockPoolKeepAliveAndStale : IO Unit := do
   let tasks ← IO.mkRef ([] : List (Task (Except IO.Error Unit)))
   try
@@ -266,7 +272,8 @@ private def verifyPoolMiscAndClockEviction : IO Unit := do
       let _ ← pool.send ⟨.get, [], [], [], .empty, none⟩
       let _ ← pool.send ⟨.get, [], [], [], .empty, none⟩
       checkEq "maxIdle=0 opens new connection each time" (← max0Accepts.get) 2
-  let zeroConnCfg := { ClientConfig.loopback 1 with connectTimeoutMs := some 0 }
+  let closedPort ← allocClosedLoopbackPort
+  let zeroConnCfg := { ClientConfig.loopback closedPort with connectTimeoutMs := some 0 }
   match ← sendHttpRequest zeroConnCfg ⟨.get, [], [], [], .empty, none⟩ with
   | .error .timedOut => pure ()
   | other => throw (IO.userError s!"expected connectTimeoutMs=0 timedOut, got {repr other}")
@@ -414,7 +421,9 @@ private def verifyCloseWakeup (clientCfg : ClientConfig) (stats : Std.Mutex (Nat
   checkEq "all handlers exited after concurrency tests" curFinal 0
 
 private def verifyPoolConcurrency : IO Unit := do
-  HttpPool.withPool { client := ClientConfig.loopback 1, maxInFlight := some 0 } fun zeroPool ↦ do
+  let closedPort ← allocClosedLoopbackPort
+  HttpPool.withPool { client := ClientConfig.loopback closedPort, maxInFlight := some 0 }
+      fun zeroPool ↦ do
     match ← zeroPool.send ⟨.get, [], [], [], .empty, none⟩ with
     | .error (.ioError _) => pure ()
     | other => throw (IO.userError s!"expected maxInFlight=0 error, got {repr other}")
@@ -674,7 +683,8 @@ private def verifyLoopbackIntegration : IO Unit := do
       pure false
     catch _ => pure true
   checkEq "withServer propagates exception" propagated true
-  match ← sendHttpRequest (ClientConfig.loopback 1) ⟨.get, [], [], [], .empty, none⟩ with
+  let closedPort ← allocClosedLoopbackPort
+  match ← sendHttpRequest (ClientConfig.loopback closedPort) ⟨.get, [], [], [], .empty, none⟩ with
   | .error (.connectFailed _) => pure ()
   | other => throw (IO.userError s!"expected connectFailed, got {repr other}")
 

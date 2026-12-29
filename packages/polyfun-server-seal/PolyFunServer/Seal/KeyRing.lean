@@ -204,19 +204,9 @@ structure KeyedToken where
 
 namespace KeyedToken
 
-/-- Encode `kid` canonically into bytes for domain-separated MAC input and lossless text
-framing. -/
+/-- Encode `kid` canonically into bytes for domain-separated MAC input framing. -/
 def encodeKid (kid : String) : ByteArray :=
   (Schema.scalar .string).encodeBinary kid
-
-/-- Decode `kid` from canonical binary bytes. -/
-def decodeKid (bs : ByteArray) : Except DecodeError String :=
-  (Schema.scalar .string).decodeBinary bs
-
-/-- Decoding canonically encoded `kid` bytes recovers `kid`. -/
-@[simp] theorem decodeKid_encodeKid (kid : String) :
-    decodeKid (encodeKid kid) = .ok kid :=
-  Schema.decodeBinary_encodeBinary (Schema.scalar .string) kid
 
 /-- Domain-separation tag byte distinguishing `KeyedToken` MAC inputs from raw `Sealer.hmac`
 payloads even if a caller accidentally shares key bytes. -/
@@ -252,26 +242,17 @@ theorem domain_separation_disjoint (kid : String) (p₁ p₂ : ByteArray) :
 /-- Default upper bound on serialized `KeyedToken` text length (bytes) before parsing. -/
 def defaultMaxTokenBytes : Nat := 65536
 
-/-- Default upper bound on binary-encoded `kid` length (bytes) before decoding. -/
+/-- Default upper bound on UTF-8 `kid` length (bytes) before decoding. -/
 def defaultMaxKidBytes : Nat := 128
 
-/-- Decode `kid` with strict pre-decode size, varint-length, and string-length bounds. -/
-def decodeKidBounded (bs : ByteArray) (maxKidBytes : Nat := defaultMaxKidBytes) :
-    Except DecodeError String :=
-  if bs.size > maxKidBytes then
-    throw (.parseError "keyed token kid" "kid exceeds allowed size")
-  else
-    (Schema.scalar .string).decodeBinaryBounded bs
-      { maxVarintBytes := 10, maxStringLen := maxKidBytes, maxBytesLen := maxKidBytes }
-
-/-- Compact text form `b64url(encodeKid kid) "." b64url(payload) "." b64url(tag)`. -/
+/-- Compact text form `b64url(utf8(kid)) "." b64url(payload) "." b64url(tag)`. -/
 def toText (t : KeyedToken) : String :=
-  base64UrlEncode (encodeKid t.kid) ++ "." ++
+  base64UrlEncode t.kid.toUTF8 ++ "." ++
     base64UrlEncode t.payload ++ "." ++
     base64UrlEncode t.tag
 
 /-- Parse a dot-separated `KeyedToken`, optionally enforcing raw token and `kid` bounds before
-binary `kid` decoding or MAC verification. -/
+base64url/UTF-8 decoding or MAC verification. -/
 def ofTextWith (bounds? : Option (Nat × Nat)) (s : String) :
     Except DecodeError KeyedToken := do
   if let some (_, maxTokenBytes) := bounds? then
@@ -282,12 +263,15 @@ def ofTextWith (bounds? : Option (Nat × Nat)) (s : String) :
   let (payloadEnc, '.' :: tagEnc) := rest.span (· ≠ '.')
     | throw (.parseError "keyed token" "malformed keyed token")
   if '.' ∈ tagEnc then throw (.parseError "keyed token" "malformed keyed token")
-  let kid ← match bounds? with
-    | none => decodeKid (← base64UrlDecode (String.ofList kidEnc))
-    | some (maxKidBytes, _) =>
-      if kidEnc.length > ((maxKidBytes + 2) / 3) * 4 then
-        throw (.parseError "keyed token" "oversized keyed token kid")
-      decodeKidBounded (← base64UrlDecode (String.ofList kidEnc)) maxKidBytes
+  if let some (maxKidBytes, _) := bounds? then
+    if kidEnc.length > ((maxKidBytes + 2) / 3) * 4 then
+      throw (.parseError "keyed token" "oversized keyed token kid")
+  let kidBytes ← base64UrlDecode (String.ofList kidEnc)
+  if let some (maxKidBytes, _) := bounds? then
+    if kidBytes.size > maxKidBytes then
+      throw (.parseError "keyed token kid" "kid exceeds allowed size")
+  let some kid := String.fromUTF8? kidBytes
+    | throw (.parseError "keyed token kid" "invalid UTF-8")
   pure ⟨kid, ← base64UrlDecode (String.ofList payloadEnc),
     ← base64UrlDecode (String.ofList tagEnc)⟩
 
@@ -295,22 +279,33 @@ def ofTextWith (bounds? : Option (Nat × Nat)) (s : String) :
 def ofText (s : String) : Except DecodeError KeyedToken := ofTextWith none s
 
 /-- Parse a `KeyedToken` from untrusted text enforcing raw token length and `kid` bounds before
-invoking binary `kid` decoding or MAC verification. -/
+decoding `kid` or verifying the MAC. -/
 def ofTextBounded (s : String) (maxKidBytes : Nat := defaultMaxKidBytes)
     (maxTokenBytes : Nat := defaultMaxTokenBytes) : Except DecodeError KeyedToken :=
   ofTextWith (some (maxKidBytes, maxTokenBytes)) s
 
-/-- Kernel-verified round-trip soundness for `KeyedToken.ofText ∘ KeyedToken.toText`. -/
-@[simp] theorem ofText_toText (t : KeyedToken) : ofText t.toText = .ok t := by
+private theorem length_base64UrlEncodeBytes_le :
+    ∀ xs : List UInt8, (base64UrlEncodeBytes xs).length ≤ ((xs.length + 2) / 3) * 4
+  | [] => by simp [base64UrlEncodeBytes]
+  | [_] => by simp [base64UrlEncodeBytes]
+  | [_, _] => by simp [base64UrlEncodeBytes]
+  | _ :: _ :: _ :: rest => by
+    have ih := length_base64UrlEncodeBytes_le rest
+    simp only [base64UrlEncodeBytes, List.length_cons] at ih ⊢; omega
+
+private theorem ofTextWith_toText (t : KeyedToken) (bounds? : Option (Nat × Nat))
+    (hbounds : ∀ maxK maxT, bounds? = some (maxK, maxT) →
+      t.toText.utf8ByteSize ≤ maxT ∧ t.kid.toUTF8.size ≤ maxK) :
+    ofTextWith bounds? t.toText = .ok t := by
   have hlist : t.toText.toList =
-      base64UrlEncodeBytes (encodeKid t.kid).data.toList ++
+      base64UrlEncodeBytes t.kid.toUTF8.data.toList ++
         '.' :: (base64UrlEncodeBytes t.payload.data.toList ++
           '.' :: base64UrlEncodeBytes t.tag.data.toList) := by
     simp [toText, base64UrlEncode, String.toList_append, List.append_assoc]
   have hspan1 := SealedToken.span_ne_dot
     (ys := base64UrlEncodeBytes t.payload.data.toList ++
       '.' :: base64UrlEncodeBytes t.tag.data.toList)
-    (SealedToken.dot_not_mem_base64UrlEncodeBytes (encodeKid t.kid).data.toList)
+    (SealedToken.dot_not_mem_base64UrlEncodeBytes t.kid.toUTF8.data.toList)
   have hspan2 := SealedToken.span_ne_dot
     (ys := base64UrlEncodeBytes t.tag.data.toList)
     (SealedToken.dot_not_mem_base64UrlEncodeBytes t.payload.data.toList)
@@ -318,8 +313,38 @@ def ofTextBounded (s : String) (maxKidBytes : Nat := defaultMaxKidBytes)
   have hdec (bs : ByteArray) :
       base64UrlDecode (String.ofList (base64UrlEncodeBytes bs.data.toList)) = .ok bs :=
     base64UrlDecode_base64UrlEncode bs
-  simp [ofText, ofTextWith, hlist, hspan1, hspan2, hnoDot, hdec,
-    bind, Except.bind, pure, Except.pure]
+  have hutf8 : String.fromUTF8? t.kid.toByteArray = some t.kid := by
+    simp only [String.fromUTF8?, t.kid.isValidUTF8, ↓reduceDIte]; rfl
+  simp only [String.toUTF8_eq_toByteArray] at hlist hspan1
+  cases bounds? with
+  | none =>
+    simp [ofTextWith, hlist, hspan1, hspan2, hnoDot, hdec, hutf8,
+      bind, Except.bind, pure, Except.pure]
+  | some p =>
+    obtain ⟨htok, hkid⟩ := hbounds p.1 p.2 rfl
+    simp only [String.toUTF8_eq_toByteArray] at hkid
+    have h1 := length_base64UrlEncodeBytes_le t.kid.toByteArray.data.toList
+    have hsz : t.kid.toByteArray.data.toList.length ≤ p.1 := by
+      rw [Array.length_toList]; exact hkid
+    have hKidEnc : ¬((p.1 + 2) / 3) * 4 <
+        (base64UrlEncodeBytes t.kid.toByteArray.data.toList).length :=
+      Nat.not_lt_of_ge (Nat.le_trans h1 (Nat.mul_le_mul_right 4 (Nat.div_le_div_right (by omega))))
+    simp [ofTextWith, Nat.not_lt_of_ge htok, hlist, hspan1, hspan2, hnoDot, hKidEnc, hdec,
+      hutf8, bind, Except.bind, pure, Except.pure]
+    exact hkid
+
+/-- Kernel-verified round-trip soundness for `KeyedToken.ofText ∘ KeyedToken.toText`. -/
+@[simp] theorem ofText_toText (t : KeyedToken) : ofText t.toText = .ok t :=
+  ofTextWith_toText t none (by simp)
+
+/-- Kernel-verified round-trip soundness for `KeyedToken.ofTextBounded` whenever the serialized
+token and UTF-8 `kid` satisfy the configured byte limits. -/
+theorem ofTextBounded_toText (t : KeyedToken) (maxKidBytes maxTokenBytes : Nat)
+    (htok : t.toText.utf8ByteSize ≤ maxTokenBytes)
+    (hkid : t.kid.toUTF8.size ≤ maxKidBytes) :
+    ofTextBounded t.toText maxKidBytes maxTokenBytes = .ok t :=
+  ofTextWith_toText t (some (maxKidBytes, maxTokenBytes)) fun _ _ h ↦ by
+    cases h; exact ⟨htok, hkid⟩
 
 end KeyedToken
 

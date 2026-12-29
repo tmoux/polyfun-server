@@ -254,7 +254,8 @@ theorem base64UrlDecodeChars_base64UrlEncodeBytes (bs : List UInt8) :
 
 /-! ## Scalar text and JSON codec soundness -/
 
-private theorem toDigits_all_isDigit (n : Nat) :
+/-- Every character emitted by `Nat.toDigits 10` is an ASCII decimal digit. -/
+theorem toDigits_all_isDigit (n : Nat) :
     (Nat.toDigits 10 n).all Char.isDigit = true :=
   List.all_eq_true.mpr fun _ hc ↦ Nat.isDigit_of_mem_toDigits (b := 10) (by decide) (by decide) hc
 
@@ -273,7 +274,8 @@ private theorem parseStrictNat_repr (n : Nat) : parseStrictNat (Nat.repr n) = .o
   rw [Nat.toList_repr]
   simp [Nat.toDigits_ne_nil, toDigits_all_isDigit, Nat.ofDigitChars_ten_toDigits]
 
-private theorem parseStrictInt_repr (i : Int) : parseStrictInt (Int.repr i) = .ok i := by
+/-- `parseStrictInt` is a left inverse of `Int.repr`. -/
+theorem parseStrictInt_repr (i : Int) : parseStrictInt (Int.repr i) = .ok i := by
   rw [Int.repr_eq_ite]; cases i with
   | ofNat m =>
     obtain ⟨c, cs, hcons, hne⟩ := toDigits_head_ne_dash m

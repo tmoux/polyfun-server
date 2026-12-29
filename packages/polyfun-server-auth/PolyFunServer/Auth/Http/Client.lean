@@ -156,6 +156,10 @@ theorem _root_.PolyFunServer.Api.Endpoint.callHandleRecover_bearerServer_ok
     (p : RequestSpec.Params ep.parts) (resp : ep.Resp s p) (pfx : List String := [])
     (hNoAuth : lookupHeader (ep.encodeRequestWithPrefix pfx p).headers cfg.authHeader = none)
     (hNoLeadSp : ∀ t, h.token = some t → (tokCodec.toText t).toList.head? ≠ some ' ')
+    (hTokSize : ∀ t, h.token = some t →
+      cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false)
+    (hNewTokSize : ∀ t, newTok? = some t →
+      cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false)
     (hNoErr : lookupHeader (ep.encodeResponse resp).headers cfg.authErrorHeader = none)
     (hNoTok : lookupHeader (ep.encodeResponse resp).headers cfg.newTokenHeader = none)
     (hnew : ep.transition.usage.mintsToken = true → newTok?.isSome = true)
@@ -172,7 +176,7 @@ theorem _root_.PolyFunServer.Api.Endpoint.callHandleRecover_bearerServer_ok
     rw [← Middleware.apply_andThen]
     exact bearerClient_apply_bearerServer_ok api cfg tokCodec hDistinct srv
       ⟨h.token, ep.encodeRequestWithPrefix pfx p⟩ ⟨ep.encodeResponse resp, newTok?⟩
-      hNoAuth hNoLeadSp hNoErr hNoTok hok)
+      hNoAuth hNoLeadSp hTokSize hNewTokSize hNoErr hNoTok hok)
   simp [Endpoint.callHandleRecover, hcall]
 
 end LowLevel

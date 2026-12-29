@@ -147,21 +147,47 @@ private def clampSizes (expect : UInt64) : UInt32 × UInt64 :=
   let wireSize : UInt64 := max 4096 (min expect 65536)
   (maxBytes, wireSize)
 
+/-- Run `SSL_read`, best-effort flushing `wbio` on errors (fatal alerts) and on `close_notify`
+(`status == 2`) so a peer closing immediately after `close_notify` cannot mask clean EOF. -/
+private def readEngine {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
+    (maxBytes : UInt32) : Async (UInt8 × ByteArray) := do
+  let (status, plain, hasOut) ←
+    try tlsEngineRead ch.engine maxBytes
+    catch err =>
+      try ch.flushOut catch _ => pure ()
+      throw err
+  if hasOut then
+    if status == 2 then
+      try ch.flushOut catch _ => pure ()
+    else
+      ch.flushOut
+  pure (status, plain)
+
+/-- Notify OpenSSL of underlying transport EOF and distinguish authenticated `close_notify`
+(`none`) from unauthenticated truncation (throws `IO.Error`). -/
+private def handleTransportEof {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
+    (maxBytes : UInt32) : Async (Option ByteArray) := do
+  tlsEngineSignalEof ch.engine
+  let (status, plain) ← ch.readEngine maxBytes
+  match status with
+  | 0 => return some plain
+  | 2 => return none
+  | _ => throw (IO.userError "TLS read failed: unexpected EOF without close_notify")
+
 /-- Receive decrypted plaintext bytes, looping on `WANT_READ` so `some #[]` is never returned. -/
 def recv {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) (expect : UInt64) :
     Async (Option ByteArray) := do
   let (maxBytes, wireSize) := clampSizes expect
   repeat
-    let (status, plain, hasOut) ← tlsEngineRead ch.engine maxBytes
-    if hasOut then ch.flushOut
+    let (status, plain) ← ch.readEngine maxBytes
     match status with
     | 0 => if !plain.isEmpty then return some plain
     | 2 => return none
     | _ =>
       match ← Std.Http.Transport.recv ch.transport wireSize with
-      | none => return none
+      | none => return ← ch.handleTransportEof maxBytes
       | some raw =>
-        if raw.isEmpty then return none
+        if raw.isEmpty then return ← ch.handleTransportEof maxBytes
         tlsEngineFeed ch.engine raw
   return none
 
@@ -169,16 +195,16 @@ def recv {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) (expect : UInt64)
 private def feedAndRead {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
     (maxBytes : UInt32) (raw? : Option ByteArray) : Async (Option ByteArray) := do
   match raw? with
-  | none => return none
+  | none => ch.handleTransportEof maxBytes
   | some raw =>
-    if raw.isEmpty then return none
-    tlsEngineFeed ch.engine raw
-    let (status, plain, hasOut) ← tlsEngineRead ch.engine maxBytes
-    if hasOut then ch.flushOut
-    match status with
-    | 0 => return some plain
-    | 2 => return none
-    | _ => return some ByteArray.empty
+    if raw.isEmpty then ch.handleTransportEof maxBytes
+    else
+      tlsEngineFeed ch.engine raw
+      let (status, plain) ← ch.readEngine maxBytes
+      match status with
+      | 0 => return some plain
+      | 2 => return none
+      | _ => return some ByteArray.empty
 
 /-- Build a cancellable `Selector` draining buffered plaintext before polling `ch.transport`.
 May yield `some #[]` when `SSL_read` returns `WANT_READ` after consuming wire bytes (e.g. partial
@@ -188,8 +214,7 @@ def recvSelector {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) (expect :
   let (maxBytes, wireSize) := clampSizes expect
   let sub := Std.Http.Transport.recvSelector ch.transport wireSize
   { tryFn := do
-      let (status, plain, hasOut) ← tlsEngineRead ch.engine maxBytes
-      if hasOut then ch.flushOut
+      let (status, plain) ← ch.readEngine maxBytes
       match status with
       | 0 => return some (some plain)
       | 2 => return some none

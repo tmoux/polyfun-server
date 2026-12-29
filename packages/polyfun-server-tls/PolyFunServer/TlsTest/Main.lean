@@ -172,11 +172,50 @@ private def runStreamingTlsTest (certPath keyPath : String) : IO Unit := do
       | other => throw (IO.userError s!"expected raw SSE body, got {repr other}")
     | .error e => throw (IO.userError s!"TLS SSE error: {e}")
 
+private def runEofTruncationTest (certPath keyPath : String) : IO Unit := do
+  let sctx ← tlsServerCtxNew certPath keyPath
+  let cctx ← tlsClientCtxNew (some certPath) false
+  let runPair (sendCloseNotify : Bool) : IO (Except IO.Error (Option ByteArray)) := do
+    let (mockCli, mockSrv) ← Std.Http.Internal.Mock.new
+    let chCli ← TlsChannel.connect cctx mockCli "localhost"
+    let chSrv ← TlsChannel.accept sctx mockSrv
+    let srvTask ← IO.asTask (prio := .dedicated) do
+      Std.Async.Async.block do
+        chSrv.handshake (some 5000)
+        chSrv.sendAll #["hi".toUTF8]
+        if sendCloseNotify then discard chSrv.shutdown
+        chSrv.close
+    let res ← (Std.Async.Async.block do
+      chCli.handshake (some 5000)
+      let first ← chCli.recv 64
+      checkEq "EOF test payload" (first.map ByteArray.toList) (some "hi".toUTF8.toList)
+      chCli.recv 64).toBaseIO
+    chCli.close
+    match ← IO.wait srvTask with
+    | .ok () => pure res
+    | .error e => throw e
+  match ← runPair true with
+  | .ok none => pure ()
+  | .ok (some bs) =>
+    throw (IO.userError s!"expected clean close_notify EOF, got {bs.size} bytes")
+  | .error e => throw (IO.userError s!"expected clean close_notify EOF, got error: {e}")
+  match ← runPair false with
+  | .error e =>
+    let msg := e.toString.toLower
+    if (msg.splitOn "eof").length ≤ 1 then
+      throw (IO.userError s!"expected unexpected EOF error, got: {e}")
+  | .ok none =>
+    throw (IO.userError "expected truncation error without close_notify, got clean EOF")
+  | .ok (some bs) =>
+    throw (IO.userError s!"expected truncation error without close_notify, got {bs.size} bytes")
+
 /-- `LSpec` test suite for `PolyFunServer.Tls`. -/
 def spec (certPath keyPath : String) : Spec :=
   describe "PolyFunServer.Tls" do
     ioCase "completes zero-socket Mock TLS handshake and exchange"
       (runMockTlsTest certPath keyPath)
+    ioCase "distinguishes close_notify EOF from unauthenticated truncation"
+      (runEofTruncationTest certPath keyPath)
     ioCase "verifies CA/SNI, typed client, IPv6 Host, and 413 over loopback TLS"
       (runBasicLoopbackTest certPath keyPath)
     ioCase "reuses TlsPool and transfers concurrent 90 KiB payloads"

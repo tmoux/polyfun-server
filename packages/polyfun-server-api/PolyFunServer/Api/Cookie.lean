@@ -86,11 +86,15 @@ abbrev validCookieName : String → Bool :=
 abbrev CookieName : Type :=
   { s : String // validCookieName s = true }
 
-/-- Validate a `Set-Cookie` attribute value (`Path` or `Domain`): free of `;`, CR, LF, and CTLs. -/
+/-- Validate a `Set-Cookie` attribute value (`Path` or `Domain`): free of `;`, CR, LF, CTLs, and
+leading or trailing ASCII whitespace so parsing preserves the exact value. -/
 def validCookieAttrValue (s : String) : Bool :=
-  s.toList.all fun c ↦
+  let cs := s.toList
+  cs.all (fun c ↦
     let n := c.toNat
-    n ≥ 0x20 && n ≠ 0x7F && c != ';'
+    n ≥ 0x20 && n ≠ 0x7F && c != ';') &&
+  (match cs.head? with | none => true | some c => !isAsciiWs c) &&
+  (match cs.getLast? with | none => true | some c => !isAsciiWs c)
 
 /-- Strip `;`, CR, LF, and ASCII CTLs from a cookie attribute value to prevent header injection
 in total encoders. -/
@@ -395,5 +399,324 @@ theorem lookupCookie_cons_nonCookie {k name : String} (v : String)
   have hne' : normalizeHeaderName k ≠ normalizeHeaderName "cookie" := by
     simpa [norm_cookie] using hne
   simp [lookupCookie, lookupHeaderAll_cons_of_ne v rest hne']
+
+/-! ## `Set-Cookie` encode/decode round-trip soundness -/
+
+private theorem dropWhile_eq_self_of_head {p : Char → Bool} :
+    ∀ {xs : List Char}, (match xs.head? with | none => true | some c => !p c) = true →
+      xs.dropWhile p = xs
+  | [], _ => rfl
+  | c :: _, h => by
+    simp only [List.head?_cons, Bool.not_eq_true'] at h
+    simp [List.dropWhile, h]
+
+private theorem trimAsciiWs_edges_iff {s : String} :
+    trimAsciiWs s = s ↔
+      (match s.toList.head? with | none => true | some c => !isAsciiWs c) = true ∧
+      (match s.toList.reverse.head? with | none => true | some c => !isAsciiWs c) = true := by
+  constructor
+  · intro h
+    have hlen : ((s.toList.dropWhile isAsciiWs).reverse.dropWhile isAsciiWs).length =
+        s.toList.length := by
+      simpa [trimAsciiWs, String.toList_ofList, List.length_reverse] using
+        congrArg (fun x : String ↦ x.toList.length) h
+    have h1 := (List.dropWhile_suffix (l := s.toList) isAsciiWs).length_le
+    have h2 := (List.dropWhile_suffix (l := (s.toList.dropWhile isAsciiWs).reverse)
+      isAsciiWs).length_le
+    simp only [List.length_reverse] at h2
+    have hd : s.toList.dropWhile isAsciiWs = s.toList :=
+      (List.dropWhile_suffix isAsciiWs).eq_of_length (by omega)
+    have hr : s.toList.reverse.dropWhile isAsciiWs = s.toList.reverse := by
+      rw [hd] at hlen
+      exact (List.dropWhile_suffix isAsciiWs).eq_of_length
+        (by simpa [List.length_reverse] using hlen)
+    refine ⟨?_, ?_⟩
+    · cases hx : s.toList with
+      | nil => rfl
+      | cons c _ =>
+        cases hw : isAsciiWs c with
+        | false => simp [hw]
+        | true =>
+          have hlt : (s.toList.dropWhile isAsciiWs).length < s.toList.length := by
+            rw [hx, List.dropWhile_cons_of_pos hw]
+            exact Nat.lt_succ_of_le (List.dropWhile_suffix isAsciiWs).length_le
+          rw [hd] at hlt; omega
+    · cases hx : s.toList.reverse with
+      | nil => rfl
+      | cons c _ =>
+        cases hw : isAsciiWs c with
+        | false => simp [hw]
+        | true =>
+          have hlt : (s.toList.reverse.dropWhile isAsciiWs).length < s.toList.reverse.length := by
+            rw [hx, List.dropWhile_cons_of_pos hw]
+            exact Nat.lt_succ_of_le (List.dropWhile_suffix isAsciiWs).length_le
+          rw [hr] at hlt; omega
+  · rintro ⟨hH, hL⟩
+    simp [trimAsciiWs, dropWhile_eq_self_of_head hH, dropWhile_eq_self_of_head hL]
+
+private theorem trimAsciiWs_of_validCookieAttrValue {s : String}
+    (h : validCookieAttrValue s = true) : trimAsciiWs s = s := by
+  simp only [validCookieAttrValue, Bool.and_eq_true] at h
+  exact trimAsciiWs_edges_iff.mpr ⟨h.1.2, by simpa [List.head?_reverse] using h.2⟩
+
+private theorem sanitizeCookieAttrValue_of_valid {s : String}
+    (h : validCookieAttrValue s = true) : sanitizeCookieAttrValue s = s := by
+  unfold validCookieAttrValue at h
+  have hall := (Bool.and_eq_true _ _ |>.mp (Bool.and_eq_true _ _ |>.mp h).1).1
+  have hf := List.filter_eq_self.mpr (List.all_eq_true.mp hall)
+  unfold sanitizeCookieAttrValue
+  rw [hf, String.ofList_toList]
+
+private theorem no_semi_of_validCookieAttrValue {s : String}
+    (h : validCookieAttrValue s = true) : ';' ∉ s.toList := by
+  simp only [validCookieAttrValue, Bool.and_eq_true, List.all_eq_true] at h
+  exact fun hm ↦ by have hc := h.1.1 ';' hm; simp at hc
+
+private theorem intercalate_semi_space_eq :
+    ∀ (s : String) (ts : List String),
+      List.intercalate [';', ' '] ((s :: ts).map String.toList) =
+        List.intercalate [';'] (s.toList :: ts.map fun t ↦ ' ' :: t.toList)
+  | s, [] => by simp [List.intercalate]
+  | s, t :: ts => by
+    have ih := intercalate_semi_space_eq t ts
+    simp only [List.map_cons, List.intercalate, List.intersperse_cons_cons, List.flatten_cons,
+      List.cons_append, List.nil_append] at ih ⊢
+    rw [ih]
+    cases ts <;> simp
+
+private theorem splitOnChar_intercalate_semi_space (s : String) (ts : List String)
+    (hns : ∀ x ∈ s :: ts, ';' ∉ x.toList) :
+    splitOnChar ';' (String.intercalate "; " (s :: ts)).toList =
+      s.toList :: ts.map (fun x ↦ ' ' :: x.toList) := by
+  have hsp : ';' ≠ ' ' := by decide
+  have hno : ∀ xs ∈ s.toList :: ts.map (fun x ↦ ' ' :: x.toList), ';' ∉ xs := by
+    intro xs hx
+    rcases List.mem_cons.mp hx with rfl | ht
+    · exact hns s List.mem_cons_self
+    · obtain ⟨t, hm, rfl⟩ := List.mem_map.mp ht
+      exact fun hc ↦ (List.mem_cons.mp hc).elim hsp (hns t (List.mem_cons_of_mem _ hm))
+  rw [String.toList_intercalate, show "; ".toList = [';', ' '] by decide,
+    intercalate_semi_space_eq]
+  exact PolyFunServer.Schema.splitOnChar_intercalate ';' _ (List.cons_ne_nil _ _) hno
+
+private theorem trimAsciiWs_cons_space {s : String} (h : trimAsciiWs s = s) :
+    trimAsciiWs (String.ofList (' ' :: s.toList)) = s := by
+  obtain ⟨hH, hL⟩ := trimAsciiWs_edges_iff.mp h
+  have hsp : isAsciiWs ' ' = true := by decide
+  simp [trimAsciiWs, hsp, dropWhile_eq_self_of_head hH, dropWhile_eq_self_of_head hL]
+
+private theorem intRepr_no_ws_or_semi (n : Int) :
+    ∀ c ∈ (Int.repr n).toList, isAsciiWs c = false ∧ (c == ';') = false := by
+  have hdig : ∀ c : Char, c ∈ Nat.toDigits 10 n.natAbs →
+      isAsciiWs c = false ∧ (c == ';') = false := fun c hc ↦ by
+    have hch := List.all_eq_true.mp (toDigits_all_isDigit n.natAbs) c hc
+    have hge : 48 ≤ c.toNat := by
+      simp only [Char.isDigit, Bool.and_eq_true, decide_eq_true_eq] at hch; exact hch.1
+    refine ⟨?_, beq_eq_false_iff_ne.mpr fun e ↦ by subst e; cases hch⟩
+    simp only [isAsciiWs, Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+    exact ⟨⟨⟨fun e ↦ by subst e; simp at hge, fun e ↦ by subst e; simp at hge⟩,
+      fun e ↦ by subst e; simp at hge⟩, fun e ↦ by subst e; simp at hge⟩
+  intro c hc; rw [Int.repr_eq_ite] at hc
+  split at hc
+  · rw [Nat.toList_repr] at hc
+    exact hdig c (by rwa [show n.toNat = n.natAbs by omega] at hc)
+  · rw [String.toList_append, Nat.toList_repr] at hc
+    rcases List.mem_append.mp hc with hm | hm
+    · have : c = '-' := by simpa using hm
+      subst this; decide
+    · exact hdig c (by rwa [show (-n).toNat = n.natAbs by omega] at hm)
+
+private theorem parseCookieAttr_kv (attrs : CookieAttrs) (k v : String)
+    (hnoEq : '=' ∉ k.toList) (htrK : trimAsciiWs k = k) (htrV : trimAsciiWs v = v) :
+    parseCookieAttr attrs (String.ofList (' ' :: (k ++ "=" ++ v).toList)) =
+      match asciiToLower k with
+      | "path" => .ok { attrs with path := some v }
+      | "domain" => .ok { attrs with domain := some v }
+      | "max-age" => (parseStrictInt v).map fun n ↦ { attrs with maxAge := some n }
+      | "samesite" =>
+        match SameSite.ofAttrString? v with
+        | some ss => .ok { attrs with sameSite := some ss }
+        | none => .error (.parseError "SameSite" v)
+      | _ => .ok attrs := by
+  obtain ⟨hkH, _⟩ := trimAsciiWs_edges_iff.mp htrK
+  obtain ⟨_, hvL⟩ := trimAsciiWs_edges_iff.mp htrV
+  have hEqWs : isAsciiWs '=' = false := by decide
+  have htrKv : trimAsciiWs (k ++ "=" ++ v) = k ++ "=" ++ v := trimAsciiWs_edges_iff.mpr
+    ⟨by cases hk : k.toList with
+        | nil => simp [String.toList_append, hk, hEqWs]
+        | cons _ _ => simpa [String.toList_append, hk] using hkH,
+     by simp only [String.toList_append, List.append_assoc, List.reverse_append]
+        cases hv : v.toList.reverse with
+        | nil => simp [hEqWs]
+        | cons _ _ => simpa [hv] using hvL⟩
+  have hlist : (k ++ "=" ++ v).toList = k.toList ++ '=' :: v.toList := by
+    simp [String.toList_append, List.append_assoc]
+  have hne : (k ++ "=" ++ v).isEmpty = false := by
+    have : (k ++ "=" ++ v).toList ≠ [] := by rw [hlist]; simp
+    exact Bool.eq_false_iff.mpr fun he ↦ by simp [String.isEmpty_iff] at he
+  unfold parseCookieAttr
+  rw [trimAsciiWs_cons_space htrKv]
+  dsimp only
+  rw [hlist, splitFirstChar_append_sep '=' k.toList v.toList hnoEq]
+  simp [hne, String.ofList_toList, htrK, htrV]
+
+private abbrev parseCookieAttrSeg (acc : CookieAttrs) (seg : String) :=
+  parseCookieAttr acc (String.ofList (' ' :: seg.toList))
+
+private theorem foldlM_path_opt (d : Option String) (acc : CookieAttrs) (hnone : acc.path = none)
+    (hv : ∀ p, d = some p → validCookieAttrValue p = true) :
+    (d.map (fun p ↦ "Path=" ++ sanitizeCookieAttrValue p) |>.toList).foldlM
+      parseCookieAttrSeg acc = .ok { acc with path := d } := by
+  cases d with
+  | none => cases acc; simp_all [List.foldlM_nil, pure, Except.pure]
+  | some p =>
+    have hp := hv p rfl
+    simp only [Option.map_some, Option.toList_some, List.foldlM_cons, List.foldlM_nil,
+      sanitizeCookieAttrValue_of_valid hp, parseCookieAttrSeg]
+    rw [show "Path=" ++ p = "Path" ++ "=" ++ p from rfl,
+      parseCookieAttr_kv acc "Path" p (by decide) (by decide)
+        (trimAsciiWs_of_validCookieAttrValue hp)]
+    simp [show asciiToLower "Path" = "path" by decide]
+
+private theorem foldlM_domain_opt (d : Option String) (acc : CookieAttrs)
+    (hnone : acc.domain = none) (hv : ∀ x, d = some x → validCookieAttrValue x = true) :
+    (d.map (fun x ↦ "Domain=" ++ sanitizeCookieAttrValue x) |>.toList).foldlM
+      parseCookieAttrSeg acc = .ok { acc with domain := d } := by
+  cases d with
+  | none => cases acc; simp_all [List.foldlM_nil, pure, Except.pure]
+  | some x =>
+    have hx := hv x rfl
+    simp only [Option.map_some, Option.toList_some, List.foldlM_cons, List.foldlM_nil,
+      sanitizeCookieAttrValue_of_valid hx, parseCookieAttrSeg]
+    rw [show "Domain=" ++ x = "Domain" ++ "=" ++ x from rfl,
+      parseCookieAttr_kv acc "Domain" x (by decide) (by decide)
+        (trimAsciiWs_of_validCookieAttrValue hx)]
+    simp [show asciiToLower "Domain" = "domain" by decide]
+
+private theorem foldlM_maxAge_opt (m : Option Int) (acc : CookieAttrs) (hnone : acc.maxAge = none) :
+    (m.map (fun a ↦ "Max-Age=" ++ Int.repr a) |>.toList).foldlM
+      parseCookieAttrSeg acc = .ok { acc with maxAge := m } := by
+  cases m with
+  | none => cases acc; simp_all [List.foldlM_nil, pure, Except.pure]
+  | some n =>
+    have hws := trimAsciiWs_eq_self _ (fun c hc ↦ (intRepr_no_ws_or_semi n c hc).1)
+    simp only [Option.map_some, Option.toList_some, List.foldlM_cons, List.foldlM_nil,
+      parseCookieAttrSeg]
+    rw [show "Max-Age=" ++ Int.repr n = "Max-Age" ++ "=" ++ Int.repr n from rfl,
+      parseCookieAttr_kv acc "Max-Age" (Int.repr n) (by decide) (by decide) hws]
+    simp [show asciiToLower "Max-Age" = "max-age" by decide, parseStrictInt_repr, Except.map]
+
+private theorem foldlM_sameSite_opt (s : Option SameSite) (acc : CookieAttrs)
+    (hnone : acc.sameSite = none) :
+    (s.map (fun x ↦ "SameSite=" ++ x.toAttrString) |>.toList).foldlM
+      parseCookieAttrSeg acc = .ok { acc with sameSite := s } := by
+  cases s with
+  | none => cases acc; simp_all [List.foldlM_nil, pure, Except.pure]
+  | some ss =>
+    simp only [Option.map_some, Option.toList_some, List.foldlM_cons, List.foldlM_nil,
+      parseCookieAttrSeg]
+    rw [show "SameSite=" ++ ss.toAttrString = "SameSite" ++ "=" ++ ss.toAttrString from rfl,
+      parseCookieAttr_kv acc "SameSite" ss.toAttrString (by decide) (by decide)
+        (by cases ss <;> decide)]
+    simp [show asciiToLower "SameSite" = "samesite" by decide, SameSite.ofAttrString_toAttrString]
+
+private theorem attrSegs_foldl_eq (attrs : CookieAttrs)
+    (hPath : ∀ p, attrs.path = some p → validCookieAttrValue p = true)
+    (hDom : ∀ d, attrs.domain = some d → validCookieAttrValue d = true) :
+    attrs.toAttrSegs.foldlM
+      (init := ({ path := none, httpOnly := false, secure := false, sameSite := none } :
+        CookieAttrs))
+      parseCookieAttrSeg = .ok attrs := by
+  cases attrs with
+  | mk p d m ho se ss =>
+    have hHo : ∀ acc : CookieAttrs, acc.httpOnly = false →
+        (if ho then ["HttpOnly"] else []).foldlM parseCookieAttrSeg acc =
+          .ok { acc with httpOnly := ho } := fun acc h ↦ by
+      cases ho <;> cases acc <;> simp_all [parseCookieAttrSeg, parseCookieAttr, List.foldlM_nil,
+        List.foldlM_cons, bind, Except.bind, pure, Except.pure, trimAsciiWs, isAsciiWs,
+        splitFirstChar, asciiToLower]
+    have hSe : ∀ acc : CookieAttrs, acc.secure = false →
+        (if se then ["Secure"] else []).foldlM parseCookieAttrSeg acc =
+          .ok { acc with secure := se } := fun acc h ↦ by
+      cases se <;> cases acc <;> simp_all [parseCookieAttrSeg, parseCookieAttr, List.foldlM_nil,
+        List.foldlM_cons, bind, Except.bind, pure, Except.pure, trimAsciiWs, isAsciiWs,
+        splitFirstChar, asciiToLower]
+    simp only [CookieAttrs.toAttrSegs, List.foldlM_append, bind, Except.bind]
+    rw [foldlM_path_opt p _ rfl hPath]; dsimp only
+    rw [foldlM_domain_opt d _ rfl hDom]; dsimp only
+    rw [foldlM_maxAge_opt m _ rfl]; dsimp only
+    rw [hHo _ rfl]; dsimp only
+    rw [hSe _ rfl]; dsimp only
+    exact foldlM_sameSite_opt ss _ rfl
+
+private theorem no_semi_in_toAttrSegs (attrs : CookieAttrs)
+    (hPath : ∀ p, attrs.path = some p → validCookieAttrValue p = true)
+    (hDom : ∀ d, attrs.domain = some d → validCookieAttrValue d = true) :
+    ∀ s ∈ attrs.toAttrSegs, ';' ∉ s.toList := by
+  intro s hs; simp only [CookieAttrs.toAttrSegs, List.mem_append] at hs
+  rcases hs with ((((h1 | h2) | h3) | h4) | h5) | h6
+  · cases hp : attrs.path with
+    | none => simp [hp] at h1
+    | some p =>
+      simp only [hp, Option.map_some, Option.toList_some, List.mem_singleton] at h1; subst h1
+      rw [sanitizeCookieAttrValue_of_valid (hPath p hp), String.toList_append]
+      exact fun hm ↦ (List.mem_append.mp hm).elim (by decide)
+        (no_semi_of_validCookieAttrValue (hPath p hp))
+  · cases hd : attrs.domain with
+    | none => simp [hd] at h2
+    | some d =>
+      simp only [hd, Option.map_some, Option.toList_some, List.mem_singleton] at h2; subst h2
+      rw [sanitizeCookieAttrValue_of_valid (hDom d hd), String.toList_append]
+      exact fun hm ↦ (List.mem_append.mp hm).elim (by decide)
+        (no_semi_of_validCookieAttrValue (hDom d hd))
+  · cases ha : attrs.maxAge with
+    | none => simp [ha] at h3
+    | some n =>
+      simp only [ha, Option.map_some, Option.toList_some, List.mem_singleton] at h3; subst h3
+      rw [String.toList_append]
+      exact fun hm ↦ (List.mem_append.mp hm).elim (by decide) fun hn ↦ by
+        have := (intRepr_no_ws_or_semi n ';' hn).2; simp at this
+  · cases hho : attrs.httpOnly <;> simp only [hho, ↓reduceIte, Bool.false_eq_true,
+      List.not_mem_nil, List.mem_singleton] at h4
+    subst h4; decide
+  · cases hs' : attrs.secure <;> simp only [hs', ↓reduceIte, Bool.false_eq_true,
+      List.not_mem_nil, List.mem_singleton] at h5
+    subst h5; decide
+  · cases hs' : attrs.sameSite with
+    | none => simp [hs'] at h6
+    | some ss =>
+      simp only [hs', Option.map_some, Option.toList_some, List.mem_singleton] at h6
+      subst h6; cases ss <;> decide
+
+/-- Round-trip soundness: decoding any header accepted by `SetCookie.encodeHeader?` recovers the
+exact original `SetCookie`. -/
+theorem SetCookie.decodeHeader_encodeHeader? {sc : SetCookie} {hdr : String}
+    (h : sc.encodeHeader? = .ok hdr) : SetCookie.decodeHeader hdr = .ok sc := by
+  unfold SetCookie.encodeHeader? at h
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  by_cases hn : validCookieName sc.name = true
+  · have hPath : ∀ p, sc.attrs.path = some p → validCookieAttrValue p = true := by
+      intro p hp; by_contra hb; simp [hn, hp, Bool.eq_false_iff.mpr hb] at h
+    have hDom : ∀ d, sc.attrs.domain = some d → validCookieAttrValue d = true := by
+      intro d hd; by_contra hb
+      cases hp : sc.attrs.path with
+      | none => simp [hn, hp, hd, Bool.eq_false_iff.mpr hb] at h
+      | some p => simp [hn, hp, hPath p hp, hd, Bool.eq_false_iff.mpr hb] at h
+    have hhdr : hdr = sc.encodeHeader := by
+      cases hp : sc.attrs.path <;> cases hd : sc.attrs.domain
+      · simp [hn, hp, hd] at h; exact h.symm
+      · simp [hn, hp, hd, hDom _ hd] at h; exact h.symm
+      · simp [hn, hp, hPath _ hp, hd] at h; exact h.symm
+      · simp [hn, hp, hPath _ hp, hd, hDom _ hd] at h; exact h.symm
+    subst hhdr
+    have hnoSemi : ∀ s ∈ (sc.name ++ "=" ++ percentEncode sc.value) :: sc.attrs.toAttrSegs,
+        ';' ∉ s.toList := fun s hs ↦
+      (List.mem_cons.mp hs).elim (fun e ↦ e ▸ no_semi_in_cookie_line hn)
+        (no_semi_in_toAttrSegs sc.attrs hPath hDom s)
+    unfold SetCookie.decodeHeader SetCookie.encodeHeader
+    rw [splitOnChar_intercalate_semi_space _ _ hnoSemi]
+    simp only [String.ofList_toList, parseCookiePair?_cookie_line hn, percentDecode_percentEncode,
+      List.foldlM_map, bind, Except.bind, pure, Except.pure, attrSegs_foldl_eq sc.attrs hPath hDom]
+  · simp [Bool.eq_false_iff.mpr hn] at h
 
 end PolyFunServer.Api

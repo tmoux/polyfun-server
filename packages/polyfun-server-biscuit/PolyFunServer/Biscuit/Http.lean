@@ -122,7 +122,8 @@ private def parseBiscuitBearerReq (bearerCfg : BearerConfig)
     .error (tagAuthErrorHeader bearerCfg "bad_request"
       (HttpError.badRequest "request path exceeds maximum segment count"))
   else
-    (parseBearerRequest bearerCfg (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req).mapError
+    (parseBearerRequest { bearerCfg with maxTokenBytes? := some maxTokenBytes }
+      (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req).mapError
       fun msg ↦ tagAuthErrorHeader bearerCfg "bad_token" (HttpError.unauthorized msg)
 
 /-- Pure middleware enforcing Biscuit Datalog policies before delegating to `inner`. Rejects
@@ -236,7 +237,7 @@ private def mkBiscuitSessionAuth {S : Type} (svc : VerifiedService S)
     (extraFacts : HttpRequest HttpBody → IO (List DatalogFact)) (bearer : BearerConfig)
     (maxSegments maxTokenBytes : Nat) (suite : SignatureSuite IO)
     (compileSrv : svc.protocol.Server IO → Handler IO BiscuitStatelessF) : SessionAuth svc where
-  bearer := bearer
+  bearer := { bearer with maxTokenBytes? := some maxTokenBytes }
   buildSession srv :=
     pure <| withBiscuitSession svc.sessionApi publicKeyRing cfg bearer
       extraFacts maxSegments maxTokenBytes suite (compileSrv srv)

@@ -82,13 +82,18 @@ def toHttpResponse (e : HttpError) : HttpResponse HttpBody where
 
 end HttpError
 
-/-- Typeclass mapping a typed domain error `E` to a non-2xx HTTP status code. -/
+/-- Typeclass mapping a typed domain error `E` to a 4xx/5xx HTTP error status code. -/
 class ErrorStatus (E : Type) where
-  /-- Non-success HTTP status code emitted when this error is returned. -/
+  /-- Client or server error HTTP status code (`400..599`) emitted when this error is returned. -/
   toStatus : E → Std.Http.Status
-  /-- Every error value maps to a non-2xx HTTP status. -/
-  status_nonSuccess : ∀ e : E, isSuccessStatus (toStatus e) = false := by
+  /-- Every error value maps to a 4xx/5xx HTTP status. -/
+  status_isError : ∀ e : E, isErrorStatus (toStatus e) = true := by
     intro e; cases e <;> rfl
+
+/-- Every `ErrorStatus` value maps to a non-2xx HTTP status. -/
+theorem ErrorStatus.status_nonSuccess {E : Type} [es : ErrorStatus E] (e : E) :
+    isSuccessStatus (es.toStatus e) = false :=
+  isSuccessStatus_eq_false_of_isErrorStatus (es.status_isError e)
 
 /-- Outcome of routing a request that did not match an active endpoint. -/
 inductive RouteError : Type where

@@ -86,8 +86,8 @@ private def buildQuery (n : Nat) (s : String) : List (String × Option String) :
 
 private def checkSetCookieRt (nameIdx : List Nat) (val path dom : String) (age : Option Int)
     (ho sec : Bool) (ss : Nat) : Bool :=
-  let p := trimAsciiWs (safeAttrOf path)
-  let d := trimAsciiWs (safeAttrOf dom)
+  let p := safeAttrOf path
+  let d := safeAttrOf dom
   let sc : SetCookie :=
     { name := safeCookieNameOf nameIdx
       value := val
@@ -98,9 +98,12 @@ private def checkSetCookieRt (nameIdx : List Nat) (val path dom : String) (age :
           httpOnly := ho
           secure := sec
           sameSite := sameSiteOf ss } }
-  match sc.encodeHeader? with
-  | .error _ => false
-  | .ok hdr => (SetCookie.decodeHeader hdr).toOption == some sc
+  if !validCookieAttrValue p || !validCookieAttrValue d then
+    (sc.encodeHeader?).toOption.isNone
+  else
+    match sc.encodeHeader? with
+    | .error _ => false
+    | .ok hdr => (SetCookie.decodeHeader hdr).toOption == some sc
 
 private def checkCookieFuzz (raw : String) : Bool :=
   let pairOk :=
@@ -116,6 +119,16 @@ private def checkCookieFuzz (raw : String) : Bool :=
 
 private def cookiePropSpec : Spec :=
   describe "Cookie properties" do
+    it "rejects leading and trailing whitespace in SetCookie attributes" do
+      let badPath : SetCookie := { name := "sid", value := "v", attrs := { path := some " /app" } }
+      let badDom : SetCookie :=
+        { name := "sid", value := "v", attrs := { domain := some "a.com " } }
+      let okPath : SetCookie := { name := "sid", value := "v", attrs := { path := some "/a b" } }
+      shouldBe badPath.encodeHeader?.toOption none
+      shouldBe badDom.encodeHeader?.toOption none
+      match okPath.encodeHeader? with
+      | .ok hdr => shouldBe (SetCookie.decodeHeader hdr).toOption (some okPath)
+      | .error e => fail s!"unexpected encodeHeader? error: {repr e}"
     it "round-trips valid SetCookie headers" do
       checkPlausible
         (∀ (nameIdx : List Nat) (val path dom : String) (age : Option Int)

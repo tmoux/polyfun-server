@@ -122,12 +122,13 @@ private def sealerSpec : Spec :=
       expect ((SealedToken.ofText t.toText).toOption == some t)
       expect (SealedToken.ofText "no-dot-here").toOption.isNone
       expect (unsignedPairSealer.verify (unsignedPairSealer.mint (7, 8) ()) matches .ok (7, 8))
-    it "enforces pre-MAC kid and token bounds" do
+    it "enforces pre-MAC kid and token bounds and rejects invalid UTF-8 kids" do
       let badOuter := base64UrlEncode (rep 16 0xff)
       let badInner := base64UrlEncode (ByteArray.mk #[0x01] ++ rep 16 0xff)
       let hugeKid := base64UrlEncode (rep 130 0x41)
       let hugeTok := String.ofList (List.replicate (KeyedToken.defaultMaxTokenBytes + 1) 'a')
       let okTok : KeyedToken := { kid := "k1", payload := utf8 "p", tag := utf8 "t" }
+      expect (KeyedToken.ofText s!"{badOuter}.AA.AA").toOption.isNone
       expect (KeyedToken.ofTextBounded s!"{badOuter}.AA.AA").toOption.isNone
       expect (KeyedToken.ofTextBounded s!"{badInner}.AA.AA").toOption.isNone
       expect (KeyedToken.ofTextBounded s!"{hugeKid}.AA.AA").toOption.isNone
@@ -145,7 +146,7 @@ private def sealerSpec : Spec :=
       let uniKid : KeyedToken := { kid := "key-🔑-2026", payload := utf8 "p", tag := utf8 "t" }
       expect ((KeyedToken.ofText emptyKid.toText).toOption == some emptyKid)
       expect ((KeyedToken.ofText uniKid.toText).toOption == some uniKid)
-      for bad in ["a.b", "a.b.c.d", "..", "AA==.AA==.AA=="] do
+      for bad in ["a.b", "a.b.c.d", "A.AA.AA", s!"{base64UrlEncode (rep 4 0xff)}.AA.AA"] do
         expect (KeyedToken.ofText bad).toOption.isNone
 
 private def keyRingSpec : Spec :=
