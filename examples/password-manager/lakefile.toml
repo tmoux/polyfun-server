@@ -71,7 +71,6 @@ globs = [
   "PasswordManager.Store",
   "PasswordManager.Api",
   "PasswordManager.Server",
-  "PasswordManager.Client",
 ]
 
 [[lean_lib]]

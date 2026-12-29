@@ -1,4 +1,5 @@
 import LSpec
+import PolyFunServer.Api
 import PolyFunServer.Http
 import PolyFunServer.Http.OpenApi
 import PolyFunServer.HttpTest.Middleware
@@ -16,7 +17,7 @@ clock-injected idle eviction, `maxInFlight` concurrency barriers, and close wake
 namespace PolyFunServer.HttpTest
 
 open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Http
-open scoped PolyFunServer.Api.Notation
+open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
 
 /-- Sample JSON item exchanged over TCP. -/
 structure Note where
@@ -736,6 +737,70 @@ private def verifyLoopbackIntegration : IO Unit := do
   | .error (.connectFailed _) => pure ()
   | other => throw (IO.userError s!"expected connectFailed, got {repr other}")
 
+routes TodoRoutes where
+  health : GET "health" => PlainText
+    | noRateLimit
+  create : POST "todos" [Body String] => Created String
+    | rateCost 3
+  get : GET "todos" / :id : Nat => String
+    | refine fun id s ↦ id > 0 && !s.isEmpty
+  remove : DELETE "todos" / :id : Nat => NoContent
+
+private def verifyTodoArchetype : IO Unit := do
+  let api := HasApiSpec.toApiSpec TodoRoutes.routes
+  let matcher := api.metaRateMatcher [] (some 1)
+  let mkReq (m : Std.Http.Method) (p : List String) : HttpRequest HttpBody :=
+    ⟨m, p, [], [], .empty, none⟩
+  checkEq "TodoRoutes health rateCost" (matcher.lookup (mkReq .get ["health"])) (some none)
+  checkEq "TodoRoutes create rateCost" (matcher.lookup (mkReq .post ["todos"])) (some (some 3))
+  checkEq "TodoRoutes remove rateCost"
+    (matcher.lookup (mkReq .delete ["todos", "1"])) (some (some 1))
+  checkEq "TodoRoutes missing rateCost" (matcher.lookup (mkReq .get ["missing"])) none
+  let items ← IO.mkRef ([] : List (Nat × String))
+  let srv : ApiGroup.Server IO TodoRoutes.routes :=
+    { health := return "ok"
+      create := fun title ↦ do
+        let rows ← items.get
+        let id := rows.length + 1
+        items.set ((id, title) :: rows)
+        pure title
+      get := fun id ↦ do
+        match (← items.get).lookup id with
+        | some title =>
+          if h : (id > 0 && !title.isEmpty) = true then pure ⟨title, h⟩
+          else throw (IO.userError "invalid todo")
+        | none => throw (IO.userError "missing todo")
+      remove := fun id ↦ do items.modify (·.filter (·.1 != id)) }
+  let app :=
+    (HttpApp.ofRoutes TodoRoutes.routes srv)
+      |>.withMaxBodySize 128
+      |>.withOpenApi "Todo" "1.0" api ["openapi.json"]
+  let tc ← testClient app
+  match ← tc.send (mkReq .get ["openapi.json"]) with
+  | .ok r =>
+    checkEq "Todo OpenAPI 200" r.status.toCode 200
+    match r.body with
+    | .json j => checkEq "Todo OpenAPI 3.1.0" (j.getObjValAs? String "openapi") (.ok "3.1.0")
+    | other => throw (IO.userError s!"expected JSON OpenAPI doc, got {repr other}")
+  | .error e => throw (IO.userError s!"Todo OpenAPI error: {e}")
+  let over := ByteArray.mk (Array.replicate 200 0x61)
+  match ← tc.send ⟨.post, ["todos"], [], [], .raw "application/json" over, none⟩ with
+  | .ok r => checkEq "Todo maxBodySize 413" r.status.toCode 413
+  | .error e => throw (IO.userError s!"Todo 413 error: {e}")
+  let cli := tc.client TodoRoutes.routes
+  match ← cli.health with
+  | .ok h => checkEq "Todo health" h.text "ok"
+  | .error e => throw (IO.userError s!"Todo health error: {repr e}")
+  match ← cli.create "buy milk" with
+  | .ok t => checkEq "Todo create" t "buy milk"
+  | .error e => throw (IO.userError s!"Todo create error: {repr e}")
+  match ← cli.get 1 with
+  | .ok ⟨t, _⟩ => checkEq "Todo get refined" t "buy milk"
+  | .error e => throw (IO.userError s!"Todo get error: {repr e}")
+  match ← cli.remove 1 with
+  | .ok () => checkEq "Todo removed" (← items.get) []
+  | .error e => throw (IO.userError s!"Todo remove error: {repr e}")
+
 private def loopbackSpec : Spec :=
   describe "Loopback HTTP/1.1 and Pool" do
     ioCase "exercises typed routes, raw wire errors, timeouts, and shutdown"
@@ -749,6 +814,8 @@ private def loopbackSpec : Spec :=
       verifyPoolConcurrency
     ioCase "covers codec validation, DNS resolution, withTimeout, and testClient"
       verifyCodecTimeoutAndAppRegressions
+    ioCase "runs stateless TodoRoutes archetype with refine, rate meta, OpenAPI, and client"
+      verifyTodoArchetype
 
 end PolyFunServer.HttpTest
 

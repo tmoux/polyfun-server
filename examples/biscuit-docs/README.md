@@ -140,7 +140,7 @@ Client / docshare_cli
 
 Full Server (docshare_server)                  Verifier Microservice (--verifier-only)
   └─ HttpApp.withSecurityHeaders                 └─ HttpApp.withSecurityHeaders
-       └─ HttpApp.withThrottle (429)                  └─ HttpApp.withThrottle (429)
+       └─ HttpApp.withRateLimit (429)                 └─ HttpApp.withRateLimit (429)
             └─ HttpApp.ofService                           └─ HttpApp.ofService
                  ├─ DocShareService.publicApi                   ├─ GET /health (TrieRouter)
                  └─ SessionAuth.biscuit                         └─ SessionAuth.biscuitVerifier
@@ -159,8 +159,8 @@ Layers from innermost to outermost:
    `403` without burning nullifiers.
 3. **Mount layer (`HttpApp.ofService`):** Dispatches public routes first, falling through to
    the session pipeline with merged `405 Allow` headers.
-4. **Outer guards (`HttpApp`):** Bounded, evicting per-IP fixed-window `ThrottlePolicy.ofMatcher`
-   (higher cost on `/auth/register` and `/auth/login`; `/health` exempt) plus security headers.
+4. **Outer guards (`HttpApp`):** Bounded, evicting per-IP fixed-window `HttpApp.withRateLimit`
+   driven by inline `| noRateLimit` / `| tag "auth"` metadata plus security headers.
 
 > **Security & demo notes:**
 > - `SessionAuth.biscuit` and `SessionAuth.biscuitVerifier` encapsulate the single-pass verifier
@@ -172,35 +172,37 @@ Layers from innermost to outermost:
 > - Each authenticated request performs a single Ed25519 chain verification and Datalog
 >   authorization pass before `Auth.compile` inspects claims. Use TLS in front of non-loopback
 >   bindings (the server warns otherwise).
-> - Token files written by `docshare_cli` are created atomically with `0600` permissions before
->   token bytes are written.
+> - Token files written by `docshare_cli` use `SessionStore.atomicFile`, writing inside an
+>   exclusive `0700` temporary directory with `0600` file permissions before atomic rename.
 
 ## Codebase Map
 
-- [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState` (derived
-  `StateGuards`), `DocError`, wire records (`deriving Wire`), `OwnedDoc`/`OwnedDocList`, and
-  validation delegating to `PolyFunServer.Sqlite`.
+- [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState`, `DocError`, wire
+  records (`deriving Wire`), `OwnedDoc`/`OwnedDocList`, and validation delegating to
+  `PolyFunServer.Sqlite`.
 - [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): `PublicKeyRingResp` parsing/validation,
   `docShareBiscuitConfig`, and offline attenuate/seal/inspect wrappers (reusing
   `PolyFunServer.Biscuit` key helpers).
 - [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): declarative `routes` and `service` specs
   (`PublicRoutes`, `VerifierPublicRoutes`, `AuthRoutes`, `DocsRoutes`, `DocShareRoutes`,
-  `DocsVerifierRoutes`, `DocShareService`, `DocsVerifierService`).
+  `DocsVerifierRoutes`, `DocShareService`, `DocsVerifierService`) with inline `| noRateLimit` and
+  `| tag "auth"` metadata.
 - [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): `DocStore` built on shared
-  `PolyFunServer.Sqlite.SqliteStore` with Argon2id PHC password hashes, exception-safe `withStmt`
-  queries, delegated nullifier/counter handlers, and out-of-band `setUserRole`.
+  `PolyFunServer.Sqlite.SqliteStore` (using `store.sql.tokenStore` and
+  `store.sql.revocationCheckHandler` directly) with Argon2id PHC password hashes, exception-safe
+  `withStmt` queries, and out-of-band `setUserRole`.
 - [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): `CommonServerConfig` + `HttpApp.ofService`
-  assembly (`docShareApp`, `docsVerifierApp`) sharing `docsHandlers`, `ThrottlePolicy.ofMatcher`,
+  assembly (`docShareApp`, `docsVerifierApp`) sharing `docsHandlers`, `HttpApp.withRateLimit`,
   and `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier`.
-- [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` derived from
-  `DocShareService.client` over `TokenTextCodec.biscuitToken` and `parseHostAddr` (delegating to
-  `PolyFunServer.Api.parseIpAddr`).
 - [BiscuitDocs/ServerMain.lean](BiscuitDocs/ServerMain.lean): `docshare_server` CLI on `Cli`
-  (full and `--verifier-only` modes, `--print-routes`, `--print-mermaid`).
+  (full and `--verifier-only` modes, `--print-routes`, `--print-mermaid`, reusing
+  `ClientConfig.parseHostAddr`).
 - [BiscuitDocs/CliMain.lean](BiscuitDocs/CliMain.lean): `docshare_cli` executable on `Cli`
-  (online workspace commands and offline Biscuit commands).
+  using `SessionStore.atomicFile`, `DocShareService.sessionClient` (`StoredServiceClient`), and
+  `ClientConfig.parseHostAddr` (online workspace commands and offline Biscuit commands).
 - [BiscuitDocsTest/Main.lean](BiscuitDocsTest/Main.lean): live loopback TCP + SQLite + Ed25519
-  test suite plus zero-socket `testClient` verification.
+  test suite using `DocShareService.{withLoopbackClient,testClient}` and
+  `DocsVerifierService.testClient`.
 
 ### Formal Guarantees
 

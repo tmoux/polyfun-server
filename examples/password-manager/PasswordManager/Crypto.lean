@@ -2,25 +2,23 @@ module
 
 public import PolyFunServer.Seal
 public import PolyFunServer.Crypto
-public import PolyFunServer.Auth
 public import PasswordManager.Model
 
 /-!
-# Password hashing, RFC 6238 TOTP-SHA256, and session token sealing
+# Password hashing and RFC 6238 TOTP-SHA256
 
 Reuses `PolyFunServer.Crypto.Sodium` for Argon2id password hashing and
-`PolyFunServer.Seal` for constant-time comparison, HMAC-SHA256, and key-rotating token sealing:
+`PolyFunServer.Seal` for constant-time comparison and HMAC-SHA256:
 * `constantTimeStrEq`: constant-time UTF-8 string comparison.
 * `u64BeBytes` / `totpSha256` / `deriveMfaCode` / `verifyMfaCodeStep` / `verifyMfaCode`:
   RFC 6238 TOTP-SHA256 with RFC 4226 §5.3 dynamic truncation.
-* `vaultSealer`: kernel-verified key-rotating HMAC-SHA256 sealer for session token claims.
 -/
 
 @[expose] public section
 
 namespace PasswordManager
 
-open PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Crypto
+open PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Crypto
 
 /-- Upper bound on password byte length to prevent unbounded KDF work. -/
 def maxPasswordBytes : Nat := 1024
@@ -91,15 +89,5 @@ def verifyMfaCodeStep (mfaSecret code : String) (timeStep : Nat) : Option Nat :=
 for minor clock skew) in constant time. -/
 def verifyMfaCode (mfaSecret code : String) (timeStep : Nat) : Bool :=
   (verifyMfaCodeStep mfaSecret code timeStep).isSome
-
-/-- Key-rotating HMAC-SHA256 sealer for password-manager session token claims. -/
-def vaultSealer (keyRing : KeyRing) :
-    Sealer (TokenClaims SessionState Nat Nat) KeyedToken Unit (SealError DecodeError) :=
-  Sealer.hmacKeyRing keyRing (ByteCodec.binary (TokenClaims SessionState Nat Nat))
-
-/-- `vaultSealer` is kernel-verified `Sealer.Lawful` via `ByteCodec.binary`. -/
-instance vaultSealer_lawful (keyRing : KeyRing) : (vaultSealer keyRing).Lawful := by
-  dsimp only [vaultSealer]
-  infer_instance
 
 end PasswordManager

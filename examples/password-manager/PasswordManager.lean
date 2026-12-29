@@ -5,7 +5,6 @@ public import PasswordManager.Crypto
 public import PasswordManager.Store
 public import PasswordManager.Api
 public import PasswordManager.Server
-public import PasswordManager.Client
 
 /-!
 # `PasswordManager` example library

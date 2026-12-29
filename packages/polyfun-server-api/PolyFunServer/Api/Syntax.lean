@@ -682,9 +682,11 @@ private def mkJoinFieldTerms (fields : Array Name) (g r recV : Ident) (fId vId :
 
 /-- Emit a structure-headed `Inhabited` instance for an inline dual service's `JoinedRecord`. -/
 private def emitFlatJoinInhabited (vis? : Option (TSyntax ``Lean.Parser.Command.visibility))
-    (vId g1 g2 pId sId jId : Ident) (used : Array String) : CommandElabM Unit := do
+    (vId g1 g2 pId sId jId : Ident) (jFull : Name) (used : Array String) :
+    CommandElabM Unit := do
   let pPol := mkIdent (Name.mkSimple (PolyFunServer.Schema.Deriving.freshFieldName used "P"))
-  elabCommand (← `(universe $vId in $[$vis?:visibility]? instance
+  let instId := mkIdent (`_root_ ++ jFull ++ `instInhabited)
+  elabCommand (← `(universe $vId in $[$vis?:visibility]? instance $instId:ident
     {$pPol : Type $vId} [Inhabited $pPol] {$g1 : $pId} {$g2 : $sId} :
     Inhabited ($jId.{$vId} $g1 $g2 (fun _ _ ↦ $pPol) (fun _ _ ↦ $pPol)) :=
     ⟨PolyFunServer.Api.ServiceJoin.mkJoined
@@ -735,7 +737,7 @@ private def emitFlatServiceJoin (vis? : Option (TSyntax ``Lean.Parser.Command.vi
         $mkBody
       fstJoined := fun {$g1:ident} {$g2:ident} {$f1:ident} {$f2:ident} $rj:ident ↦ $fstBody
       sndJoined := fun {$g1:ident} {$g2:ident} {$f1:ident} {$f2:ident} $rj:ident ↦ $sndBody))
-  emitFlatJoinInhabited vis? vId g1 g2 pId sId jId u7
+  emitFlatJoinInhabited vis? vId g1 g2 pId sId jId jFull u7
 
 /-- Command elaborator for `service`. -/
 @[command_elab PolyFunServer.Api.DSL.serviceCmd]

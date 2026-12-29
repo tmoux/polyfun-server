@@ -15,16 +15,20 @@ abbrev activeUserPreview : DocSessionState → Option String :=
 /-- Public stateless routes for the full BiscuitDocs server. -/
 routes PublicRoutes where
   health : GET "health" => PlainText
+    | noRateLimit
   publicKeys : GET "auth/public-keys" => PublicKeyRingResp
   register : POST "auth/register" [Body RegisterReq] => Created (Except DocError RegisterResp)
+    | tag "auth"
 
 /-- Public stateless routes for the public-key-only verifier microservice. -/
 routes VerifierPublicRoutes where
   health : GET "health" => PlainText
+    | noRateLimit
 
 /-- Authentication and delegation endpoints mounted under `/auth`. -/
 routes AuthRoutes (DocSessionState) where
   login : POST "login" [Body LoginReq] => Except DocError LoginResp
+    | tag "auth"
     | when .unauth
     | consumeOnOk fun _ r ↦ .active r.userId r.role
   delegate : POST "delegate" => DelegateResp

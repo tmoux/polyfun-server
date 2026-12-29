@@ -15,14 +15,18 @@ open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
 /-- Stateless public endpoints (`GET /health`, `POST /register`). -/
 routes PublicRoutes where
   health : GET "health" => PlainText
+    | noRateLimit
   register : POST "register" [Body RegisterReq] => Created (Except VaultError RegisterResp)
+    | tag "auth"
 
 /-- Authentication and session-termination endpoints mounted under `/auth`. -/
 routes AuthRoutes (SessionState) where
   login : POST "login" [Body LoginReq] => Except VaultError LoginResp
+    | tag "auth"
     | when .unauth
     | consumeOnOk fun _ r ↦ .mfaPending r.userId maxMfaAttempts
   mfa : POST "mfa" [Body MfaReq] => Except VaultError MfaResp
+    | tag "auth"
     | when .mfaPending u n => (u, n)
     | consume fun (u, n) r ↦ match r with
         | .ok _ => .active u
@@ -45,9 +49,11 @@ routes VaultLifecycleRoutes (SessionState) where
     | when .active u => u
     | consume fun uid _ ↦ .locked uid
   unlock : POST "unlock" [Body UnlockReq] => NoContent (Except VaultError Unit)
+    | tag "auth"
     | when .locked u => u
     | consumeOnOk fun uid _ ↦ .active uid
   stepUp : POST "step-up" [Body UnlockReq] => NoContent (Except VaultError Unit)
+    | tag "auth"
     | when .active u => u
     | consumeOnOk fun uid _ ↦ .stepUp uid
   exportVault : POST "export" => OwnedExport

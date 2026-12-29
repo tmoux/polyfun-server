@@ -254,20 +254,6 @@ def exportVault (store : VaultStore) (uid : String) : IO (OwnedExport uid) := do
   let ⟨entries, hOwned⟩ ← store.listEntries uid
   pure ⟨⟨uid, entries⟩, rfl, hOwned⟩
 
-/-- Delegate expired nullifier pruning to `store.sql` (fail-closed on `Int64` overflow). -/
-def pruneExpiredNullifiers (store : VaultStore) (nowSec : Nat) : IO Nat :=
-  store.sql.pruneExpiredNullifiers nowSec
-
-/-- Delegate `NullifierE Nat Nat` handling to `store.sql`. -/
-def nullifierHandler (store : VaultStore) : Handler IO (NullifierE Nat Nat) :=
-  store.sql.nullifierHandler
-
-/-- Delegate `IssueE SessionState Nat KeyedToken` handling to `store.sql`. -/
-def issueHandler (store : VaultStore)
-    (sealer : Sealer (TokenClaims SessionState Nat Nat) KeyedToken Unit (SealError DecodeError)) :
-    Handler IO (IssueE SessionState Nat KeyedToken) :=
-  store.sql.issueHandler sealer (pure ())
-
 end VaultStore
 
 end PasswordManager

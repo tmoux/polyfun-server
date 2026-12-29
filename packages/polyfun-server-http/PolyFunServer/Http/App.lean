@@ -269,13 +269,15 @@ def toTypedWireHandler {AuthErr : Type} (c : HttpClient) :
 
 /-- Derive a flat single-`Except` typed client for a stateless `ApiSpec PUnit PUnit`. -/
 def apiStatelessClient (c : HttpClient) (api : ApiSpec PUnit PUnit)
-    (hff : api.isFocusFree = true := by rfl) :
+    (hff : api.isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
     api.ServerT (fun β ↦ IO (Except StatelessClientError β)) :=
   api.toFlatPublicClientAux HttpClientError.decode c.toTypedWireHandler [] hff
 
 /-- Derive a flat single-`Except` named record client for a stateless `ApiGroup`. -/
 def client {G : Type 1} [inst : ApiGroup.{0} G PUnit PUnit] (c : HttpClient) (g : G)
-    (hff : (HasApiSpec.toApiSpec g).isFocusFree = true := by rfl) : StatelessClient g :=
+    (hff : (HasApiSpec.toApiSpec g).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) : StatelessClient g :=
   inst.ofAlt ((HasApiSpec.toApiSpec g).toFlatPublicClientAux
     HttpClientError.decode c.toTypedWireHandler [] hff)
 
@@ -287,19 +289,25 @@ def testClient (app : HttpApp) : IO HttpClient :=
 
 /-- Derive a flat stateless client over `http` for a `VerifiedApi PUnit PUnit`. -/
 def _root_.PolyFunServer.Api.VerifiedApi.client (v : VerifiedApi PUnit PUnit)
-    (http : HttpClient) (hff : v.api.isFocusFree = true := by decide) :
+    (http : HttpClient)
+    (hff : v.api.isFocusFree = true := by
+      first | rfl | (try dsimp only [VerifiedApi.api, api_spec_simp]; decide)) :
     v.api.ServerT (fun β ↦ IO (Except StatelessClientError β)) :=
   http.apiStatelessClient v.api hff
 
 /-- Derive a flat stateless loopback client targeting `127.0.0.1:port`. -/
 def _root_.PolyFunServer.Api.VerifiedApi.loopbackClient (v : VerifiedApi PUnit PUnit)
-    (port : UInt16) (hff : v.api.isFocusFree = true := by decide) :
+    (port : UInt16)
+    (hff : v.api.isFocusFree = true := by
+      first | rfl | (try dsimp only [VerifiedApi.api, api_spec_simp]; decide)) :
     v.api.ServerT (fun β ↦ IO (Except StatelessClientError β)) :=
   v.client (HttpClient.loopback port) hff
 
 /-- Build `app` and return a zero-socket in-memory flat client for `v`. -/
 def _root_.PolyFunServer.Api.VerifiedApi.testClient (v : VerifiedApi PUnit PUnit)
-    (app : HttpApp) (hff : v.api.isFocusFree = true := by decide) :
+    (app : HttpApp)
+    (hff : v.api.isFocusFree = true := by
+      first | rfl | (try dsimp only [VerifiedApi.api, api_spec_simp]; decide)) :
     IO (v.api.ServerT (fun β ↦ IO (Except StatelessClientError β))) := do
   pure (v.client (← HttpClient.ofApp app) hff)
 

@@ -230,7 +230,8 @@ def toPFunctorHandler {G : Type 1} [inst : ApiGroup.{v} G PUnit PUnit]
 def toClient {G : Type 1} [inst : ApiGroup.{v} G PUnit PUnit]
     {m : Type → Type v} {err : Type} (g : G)
     (h : Handler m ((HasApiSpec.toApiSpec g).toPFunctor.withExcept err))
-    (hff : (HasApiSpec.toApiSpec g).isFocusFree = true := by rfl) :
+    (hff : (HasApiSpec.toApiSpec g).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
     Client m err g :=
   inst.ofAlt ((HasApiSpec.toApiSpec g).toClient h hff)
 

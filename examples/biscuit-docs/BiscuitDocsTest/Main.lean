@@ -18,6 +18,9 @@ namespace BiscuitDocsTest
 open LSpec PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Api PolyFunServer.Http
 open PolyFunServer.Auth PolyFunServer.Biscuit BiscuitDocs
 
+private abbrev DocShareClient : Type :=
+  ServiceClient IO BiscuitToken AuthClientError PublicRoutes.routes DocShareRoutes.routes
+
 private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw (IO.userError s!"FAIL: {label}")
 
@@ -210,7 +213,7 @@ private def verifyRotationAndRateLimit (cfgA : DocShareServerConfig)
     | throw (IO.userError "FAIL: rotate? rejected distinct keyId 2")
   let aliceTokB ← withDocShareServer { cfgA with keyRing := krB } fun srv ↦ do
     let port ← serverPort srv
-    DocShareClient.withPooledLoopback port fun c ↦ do
+    DocShareService.withLoopbackClient TokenTextCodec.biscuitToken port fun c ↦ do
       let pkResp ← match ← c.pub.publicKeys with
         | .ok r => pure r
         | .error e => throw (IO.userError s!"publicKeys after rotate: {reprStr e}")
@@ -291,7 +294,7 @@ private def verifyFullServerSuite (tmpBase : String) : IO Unit := do
       argon2Params := .testFast, rateLimitPerWindow := 1000, wallClockSec := wallClock }
   let (docAId, docBId, aliceTok, scopedDelTok) ← withDocShareServer cfgA fun srv ↦ do
     let port ← serverPort srv
-    DocShareClient.withPooledLoopback port fun c ↦ do
+    DocShareService.withLoopbackClient TokenTextCodec.biscuitToken port fun c ↦ do
       let (pkRing, aliceTok, bobTok) ← verifyPublicAndAuth port c kpA.publicKey
       let (docAId, docBId) ← verifyCrud c aliceTok bobTok
       verifyAttenuation port pkRing aliceTok docAId docBId nowRef

@@ -34,15 +34,6 @@ def vaultAuthConfig (ttl : Nat) : AuthConfig SessionState Nat :=
     | .closed => some 60
     | _ => some ttl
 
-/-- Typed per-endpoint rate-limit weights (`none` exempts `/health`). -/
-def vaultRatePolicies (c : Nat) : VaultService.Policies (Option Nat) :=
-  { pub := { health := none, register := some c }
-    session :=
-      { auth := { login := some c, mfa := some c, logout := some 1 }
-        entries := ApiGroup.Policies.const (some 1)
-        lifecycle := { lock := some 1, unlock := some c, stepUp := some c
-                       exportVault := some 1 } } }
-
 /-- Verify `r.masterPassword` for `u`. -/
 def verifyUnlock (s : VaultStore) (u : String) (r : UnlockReq) : IO (Except VaultError Unit) := do
   if ← s.verifyUserPassword u r.masterPassword then return .ok ()
@@ -68,14 +59,11 @@ def vaultHandlers (s : VaultStore) (clock : IO Nat) : VaultService.Server IO :=
 
 /-- Build the composable `HttpApp` for `VaultService`. -/
 def vaultApp (store : VaultStore) (cfg : VaultServerConfig) : HttpApp :=
-  let sealer := vaultSealer cfg.keyRing
-  let policy := cfg.toRateLimitConfig.toPolicy
-    (VaultService.policyMatcher (vaultRatePolicies cfg.authRequestCost))
   HttpApp.ofService VaultService (vaultHandlers store cfg.wallClockSec)
-      (SessionAuth.hmac (vaultAuthConfig cfg.tokenTtlSeconds) cfg.wallClockSec
-        store.nullifierHandler (store.issueHandler sealer) sealer cfg.bearer)
-    |>.onStartup (do let _ ← store.pruneExpiredNullifiers (← cfg.wallClockSec))
-    |>.withThrottle policy cfg.monoClockMs
+      (SessionAuth.hmacKeyRing (vaultAuthConfig cfg.tokenTtlSeconds) cfg.keyRing
+        store.sql.tokenStore cfg.wallClockSec cfg.bearer)
+    |>.withRateLimit VaultService cfg.toRateLimitConfig
+        [("auth", some cfg.authRequestCost)] (clock := cfg.monoClockMs)
     |>.withSecurityHeaders
 
 /-- Open `cfg.dbPath`, build `vaultApp`, and serve blocking until shutdown. -/

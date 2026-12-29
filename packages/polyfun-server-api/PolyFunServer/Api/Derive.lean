@@ -252,7 +252,8 @@ private def mkRecordInhabitedCmd (ctx : ApiGroupCtx)
     (vis? : Option (TSyntax ``Lean.Parser.Command.visibility)) (recApp : Term) :
     TermElabM Command := do
   let (gId, vId, pId, pb, targetTy) := (ctx.gId, ctx.vId, ctx.pId, ctx.paramBinders, ctx.targetTy)
-  `(universe $vId in $[$vis?:visibility]? instance $pb:bracketedBinder*
+  let instId := mkIdent (`_root_ ++ ctx.userStructName ++ `instInhabitedRecord)
+  `(universe $vId in $[$vis?:visibility]? instance $instId:ident $pb:bracketedBinder*
     {$pId : Type $vId} [Inhabited $pId] {$gId : $targetTy} :
     Inhabited ($recApp $gId (fun _ _ ↦ $pId)) :=
     ⟨PolyFunServer.Api.ApiGroup.ofAlt

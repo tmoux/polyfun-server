@@ -75,7 +75,6 @@ globs = [
   "BiscuitDocs.Api",
   "BiscuitDocs.Store",
   "BiscuitDocs.Server",
-  "BiscuitDocs.Client",
 ]
 
 [[lean_lib]]

@@ -23,61 +23,66 @@ private def reqArg {α : Type} [ParseableType α] (p : Parsed) (name : String) :
   | some v => .ok v
   | none => .error s!"missing or invalid argument <{name}>"
 
-private def loadClientCfg (p : Parsed) : Except String (VaultClient × System.FilePath) := do
+private abbrev VaultSessionClient : Type :=
+  StoredServiceClient IO KeyedToken AuthClientError PublicRoutes.routes VaultRoutes.routes
+
+private def pairCodec : TokenTextCodec (String × KeyedToken) where
+  toText := fun (uid, tok) ↦ s!"{uid}\n{tok.toText}\n"
+  ofText raw :=
+    match raw.splitOn "\n" with
+    | uid :: tokText :: _ =>
+      let uid := uid.trimAscii.toString
+      if uid.isEmpty then .error "empty user id in session file"
+      else match KeyedToken.ofTextBounded tokText.trimAscii.toString with
+        | .ok tok => .ok (uid, tok)
+        | .error e => .error s!"corrupted token: {reprStr e}"
+    | _ => .error "invalid session file format"
+
+private structure CliCtx where
+  port : UInt16
+  tf : System.FilePath
+  pairStore : SessionStore IO (String × KeyedToken)
+  uidRef : IO.Ref String
+  client : VaultSessionClient
+
+private def loadClientCfg (p : Parsed) : Except String (UInt16 × System.FilePath) := do
   let port ← flagOr p "port" 8080
   if port == 0 || port > 65535 then
     throw s!"--port must be between 1 and 65535 (got {port})"
   let tokenFile ← flagOr p "token-file" ".vault-session"
-  pure (VaultClient.loopback (UInt16.ofNat port), System.FilePath.mk tokenFile)
+  pure (UInt16.ofNat port, System.FilePath.mk tokenFile)
 
-private def saveSession (path : System.FilePath) (uid : String) (tok : KeyedToken) : IO Bool := do
-  let tag := PolyFunServer.Schema.base64UrlEncode (← IO.getRandomBytes 8)
-  let tmpPath : System.FilePath := s!"{path.toString}.tmp.{tag}"
-  try
-    IO.FS.writeFile tmpPath ""
-    IO.setAccessRights tmpPath { user := { read := true, write := true } }
-    IO.FS.writeFile tmpPath s!"{uid}\n{tok.toText}\n"
-    IO.FS.rename tmpPath path
-    pure true
-  catch err =>
-    try
-      if ← tmpPath.pathExists then IO.FS.removeFile tmpPath
-    catch _ => pure ()
-    IO.eprintln s!"failed to save session file {path}: {err}"
-    pure false
-
-private def loadSession (path : System.FilePath) : IO (Except String (String × KeyedToken)) := do
-  if !(← path.pathExists) then
-    return .error s!"no session file found at {path}; run `login` first"
-  try
-    match (← IO.FS.readFile path).splitOn "\n" with
-    | uid :: tokText :: _ =>
-      match KeyedToken.ofTextBounded tokText.trimAscii.toString with
-      | .ok tok => pure (.ok (uid.trimAscii.toString, tok))
-      | .error e => pure (.error s!"corrupted token in {path}: {reprStr e}")
-    | _ => pure (.error s!"invalid session file format at {path}")
-  catch err =>
-    pure (.error s!"failed to read session file {path}: {err}")
-
-private def withClient (p : Parsed) (f : VaultClient → System.FilePath → IO UInt32) :
-    IO UInt32 := do
+private def withClient (p : Parsed) (f : CliCtx → IO UInt32) : IO UInt32 := do
   match loadClientCfg p with
   | .error msg => IO.eprintln s!"vault_cli: {msg}"; return 2
-  | .ok (client, tf) => f client tf
+  | .ok (port, tf) =>
+    let pairStore := SessionStore.atomicFile tf pairCodec
+    let uidRef ← IO.mkRef ""
+    let tokStore : SessionStore IO KeyedToken :=
+      { load := (·.map Prod.snd) <$> pairStore.load
+        save := fun tok ↦ do pairStore.save (← uidRef.get, tok)
+        clear := pairStore.clear }
+    let client := VaultService.loopbackSessionClient TokenTextCodec.keyedTokenBounded tokStore port
+    f { port, tf, pairStore, uidRef, client }
 
-private def withSession (p : Parsed)
-    (f : VaultClient → System.FilePath → String → KeyedToken → IO UInt32) : IO UInt32 :=
-  withClient p fun client tf ↦ do
-    match ← loadSession tf with
+private def withSession (p : Parsed) (f : CliCtx → String → IO UInt32) : IO UInt32 :=
+  withClient p fun ctx ↦ do
+    let loaded? : Except String (Option (String × KeyedToken)) ←
+      try pure (.ok (← ctx.pairStore.load))
+      catch err => pure (.error (toString err))
+    match loaded? with
     | .error msg => IO.eprintln msg; return 1
-    | .ok (uid, tok) => f client tf uid tok
+    | .ok none => IO.eprintln s!"no session file found at {ctx.tf}; run `login` first"; return 1
+    | .ok (some (uid, _)) =>
+      ctx.uidRef.set uid
+      f ctx uid
 
 private def printEntry (e : VaultEntry) : IO Unit :=
   IO.println s!"#{e.id} [v{e.version}] {e.title} ({e.username}) = {e.ciphertext}"
 
 private def runHealth (p : Parsed) : IO UInt32 :=
-  withClient p fun client _ ↦ do
-    match ← client.pub.health with
+  withClient p fun ctx ↦ do
+    match ← ctx.client.pub.health with
     | .ok txt => IO.println txt.text; return 0
     | .error e => IO.eprintln s!"error: {reprStr e}"; return 1
 
@@ -87,121 +92,119 @@ private def runMfaCode (p : Parsed) : IO UInt32 := do
   return 0
 
 private def handleVaultResp {α : Type}
-    (res : Except PolyFunServer.Auth.AuthClientError (Except VaultError α))
+    (res : Except AuthClientError (Except VaultError α))
     (onOk : α → IO Unit) : IO UInt32 :=
   match res with
   | .ok (.ok v) => do onOk v; return 0
   | .ok (.error err) => do IO.eprintln s!"vault error: {reprStr err}"; return 1
   | .error e => do IO.eprintln s!"client error: {reprStr e}"; return 1
 
-private def handleTokenResp {α : Type} (tf : System.FilePath) (uid : String)
-    (res : Except PolyFunServer.Auth.AuthClientError (α × KeyedToken))
-    (onOk : α → IO Unit) : IO UInt32 :=
-  match res with
-  | .ok (v, tok') => do
-    if !(← saveSession tf uid tok') then return 1
-    onOk v; return 0
-  | .error e => do IO.eprintln s!"client error: {reprStr e}"; return 1
-
 private def runRegister (p : Parsed) : IO UInt32 :=
-  withClient p fun client _ ↦ do
+  withClient p fun ctx ↦ do
     let parsed := do
       pure (← reqArg (α := String) p "user", ← reqArg p "password", ← reqArg p "mfaSecret")
     let .ok (user, pass, mfaSecret) := parsed | IO.eprintln "invalid arguments"; return 2
-    handleVaultResp (← client.pub.register ⟨user, pass, mfaSecret⟩)
+    handleVaultResp (← ctx.client.pub.register ⟨user, pass, mfaSecret⟩)
       fun resp ↦ IO.println s!"registered {resp.userId}"
 
 private def runLogin (p : Parsed) : IO UInt32 :=
-  withClient p fun client tf ↦ do
+  withClient p fun ctx ↦ do
     let .ok (user, pass) := (do pure (← reqArg (α := String) p "user", ← reqArg p "password"))
       | IO.eprintln "invalid arguments"; return 2
-    match ← client.session.auth.login none ⟨user, pass⟩ with
-    | .ok (.ok resp, tok) =>
-      if !(← saveSession tf resp.userId tok) then return 1
-      IO.println s!"password verified for {resp.userId}; run `mfa <code>` next"
-      return 0
-    | .ok (.error err, _) => IO.eprintln s!"login failed: {reprStr err}"; return 1
+    let mem ← SessionStore.memory (Tok := KeyedToken) none
+    let loginCli :=
+      VaultService.loopbackSessionClient TokenTextCodec.keyedTokenBounded mem ctx.port
+    match ← loginCli.session.auth.login ⟨user, pass⟩ with
+    | .ok (.ok resp) =>
+      let some tok ← mem.load
+        | IO.eprintln "client error: login succeeded without session token"; return 1
+      try
+        ctx.pairStore.save (resp.userId, tok)
+      catch err =>
+        IO.eprintln s!"failed to save session file {ctx.tf}: {err}"; return 1
+      IO.println s!"password verified for {resp.userId}; run `mfa <code>` next"; return 0
+    | .ok (.error err) => IO.eprintln s!"login failed: {reprStr err}"; return 1
     | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def runMfa (p : Parsed) : IO UInt32 :=
-  withSession p fun client tf uid tok ↦ do
+  withSession p fun ctx _ ↦ do
     let .ok code := reqArg (α := String) p "code" | IO.eprintln "missing <code>"; return 2
-    match ← client.session.auth.mfa tok ⟨code⟩ with
-    | .ok (.ok resp, tok') =>
-      if !(← saveSession tf resp.userId tok') then return 1
-      IO.println s!"authenticated as {resp.userId}"; return 0
-    | .ok (.error err, tok') =>
-      let _ ← saveSession tf uid tok'
-      IO.eprintln s!"mfa failed: {reprStr err}"; return 1
+    match ← ctx.client.session.auth.mfa ⟨code⟩ with
+    | .ok (.ok resp) => IO.println s!"authenticated as {resp.userId}"; return 0
+    | .ok (.error err) => IO.eprintln s!"mfa failed: {reprStr err}"; return 1
     | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def runList (p : Parsed) : IO UInt32 :=
-  withSession p fun client _ uid tok ↦ do
-    match ← client.session.entries.list tok uid with
+  withSession p fun ctx uid ↦ do
+    match ← ctx.client.session.entries.list uid with
     | .ok ⟨entries, _⟩ =>
       for e in entries do printEntry e
       return 0
     | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def runAdd (p : Parsed) : IO UInt32 :=
-  withSession p fun client _ uid tok ↦ do
+  withSession p fun ctx uid ↦ do
     let parsed := do
       pure (← reqArg (α := String) p "title", ← reqArg p "username", ← reqArg p "ciphertext")
     let .ok (title, username, ct) := parsed | IO.eprintln "invalid arguments"; return 2
-    handleVaultResp (← client.session.entries.create tok uid ⟨title, username, ct⟩)
+    handleVaultResp (← ctx.client.session.entries.create uid ⟨title, username, ct⟩)
       fun ⟨entry, _⟩ ↦ printEntry entry
 
 private def runGet (p : Parsed) : IO UInt32 :=
-  withSession p fun client _ uid tok ↦ do
+  withSession p fun ctx uid ↦ do
     let .ok entryId := reqArg (α := Nat) p "id" | IO.eprintln "invalid <id>"; return 2
-    handleVaultResp (← client.session.entries.get tok uid entryId)
+    handleVaultResp (← ctx.client.session.entries.get uid entryId)
       fun ⟨entry, _⟩ ↦ printEntry entry
 
 private def runUpdate (p : Parsed) : IO UInt32 :=
-  withSession p fun client _ uid tok ↦ do
+  withSession p fun ctx uid ↦ do
     let parsed := do
       pure (← reqArg (α := Nat) p "id", ← reqArg (α := Nat) p "version",
         ← reqArg (α := String) p "title", ← reqArg (α := String) p "username",
         ← reqArg (α := String) p "ciphertext")
     let .ok (id, ver, title, username, ct) := parsed | IO.eprintln "invalid arguments"; return 2
-    handleVaultResp (← client.session.entries.update tok uid id ⟨title, username, ct, ver⟩)
+    handleVaultResp (← ctx.client.session.entries.update uid id ⟨title, username, ct, ver⟩)
       fun ⟨entry, _⟩ ↦ printEntry entry
 
 private def runDelete (p : Parsed) : IO UInt32 :=
-  withSession p fun client _ _ tok ↦ do
+  withSession p fun ctx _ ↦ do
     let .ok entryId := reqArg (α := Nat) p "id" | IO.eprintln "invalid <id>"; return 2
-    handleVaultResp (← client.session.entries.delete tok entryId)
+    handleVaultResp (← ctx.client.session.entries.delete entryId)
       fun () ↦ IO.println s!"deleted #{entryId}"
 
 private def runLock (p : Parsed) : IO UInt32 :=
-  withSession p fun client tf uid tok ↦ do
-    handleTokenResp tf uid (← client.session.lifecycle.lock tok)
-      fun () ↦ IO.println "vault locked"
+  withSession p fun ctx _ ↦ do
+    match ← ctx.client.session.lifecycle.lock with
+    | .ok () => IO.println "vault locked"; return 0
+    | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def runPasswordTransition (label : String) (p : Parsed)
-    (call : VaultClient → Option KeyedToken → UnlockReq →
-      IO (Except PolyFunServer.Auth.AuthClientError (Except VaultError Unit × KeyedToken))) :
+    (call : VaultSessionClient → UnlockReq → IO (Except AuthClientError (Except VaultError Unit))) :
     IO UInt32 :=
-  withSession p fun client tf uid tok ↦ do
+  withSession p fun ctx _ ↦ do
     let .ok pass := reqArg (α := String) p "password" | IO.eprintln "missing <password>"; return 2
-    match ← call client tok ⟨pass⟩ with
-    | .ok (.ok (), tok') =>
-      if !(← saveSession tf uid tok') then return 1
-      IO.println s!"{label} succeeded"; return 0
-    | .ok (.error err, tok') =>
-      let _ ← saveSession tf uid tok'
-      IO.eprintln s!"{label} failed: {reprStr err}"; return 1
+    match ← call ctx.client ⟨pass⟩ with
+    | .ok (.ok ()) => IO.println s!"{label} succeeded"; return 0
+    | .ok (.error err) => IO.eprintln s!"{label} failed: {reprStr err}"; return 1
     | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def runExport (p : Parsed) : IO UInt32 :=
-  withSession p fun client tf uid tok ↦ do
-    handleTokenResp tf uid (← client.session.lifecycle.exportVault tok uid) fun ⟨ex, _⟩ ↦ do
+  withSession p fun ctx uid ↦ do
+    match ← ctx.client.session.lifecycle.exportVault uid with
+    | .ok ⟨ex, _⟩ =>
       IO.println s!"export for {ex.owner} ({ex.entries.length} entries):"
       for e in ex.entries do printEntry e
+      return 0
+    | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def runLogout (p : Parsed) : IO UInt32 :=
-  withSession p fun client tf uid tok ↦ do
-    handleTokenResp tf uid (← client.session.auth.logout tok) fun () ↦ IO.println "logged out"
+  withSession p fun ctx _ ↦ do
+    match ← ctx.client.session.auth.logout with
+    | .ok () =>
+      try ctx.pairStore.clear
+      catch err => IO.eprintln s!"failed to remove session file {ctx.tf}: {err}"; return 1
+      IO.println "logged out"; return 0
+    | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def runUnlock (p : Parsed) : IO UInt32 :=
   runPasswordTransition "unlock" p (·.session.lifecycle.unlock)

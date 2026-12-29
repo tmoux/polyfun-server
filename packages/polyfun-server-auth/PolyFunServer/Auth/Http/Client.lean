@@ -289,7 +289,8 @@ def ServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (wire : Handler (ExceptT err m) (HttpWire HttpBody))
-    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by rfl) :
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
     ServiceClient m Tok err pubRoutes sessRoutes :=
   sj.mkJoined
     (inst₁.ofAlt ((HasApiSpec.toApiSpec pubRoutes).toFlatPublicClientAux onDecode wire [] hff))
@@ -302,7 +303,8 @@ def ServiceClient.ofPureWire {G₁ G₂ : Type 1} {S Tok : Type}
     {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
     (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
     (wire : Handler m (HttpWire HttpBody))
-    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by rfl) :
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
     ServiceClient m Tok SessionClientError pubRoutes sessRoutes :=
   ServiceClient.ofGroups pubRoutes sessRoutes cfg tokCodec
     SessionClientError.auth SessionClientError.decode (wire.mapTarget ExceptT.lift) hff
@@ -519,7 +521,8 @@ def StoredServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (wire : Handler (ExceptT err m) (HttpWire HttpBody))
-    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by rfl) :
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
     StoredServiceClient m Tok err pubRoutes sessRoutes :=
   sj.mkJoined
     (inst₁.ofAlt ((HasApiSpec.toApiSpec pubRoutes).toFlatPublicClientAux onDecode wire [] hff))

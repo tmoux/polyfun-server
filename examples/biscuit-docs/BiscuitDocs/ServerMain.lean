@@ -41,7 +41,7 @@ private structure ServerOpts where
 
 private def parseServerOpts (p : Parsed) : Except String ServerOpts := do
   let host ← flagOr p "host" "127.0.0.1"
-  let ip ← parseHostAddr host
+  let ip ← ClientConfig.parseHostAddr host
   let portNat ← flagOr p "port" 8090
   if portNat == 0 || portNat > 65535 then
     throw s!"--port must be between 1 and 65535 (got {portNat})"

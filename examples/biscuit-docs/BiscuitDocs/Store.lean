@@ -241,22 +241,6 @@ def deleteDoc (store : DocStore) (uid : String) (docId : Nat) :
       stmt.exec
       pure (if (← db.changes) == 0 then .error .notFound else .ok ())
 
-/-- Delegate atomic monotonic Biscuit token ID allocation to `store.sql`. -/
-def nextTokenId (store : DocStore) : IO Nat :=
-  store.sql.nextTokenId
-
-/-- Delegate expired nullifier pruning to `store.sql` (fail-closed on `Int64` overflow). -/
-def pruneExpiredNullifiers (store : DocStore) (nowSec : Nat) : IO Nat :=
-  store.sql.pruneExpiredNullifiers nowSec
-
-/-- Delegate persistent `NullifierE Nat Nat` handling to `store.sql`. -/
-def nullifierHandler (store : DocStore) : Handler IO (NullifierE Nat Nat) :=
-  store.sql.nullifierHandler
-
-/-- Delegate read-only `RevocationCheckE Nat` handling to `store.sql`. -/
-def revocationCheckHandler (store : DocStore) : Handler IO (RevocationCheckE Nat) :=
-  store.sql.revocationCheckHandler
-
 end DocStore
 
 end BiscuitDocs

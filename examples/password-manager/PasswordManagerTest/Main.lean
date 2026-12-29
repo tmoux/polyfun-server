@@ -17,6 +17,9 @@ namespace PasswordManagerTest
 open LSpec PasswordManager PolyFunServer.Api PolyFunServer.Auth PolyFunServer.Seal
 open PolyFunServer.Http
 
+private abbrev VaultClient : Type :=
+  ServiceClient IO KeyedToken AuthClientError PublicRoutes.routes VaultRoutes.routes
+
 private def expect (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw (IO.userError s!"FAIL: {label}")
 
@@ -77,7 +80,8 @@ private def verifyHealthAndRegister (port : UInt16) (client : VaultClient)
      lookupHeader unauthRaw.headers "www-authenticate" == some "Bearer")
   let sessWire :=
     (bearerClientMiddleware {} TokenTextCodec.keyedToken).apply
-      (HttpClient.ofConfig (ClientConfig.loopback port)).toTypedWireHandler
+      ((HttpClient.ofConfig (ClientConfig.loopback port)).toTypedWireHandler
+        (AuthErr := AuthError String RouteError))
   let unauthTyped ← ExceptT.run (sessWire ⟨none, ⟨.get, ["vault", "entries"], [], [],
     .empty, none⟩⟩)
   expect "unauth /vault/entries -> AuthError.badRequest .unauthorized"
@@ -238,7 +242,7 @@ private def verifyRotationPruneExpiryAndThrottle (baseCfg : VaultServerConfig)
     (krB krBOnly : KeyRing) (fixedTimeSec : Nat) (savedActive savedStepUp : KeyedToken)
     (savedEntryId : Nat) : IO Unit := do
   let aliceK2Tok ← withVaultServer { baseCfg with keyRing := krB } fun srvB ↦ do
-    VaultClient.withPooledLoopback (← getServerPort srvB) fun cB ↦ do
+    VaultService.withLoopbackClient TokenTextCodec.keyedToken (← getServerPort srvB) fun cB ↦ do
       let got ← expectOk "get entry after rotation"
         (← cB.session.entries.get savedActive "alice" savedEntryId)
       expect "vault entry & k1 token survive restart + rotation" <|
@@ -255,7 +259,8 @@ private def verifyRotationPruneExpiryAndThrottle (baseCfg : VaultServerConfig)
       pure activeK2
   let prunedCfg : VaultServerConfig := { baseCfg with keyRing := krBOnly }
   withVaultServer prunedCfg fun srvPruned ↦ do
-    let cPruned := VaultClient.loopback (← getServerPort srvPruned)
+    let cPruned :=
+      VaultService.loopbackClient TokenTextCodec.keyedToken (← getServerPort srvPruned)
     expect "k2 token accepted after pruning k1" <|
       match ← expectOk "k2 read"
           (← cPruned.session.entries.get aliceK2Tok "alice" savedEntryId) with
@@ -264,14 +269,14 @@ private def verifyRotationPruneExpiryAndThrottle (baseCfg : VaultServerConfig)
       match ← cPruned.session.entries.get savedActive "alice" savedEntryId with
       | .error (.auth (.badToken _)) => true | _ => false
   withVaultServer { prunedCfg with wallClockSec := pure (fixedTimeSec + 10_000) } fun srvExp ↦ do
-    let cExp := VaultClient.loopback (← getServerPort srvExp)
+    let cExp := VaultService.loopbackClient TokenTextCodec.keyedToken (← getServerPort srvExp)
     expect "expired active token -> AuthError.expired (401)" <|
       match ← cExp.session.entries.get aliceK2Tok "alice" savedEntryId with
       | .error (.auth .expired) => true | _ => false
   let tightCfg := { prunedCfg with
     rateLimitPerWindow := 2, authRequestCost := 2, rateLimitWindowMs := 30_000 }
   withVaultServer tightCfg fun srvTight ↦ do
-    let cTight := VaultClient.loopback (← getServerPort srvTight)
+    let cTight := VaultService.loopbackClient TokenTextCodec.keyedToken (← getServerPort srvTight)
     let _ ← expectOk "rl req 1" (← cTight.session.entries.list aliceK2Tok "alice")
     let _ ← expectOk "rl req 2" (← cTight.session.entries.list aliceK2Tok "alice")
     expect "3rd request returns 429 with numeric Retry-After" <|
@@ -331,7 +336,7 @@ private def verifyFullServerSuite (dbPath : System.FilePath) : IO Unit := do
       rateLimitWindowMs := 60_000, wallClockSec := pure fixedTimeSec }
   let (savedActive, savedStepUp, savedEntryId) ← withVaultServer baseCfg fun srv ↦ do
     let port ← getServerPort srv
-    VaultClient.withPooledLoopback port fun client ↦ do
+    VaultService.withLoopbackClient TokenTextCodec.keyedToken port fun client ↦ do
       let aliceTok ← verifyAuthAndMfa port client mfaStep "alice-mfa-secret" "charlie-mfa-secret"
       let entryA ← verifyCrud client aliceTok
       let bobTok ← verifyIdorAndConcurrency client entryA.id mfaStep "bob-mfa-secret"

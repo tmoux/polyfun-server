@@ -3,7 +3,6 @@ import BiscuitDocs.Keys
 import BiscuitDocs.Api
 import BiscuitDocs.Store
 import BiscuitDocs.Server
-import BiscuitDocs.Client
 
 /-!
 # `BiscuitDocs`

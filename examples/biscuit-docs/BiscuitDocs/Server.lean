@@ -42,17 +42,6 @@ def docShareAuthConfig (tokenTtlSeconds : Nat) : AuthConfig DocSessionState Nat 
       | _ => some tokenTtlSeconds)
     (checkRevocationOnBorrow := true)
 
-/-- Typed per-endpoint rate-limit weights for `DocShareService` (`none` exempts `/health`). -/
-def docShareRatePolicies (c : Nat) : DocShareService.Policies (Option Nat) :=
-  { pub := { health := none, publicKeys := some 1, register := some c }
-    session :=
-      { auth := { login := some c, delegate := some 1, logout := some 1 }
-        docs := ApiGroup.Policies.const (some 1) } }
-
-/-- Typed per-endpoint rate-limit weights for `DocsVerifierService`. -/
-def docsVerifierRatePolicies : DocsVerifierService.Policies (Option Nat) :=
-  { pub := { health := none }, session := { docs := ApiGroup.Policies.const (some 1) } }
-
 /-- Shared document CRUD handlers mounted by both full and verifier-only servers. -/
 def docsHandlers (s : DocStore) : ApiGroup.Server IO DocsRoutes.routes :=
   { list := s.listDocs, create := s.createDoc, get := s.getDoc
@@ -80,23 +69,20 @@ def docsVerifierHandlers (store : DocStore) : DocsVerifierService.Server IO :=
 
 /-- Build the composable `HttpApp` for the full BiscuitDocs server. -/
 def docShareApp (store : DocStore) (cfg : DocShareServerConfig) : HttpApp :=
-  let policy := cfg.toRateLimitConfig.toPolicy
-    (DocShareService.policyMatcher (docShareRatePolicies cfg.authRequestCost))
   HttpApp.ofService DocShareService (docShareHandlers store cfg.keyRing.toVerifyRing)
       (SessionAuth.biscuit (docShareAuthConfig cfg.tokenTtlSeconds) cfg.keyRing
         store.sql.tokenStore cfg.biscuit cfg.wallClockSec (bearer := cfg.bearer))
-    |>.withThrottle policy cfg.monoClockMs
+    |>.withRateLimit DocShareService cfg.toRateLimitConfig
+        [("auth", some cfg.authRequestCost)] (clock := cfg.monoClockMs)
     |>.withSecurityHeaders
 
 /-- Build the composable `HttpApp` for the public-key-only verifier microservice. -/
 def docsVerifierApp (store : DocStore) (cfg : DocsVerifierConfig) : HttpApp :=
-  let policy := cfg.toRateLimitConfig.toPolicy
-    (DocsVerifierService.policyMatcher docsVerifierRatePolicies)
   HttpApp.ofService DocsVerifierService (docsVerifierHandlers store)
       (SessionAuth.biscuitVerifier (docShareAuthConfig cfg.tokenTtlSeconds) cfg.publicKeyRing
-        store.revocationCheckHandler cfg.biscuit (clock := cfg.wallClockSec)
+        store.sql.revocationCheckHandler cfg.biscuit (clock := cfg.wallClockSec)
         (bearer := cfg.bearer))
-    |>.withThrottle policy cfg.monoClockMs
+    |>.withRateLimit DocsVerifierService cfg.toRateLimitConfig (clock := cfg.monoClockMs)
     |>.withSecurityHeaders
 
 /-- Open `cfg.dbPath`, build `docShareApp`, and serve until shutdown. -/

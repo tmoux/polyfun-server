@@ -12,7 +12,7 @@ Interactive CLI built on `Cli` v4.37.0 demonstrating both:
   `inspect`.
 -/
 
-open Cli PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth
+open Cli PolyFunServer.Seal PolyFunServer.Auth
 open PolyFunServer.Http PolyFunServer.Biscuit BiscuitDocs
 
 private def optFlag? {α : Type} [ParseableType α] (p : Parsed) (name : String) :
@@ -57,39 +57,29 @@ private def withOpts (p : Parsed) (f : CliOpts → IO UInt32) : IO UInt32 := do
       IO.eprintln s!"docshare_cli: {err}"
       return 1
 
-private def mkClient (o : CliOpts) : IO DocShareClient :=
-  match parseHostAddr o.host with
+private abbrev DocShareSessionClient : Type :=
+  StoredServiceClient IO BiscuitToken AuthClientError PublicRoutes.routes DocShareRoutes.routes
+
+private def tokenStore (path : System.FilePath) : SessionStore IO BiscuitToken :=
+  SessionStore.atomicFile path TokenTextCodec.biscuitToken
+
+private def mkClient (o : CliOpts)
+    (store : SessionStore IO BiscuitToken := tokenStore o.tokenFile) :
+    IO DocShareSessionClient :=
+  match ClientConfig.parseHostAddr o.host with
   | .ok ip =>
     let cfg : ClientConfig :=
       { host := ip, port := o.port, hostHeader := some s!"{o.host}:{o.port}" }
-    pure (DocShareClient.ofHttp (HttpClient.ofConfig cfg))
+    pure (DocShareService.sessionClient TokenTextCodec.biscuitToken store (HttpClient.ofConfig cfg))
   | .error e => throw (IO.userError e)
 
 private def loadToken (path : System.FilePath) : IO BiscuitToken := do
-  let txt := (← IO.FS.readFile path).trimAscii.toString
-  match BiscuitToken.ofText txt with
-  | .ok tok => pure tok
-  | .error e => throw (IO.userError s!"invalid token in {path}: {reprStr e}")
-
-/-- Atomically write `content` to `path` using a random temp suffix and cleanup on failure. -/
-private def writeAtomicFile (path : System.FilePath) (content : String)
-    (ownerOnly : Bool := false) : IO Unit := do
-  let tag := base64UrlEncode (← IO.getRandomBytes 8)
-  let tmpPath : System.FilePath := s!"{path.toString}.tmp.{tag}"
-  try
-    IO.FS.writeFile tmpPath ""
-    if ownerOnly then
-      IO.setAccessRights tmpPath { user := { read := true, write := true } }
-    IO.FS.writeFile tmpPath content
-    IO.FS.rename tmpPath path
-  catch err =>
-    try
-      if ← tmpPath.pathExists then IO.FS.removeFile tmpPath
-    catch _ => pure ()
-    throw err
+  match ← (tokenStore path).load with
+  | some tok => pure tok
+  | none => throw (IO.userError s!"no token file found at {path}")
 
 private def saveToken (path : System.FilePath) (tok : BiscuitToken) : IO Unit :=
-  writeAtomicFile path tok.toText (ownerOnly := true)
+  (tokenStore path).save tok
 
 private def loadPubKeyRing (o : CliOpts) : IO BiscuitPublicKeyRing := do
   if o.pubkeySpec?.isSome && o.pubkeyFile?.isSome then
@@ -115,7 +105,7 @@ private def loadPubKeyRing (o : CliOpts) : IO BiscuitPublicKeyRing := do
       | .error e => throw (IO.userError e)
   throw (IO.userError "offline command requires --pubkey <id>:<b64url> or --pubkey-file <path>")
 
-private def loadSession (o : CliOpts) : IO (BiscuitToken × String) := do
+private def loadSessionUid (o : CliOpts) : IO String := do
   let tok ← loadToken o.tokenFile
   let pkRing ← if o.pubkeySpec?.isSome || o.pubkeyFile?.isSome then
     loadPubKeyRing o
@@ -133,17 +123,18 @@ private def loadSession (o : CliOpts) : IO (BiscuitToken × String) := do
   | .error e => throw (IO.userError s!"failed to inspect token: {e}")
   | .ok info =>
     match info.claims.state with
-    | .active uid _ => pure (tok, uid)
+    | .active uid _ => pure uid
     | other => throw (IO.userError s!"token is not in active state: {reprStr other}")
 
-private def withOnline (p : Parsed) (f : CliOpts → DocShareClient → IO UInt32) : IO UInt32 :=
+private def withOnline (p : Parsed) (f : CliOpts → DocShareSessionClient → IO UInt32) :
+    IO UInt32 :=
   withOpts p fun o ↦ do f o (← mkClient o)
 
 private def withSession (p : Parsed)
-    (f : CliOpts → DocShareClient → BiscuitToken → String → IO UInt32) : IO UInt32 :=
+    (f : CliOpts → DocShareSessionClient → String → IO UInt32) : IO UInt32 :=
   withOpts p fun o ↦ do
-    let (tok, uid) ← loadSession o
-    f o (← mkClient o) tok uid
+    let uid ← loadSessionUid o
+    f o (← mkClient o) uid
 
 private def runHealth (p : Parsed) : IO UInt32 :=
   withOnline p fun _ c ↦ do
@@ -166,7 +157,7 @@ private def runPublicKeys (p : Parsed) : IO UInt32 :=
         | .ok (some path) =>
           let retiredLines := kr.retiredKeys.map fun (kid, pk) ↦ formatPublicKeySpec kid pk
           let content := String.intercalate "\n" (activeLine :: retiredLines) ++ "\n"
-          writeAtomicFile path content
+          (SessionStore.atomicFile path ⟨id, .ok⟩).save content
           IO.println s!"saved public key ring ({1 + retiredLines.length} key(s)) to {path}"
           return 0
 
@@ -186,22 +177,26 @@ private def runRegister (p : Parsed) : IO UInt32 :=
       fun r ↦ IO.println s!"registered {r.userId} ({reprStr r.role})"
 
 private def runLogin (p : Parsed) : IO UInt32 :=
-  withOnline p fun o c ↦ do
+  withOpts p fun o ↦ do
     let .ok (u, pw) := (do pure (← reqArg (α := String) p "user", ← reqArg p "password"))
       | IO.eprintln "invalid arguments"; return 2
-    match ← c.session.auth.login none ⟨u, pw⟩ with
-    | .ok (.ok r, tok) =>
+    let mem ← SessionStore.memory (Tok := BiscuitToken) none
+    let c ← mkClient o mem
+    match ← c.session.auth.login ⟨u, pw⟩ with
+    | .ok (.ok r) =>
+      let some tok ← mem.load
+        | IO.eprintln "client error: login succeeded without session token"; return 1
       saveToken o.tokenFile tok
       IO.println s!"logged in as {r.userId} ({reprStr r.role}); saved token to {o.tokenFile}"
       return 0
-    | .ok (.error e, _) => IO.eprintln s!"login error: {reprStr e}"; return 1
+    | .ok (.error e) => IO.eprintln s!"login error: {reprStr e}"; return 1
     | .error e => IO.eprintln (reprStr e); return 1
 
 private def runDelegate (p : Parsed) : IO UInt32 :=
-  withSession p fun _ c tok _ ↦ do
+  withSession p fun _ c _ ↦ do
     let .ok outPath := reqArg (α := String) p "outToken"
       | IO.eprintln "missing <outToken>"; return 2
-    match ← c.session.auth.delegate tok with
+    match ← c.session.auth.delegate with
     | .ok (r, child) =>
       saveToken outPath child
       IO.println s!"minted child Biscuit for {r.userId} ({reprStr r.role}) -> {outPath}"
@@ -209,48 +204,47 @@ private def runDelegate (p : Parsed) : IO UInt32 :=
     | .error e => IO.eprintln (reprStr e); return 1
 
 private def runLogout (p : Parsed) : IO UInt32 :=
-  withSession p fun o c tok _ ↦ do
-    match ← c.session.auth.logout tok with
-    | .ok ((), _) =>
-      let removed ← try IO.FS.removeFile o.tokenFile; pure true catch _ => pure false
-      let note := if removed then s!", removed {o.tokenFile}" else ""
-      IO.println s!"logged out (token nullifier burned{note})"; return 0
+  withSession p fun o c _ ↦ do
+    match ← c.session.auth.logout with
+    | .ok () =>
+      (tokenStore o.tokenFile).clear
+      IO.println s!"logged out (token nullifier burned, removed {o.tokenFile})"; return 0
     | .error e => IO.eprintln (reprStr e); return 1
 
 private def runList (p : Parsed) : IO UInt32 :=
-  withSession p fun _ c tok uid ↦ do
-    match ← c.session.docs.list tok uid with
+  withSession p fun _ c uid ↦ do
+    match ← c.session.docs.list uid with
     | .ok ⟨rows, _⟩ =>
       for d in rows do IO.println s!"#{d.id} v{d.version} [{d.owner}] {d.title}"
       return 0
     | .error e => IO.eprintln (reprStr e); return 1
 
 private def runCreate (p : Parsed) : IO UInt32 :=
-  withSession p fun _ c tok uid ↦ do
+  withSession p fun _ c uid ↦ do
     let .ok (t, b) := (do pure (← reqArg (α := String) p "title", ← reqArg p "body"))
       | IO.eprintln "invalid arguments"; return 2
-    handleDocResp "create error" (← c.session.docs.create tok uid ⟨t, b⟩)
+    handleDocResp "create error" (← c.session.docs.create uid ⟨t, b⟩)
       fun ⟨d, _⟩ ↦ IO.println s!"created #{d.id} v{d.version}: {d.title}"
 
 private def runGet (p : Parsed) : IO UInt32 :=
-  withSession p fun _ c tok uid ↦ do
+  withSession p fun _ c uid ↦ do
     let .ok docId := reqArg (α := Nat) p "docId" | IO.eprintln "invalid <docId>"; return 2
-    handleDocResp "get error" (← c.session.docs.get tok uid docId)
+    handleDocResp "get error" (← c.session.docs.get uid docId)
       fun ⟨d, _⟩ ↦ IO.println s!"#{d.id} v{d.version} [{d.owner}] {d.title}\n{d.body}"
 
 private def runUpdate (p : Parsed) : IO UInt32 :=
-  withSession p fun _ c tok uid ↦ do
+  withSession p fun _ c uid ↦ do
     let parsed := do
       pure (← reqArg (α := Nat) p "docId", ← reqArg (α := Nat) p "version",
         ← reqArg (α := String) p "title", ← reqArg (α := String) p "body")
     let .ok (id, ver, title, body) := parsed | IO.eprintln "invalid arguments"; return 2
-    handleDocResp "update error" (← c.session.docs.update tok uid id ⟨title, body, ver⟩)
+    handleDocResp "update error" (← c.session.docs.update uid id ⟨title, body, ver⟩)
       fun ⟨d, _⟩ ↦ IO.println s!"updated #{d.id} v{d.version}: {d.title}"
 
 private def runDelete (p : Parsed) : IO UInt32 :=
-  withSession p fun _ c tok _ ↦ do
+  withSession p fun _ c _ ↦ do
     let .ok docId := reqArg (α := Nat) p "docId" | IO.eprintln "invalid <docId>"; return 2
-    handleDocResp "delete error" (← c.session.docs.delete tok docId)
+    handleDocResp "delete error" (← c.session.docs.delete docId)
       fun () ↦ IO.println s!"deleted #{docId}"
 
 private def runOfflineTransform (p : Parsed) (label : String)
