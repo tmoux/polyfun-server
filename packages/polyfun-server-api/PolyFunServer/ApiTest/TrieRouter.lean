@@ -81,14 +81,14 @@ inductive DoorState where
   | locked
   /-- Door is open. -/
   | open
-  deriving DecidableEq, Repr, StateGuards
+  deriving DecidableEq, Repr
 
 abbrev doorApi : ApiSpec DoorState :=
-  ApiSpec.when DoorState.lockedPred (.ep <|
+  ApiSpec.when (when% | .locked) (.ep <|
     "door" :> "unlock" :> Post String |>.consume fun _ _ ↦ .open)
-  :<|> ApiSpec.when DoorState.openPred (.ep <|
+  :<|> ApiSpec.when (when% | .open) (.ep <|
     "door" :> "lock" :> Post String |>.consume fun _ _ ↦ .locked)
-  :<|> ApiSpec.when DoorState.openPred (.ep <|
+  :<|> ApiSpec.when (when% | .open) (.ep <|
     "door" :> "peek" :> Get String |>.consume fun _ _ ↦ .open)
 
 def doorTrie : RouteTrie doorApi :=

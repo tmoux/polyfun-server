@@ -366,7 +366,7 @@ advances to `onOk s a` on `.ok a` and stays in `s` on `.error _`. -/
 
 /-- Convert a fallible (`Except E Ok`) endpoint into a `.consume` transition returning
 `some (onOk s a)` on `.ok a` and `none` on `.error _` (for `ApiSpec.guardStay` / `whenStay`). -/
-@[reducible] def consumeOnOk? {S_in S_out S_out' : Type} (ep : Endpoint S_in S_out)
+@[reducible] def consumeOnOkWith {S_in S_out S_out' : Type} (ep : Endpoint S_in S_out)
     {E : Type} {Ok : S_in → Type} [ExceptResp ep.Resp E Ok]
     (onOk : (s : S_in) → Ok s → S_out') : Endpoint S_in (Option S_out') :=
   { ep with transition := .consume (onOkNext (fun _ ↦ none) fun s a ↦ some (onOk s a)) }
@@ -393,7 +393,7 @@ mints `onOk s a` on `.ok a` and stays in `s` on `.error _`. -/
 
 /-- Convert a fallible (`Except E Ok`) endpoint into a `.spawn` transition returning
 `some (onOk s a)` on `.ok a` and `none` on `.error _`. -/
-@[reducible] def spawnOnOk? {S_in S_out S_out' : Type} (ep : Endpoint S_in S_out)
+@[reducible] def spawnOnOkWith {S_in S_out S_out' : Type} (ep : Endpoint S_in S_out)
     {E : Type} {Ok : S_in → Type} [ExceptResp ep.Resp E Ok]
     (onOk : (s : S_in) → Ok s → S_out') : Endpoint S_in (Option S_out') :=
   { ep with transition := .spawn (onOkNext (fun _ ↦ none) fun s a ↦ some (onOk s a)) }

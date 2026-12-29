@@ -5,7 +5,7 @@ import PolyFunServer.Sqlite
 /-!
 # Domain model, session states, and ownership-refined responses for BiscuitDocs
 
-Defines wire schemas, typed error taxonomy, `DocSessionState` (with derived `StateGuards`),
+Defines wire schemas, typed error taxonomy, `DocSessionState`,
 and ownership-refined subtypes (`OwnedDoc`, `OwnedDocList`), reusing input validation helpers
 from `PolyFunServer.Sqlite`.
 -/
@@ -32,7 +32,7 @@ inductive DocSessionState where
   | active (userId : String) (role : Role)
   /-- Terminated session (no further endpoints are reachable). -/
   | closed
-  deriving DecidableEq, Repr, Inhabited, Wire, StateGuards
+  deriving DecidableEq, Repr, Inhabited, Wire
 
 /-! ## Input bounds and validation helpers -/
 

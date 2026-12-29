@@ -1,5 +1,6 @@
 import LSpec
 import PolyFunServer.Auth.Http
+import PolyFunServer.Api.Syntax
 
 /-!
 # Tests for `PolyFunServer.Auth.Http`
@@ -15,7 +16,7 @@ namespace PolyFunServer.AuthTest.Http
 
 open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal
 open PolyFunServer.Api PolyFunServer.Auth
-open scoped PolyFunServer.Api.Notation
+open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
 
 /-- Minimal two-state session protocol for HTTP auth adapter tests. -/
 inductive SessionState where
@@ -23,7 +24,7 @@ inductive SessionState where
   | anon
   /-- Authenticated state for user `uid`. -/
   | active (uid : String)
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema, StateGuards
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
 /-- Domain error returned by an authenticated endpoint (to ensure 404 domain errors
 round-trip as `Accepted` rather than `AuthError`). -/
@@ -42,7 +43,7 @@ abbrev loginInnerEp : Endpoint PUnit (Option SessionState) :=
 
 /-- Scoped `POST /login` API active only in `.anon`. -/
 abbrev loginEp : ApiSpec SessionState :=
-  ApiSpec.whenStay SessionState.anonPred loginInnerEp
+  ApiSpec.whenStay (when% | .anon) loginInnerEp
 
 /-- `GET /items/:id` in `active uid` borrows the session token with `Except ItemErr String`. -/
 abbrev getItemEp : Endpoint String :=
@@ -52,9 +53,13 @@ abbrev getItemEp : Endpoint String :=
 abbrev createItemEp : Endpoint String :=
   "items" :> Body String :> Post (Created String)
 
-/-- Read-only authenticated item routes scoped under `SessionState.activePreview`. -/
+/-- Preview extracting the active user id. -/
+abbrev activePreview : SessionState → Option String :=
+  prism% | .active u => u
+
+/-- Read-only authenticated item routes scoped under `activePreview`. -/
 abbrev itemsApi : ApiSpec SessionState :=
-  ApiSpec.focusBorrow SessionState.activePreview (getItemEp :<|> createItemEp)
+  ApiSpec.focusBorrow activePreview (getItemEp :<|> createItemEp)
 
 /-- `POST /delegate` in `active uid` spawns a child token while keeping the parent valid. -/
 abbrev delegateInnerEp : Endpoint String String :=
@@ -62,8 +67,8 @@ abbrev delegateInnerEp : Endpoint String String :=
 
 /-- Scoped `POST /delegate` API active only in `.active _`. -/
 abbrev delegateEp : ApiSpec SessionState :=
-  ApiSpec.focusOptic SessionState.activePreview (fun _ u ↦ .active u)
-    (by intro s u h; cases s <;> simp_all [SessionState.activePreview]) delegateInnerEp
+  ApiSpec.focusOptic activePreview (fun _ u ↦ .active u)
+    (by intro s u h; cases s <;> simp_all [activePreview]) delegateInnerEp
 
 /-- `POST /logout` in `active uid` consumes the token and returns to `anon`. -/
 abbrev logoutInnerEp : Endpoint String SessionState :=
@@ -71,7 +76,7 @@ abbrev logoutInnerEp : Endpoint String SessionState :=
 
 /-- Scoped `POST /logout` API active only in `.active _`. -/
 abbrev logoutEp : ApiSpec SessionState :=
-  ApiSpec.guard SessionState.activePreview logoutInnerEp
+  ApiSpec.guard activePreview logoutInnerEp
 
 /-- Combined session `ApiSpec`. -/
 abbrev sessionApi : ApiSpec SessionState :=
@@ -234,7 +239,7 @@ structure PublicTestGroup where
 
 structure AuthTestGroup where
   login : ApiSpec SessionState := loginEp
-  getItem : ApiSpec SessionState := ApiSpec.focusBorrow SessionState.activePreview getItemEp
+  getItem : ApiSpec SessionState := ApiSpec.focusBorrow activePreview getItemEp
   delegate : ApiSpec SessionState := delegateEp
   logout : ApiSpec SessionState := logoutEp
   deriving ApiGroup
@@ -414,6 +419,43 @@ private def errorPropagationSpec : Spec :=
           (replayed matches .error (.auth .replayed)))
       | .error _ => fail "expected initial login to succeed"
 
+/-- Inline dual service verifying flat `Server` and `ServiceClient` projections end-to-end. -/
+service FlatInlineService (SessionState, .anon) where
+  public where
+    ping : GET "ping" => PlainText
+  session where
+    enter : POST "enter" [Query "u" String] => String
+      | when .anon
+      | consume fun _ r ↦ .active r
+    whoami : GET "me" => String
+      | when .active u => u
+
+private def flatInlineSpec : Spec :=
+  describe "Flat inline dual service" do
+    it "serves and calls flat public and session routes via testClient" do
+      let srv : FlatInlineService.Server IO :=
+        { ping := pure "pong", enter := fun u ↦ pure u, whoami := fun u ↦ pure u }
+      let store ← Std.Mutex.new ({} : RefStore)
+      let infra := AuthInfra.concurrentRef store (pure 10) testSealer (fun _ ↦ ())
+      let svc := FlatInlineService.toVerifiedService
+      let auth : SessionAuth svc :=
+        { bearer := bearerCfg
+          buildSession s := pure <| ((bearerServerMiddleware svc.sessionApi bearerCfg
+            TokenTextCodec.sealedToken).andThen
+            (compile (AuthConfig.ofTtl (fun _ ↦ some 60)) svc.toProtocolCodec)).apply
+            (infra.withServer s) }
+      let app := PolyFunServer.Http.HttpApp.ofService FlatInlineService srv auth
+      let client ← FlatInlineService.testClient TokenTextCodec.sealedToken app bearerCfg
+      let pRes ← client.ping
+      let eRes ← client.enter none "alice"
+      match pRes, eRes with
+      | .ok p, .ok (u, tok) =>
+        match ← client.whoami tok with
+        | .ok me => expect (p.text == "pong" && u == "alice" && me == "alice")
+        | .error e => fail s!"whoami failed: {reprStr e}"
+      | .error e, _ => fail s!"ping failed: {reprStr e}"
+      | _, .error e => fail s!"enter failed: {reprStr e}"
+
 /-- `LSpec` suite for `PolyFunServer.Auth.Http`. -/
 def spec : Spec :=
   describe "Auth.Http" do
@@ -424,6 +466,7 @@ def spec : Spec :=
     maxTokenBytesSpec
     recoverySpec
     errorPropagationSpec
+    flatInlineSpec
 
 -- 13. Typecheck `mkConcurrentRefBackend` instantiation in `IO`.
 def makeConcurrentServer : IO (Handler IO (HttpWire HttpBody)) := do

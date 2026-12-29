@@ -77,6 +77,15 @@ attribute [reducible] ApiGroup.Record
   toAlt_ofAlt _ := rfl
   ofAlt_toAlt _ := rfl
 
+/-- Populate every leaf of `api.MapAlt (fun _ _ ↦ P)` with `val`. -/
+def ApiSpec.constMapAlt {S_in S_out : Type} {P : Type v} (val : P) :
+    (api : ApiSpec S_in S_out) → api.MapAlt (fun _ _ ↦ P)
+  | .empty => PUnit.unit
+  | .ep _ => val
+  | .alt l r => ⟨l.constMapAlt val, r.constMapAlt val⟩
+  | .prefixPath _ inner | .focusOptic _ _ _ inner | .focus _ _ inner =>
+    inner.constMapAlt val
+
 /-! ## Flat-projection wrappers (`PrefixedPath`, `Focused`, `FocusedBorrow`, `FocusedOptic`) -/
 
 /-- Prepend literal path segments `segs` to a route group `inner` while keeping its `Record`

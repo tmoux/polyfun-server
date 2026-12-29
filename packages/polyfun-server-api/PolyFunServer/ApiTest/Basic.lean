@@ -7,7 +7,7 @@ import PolyFunServer.Api
 Exercises the typed HTTP API specification DSL, unified request/response codecs,
 stateless and stateful routing, `httpServer` / `httpServerExcept` / `httpClient`,
 curried client generation, first-class `ApiSpec.{prefixPath,focusOptic,focus,focusBorrow}`,
-`Endpoint.refine`, `deriving StateGuards` / `ApiGroup`, and kernel-verified soundness theorems.
+`Endpoint.refine`, `deriving ApiGroup`, and kernel-verified soundness theorems.
 -/
 
 namespace PolyFunServer.ApiTest.Basic
@@ -208,7 +208,7 @@ theorem fallible_ok_roundtrip :
     (by decide) (Handler.exceptAnswers fallibleServer) (7 : Nat)
     ⟨7, "classified"⟩ rfl
 
-/-! ## Stateful two-index API with `ApiSpec.focus`, `Endpoint.refine`, and `StateGuards` -/
+/-! ## Stateful two-index API with `ApiSpec.focus` and `Endpoint.refine` -/
 
 /-- Protocol states for the stateful test API. -/
 inductive SessionState where
@@ -218,7 +218,7 @@ inductive SessionState where
   | active (uid : Nat)
   /-- Terminated session. -/
   | closed
-  deriving DecidableEq, Repr, Inhabited, StateGuards
+  deriving DecidableEq, Repr, Inhabited
 
 /-- Vault item carrying owner and item identifiers. -/
 structure OwnedItem where
@@ -247,13 +247,13 @@ def updateActive (_ : SessionState) (uid : Nat) : SessionState :=
 
 /-- Login transition from `.unauth` to `.active uid`. -/
 abbrev loginEp : ApiSpec SessionState :=
-  ApiSpec.when SessionState.unauthPred (.ep <|
+  ApiSpec.when (when% | .unauth) (.ep <|
     "login" :> Capture "uid" Nat :> Post Nat
       |>.consumeWithParams fun _ uid _ ↦ .active uid)
 
 /-- Logout transition from `.active _` to `.closed`. -/
 abbrev logoutEp : ApiSpec SessionState :=
-  ApiSpec.guard SessionState.activePreview (.ep <|
+  ApiSpec.guard previewActive (.ep <|
     "logout" :> Post (NoContent)
       |>.consume fun _ _ ↦ .closed)
 
@@ -319,19 +319,23 @@ example :
 def statefulProtocol : Protocol SessionState :=
   statefulApi.toProtocol .unauth
 
-/-! ## Unified dependent verbs, `consumeOnOk?`, `focusBorrow`, `when%`, `prism%` -/
+/-! ## Unified dependent verbs, `consumeOnOkWith`, `focusBorrow`, `when%`, `prism%` -/
 
-/-- Parameterized state machine testing `deriving StateGuards` with type parameters and
-multi-argument constructors. -/
+/-- Parameterized state machine testing `when%`, `prism%`, and dependent verbs. -/
 inductive PolyState (U : Type) where
   | idle
   | pending (user : U) (tries : Nat)
   | authed (user : U)
   | locked (user : U)
-  deriving DecidableEq, Repr, Inhabited, StateGuards
+  deriving DecidableEq, Repr, Inhabited
 
 abbrev prismUserPreview : PolyState Nat → Option Nat :=
   prism% | .authed u | .locked u => u
+
+abbrev polyIdlePred : PolyState Nat → Bool := when% | .idle
+abbrev polyPendingPreview : PolyState Nat → Option (Nat × Nat) :=
+  prism% | .pending u n => (u, n)
+abbrev polyAuthedPreview : PolyState Nat → Option Nat := prism% | .authed u => u
 
 abbrev idleOrPendingPred : PolyState Nat → Bool :=
   when% | .idle | .pending _ _
@@ -369,12 +373,12 @@ abbrev itemByIdApi : ApiSpec Nat :=
   )
 
 abbrev beginAuthEp : ApiSpec (PolyState Nat) :=
-  ApiSpec.whenStay PolyState.idlePred (.ep <|
+  ApiSpec.whenStay polyIdlePred (.ep <|
     "auth" :> "begin" :> Post (Except ItemErr Nat)
-      |>.consumeOnOk? fun _ uid ↦ .pending uid 3)
+      |>.consumeOnOkWith fun _ uid ↦ .pending uid 3)
 
 abbrev completeAuthEp : ApiSpec (PolyState Nat) :=
-  ApiSpec.guard PolyState.pendingPreview (.ep <|
+  ApiSpec.guard polyPendingPreview (.ep <|
     "auth" :> "complete" :> Post (Except ItemErr Unit)
       |>.consume fun (uid, n) resp ↦
         match resp with
@@ -382,16 +386,16 @@ abbrev completeAuthEp : ApiSpec (PolyState Nat) :=
         | .error _ => if n ≤ 1 then .idle else .pending uid (n - 1))
 
 abbrev stepUpDepEp : ApiSpec (PolyState Nat) :=
-  ApiSpec.guardStay PolyState.authedPreview (.ep <|
+  ApiSpec.guardStay polyAuthedPreview (.ep <|
     "auth" :> "promote" :>
       Post (S := Nat) (fun uid : Nat ↦ Except ItemErr { it : OwnedItem // it.owner = uid })
-      |>.consumeOnOk? fun uid _ ↦ .locked uid)
+      |>.consumeOnOkWith fun uid _ ↦ .locked uid)
 
 abbrev ergonomicApi : ApiSpec (PolyState Nat) :=
   beginAuthEp :<|>
   completeAuthEp :<|>
   stepUpDepEp :<|>
-  ApiSpec.focusBorrow PolyState.authedPreview itemByIdApi
+  ApiSpec.focusBorrow polyAuthedPreview itemByIdApi
 
 -- Fully automatic `Lawful`, decidable `borrowSafe`, `WellFormedAt`, and `toProtocol`!
 example : ergonomicApi.Lawful := by api_lawful
@@ -402,7 +406,7 @@ def ergonomicProto : Protocol (PolyState Nat) :=
   ergonomicApi.toProtocol .idle
 
 -- Instantiate `ergonomicApi.ServerT Id` and verify request matching & response encoding.
-def itemByIdHandlers : (ApiSpec.focusBorrow PolyState.authedPreview itemByIdApi).ServerT Id :=
+def itemByIdHandlers : (ApiSpec.focusBorrow polyAuthedPreview itemByIdApi).ServerT Id :=
   ⟨fun uid ↦ [⟨⟨uid, 1, "a"⟩, rfl⟩],
    fun uid body ↦ ⟨uid, .ok ⟨⟨uid, 2, body.title⟩, rfl⟩⟩,
    fun uid id ↦ some ⟨⟨uid, id, "got"⟩, rfl⟩,
@@ -421,38 +425,6 @@ example :
         ⟨.get, ["items", "42"], [], [], .empty, none⟩ with
     | .ok _ => true
     | _ => false := rfl
-
--- Regression tests for `deriving StateGuards`, `when%`, `prism%`.
-private inductive PrivateState where
-  | a
-  | b (x : Nat)
-  deriving StateGuards
-
-example : PrivateState.aPred .a = true := rfl
-example : PrivateState.bPreview (.b 5) = some 5 := rfl
-
-inductive EmptyState where
-  deriving StateGuards
-
-inductive SingleState where
-  | only (n : Nat)
-  deriving StateGuards
-
-example : SingleState.onlyPreview (.only 9) = some 9 := rfl
-
-inductive DepParamState (n : Nat) (h : n > 0) where
-  | ready (k : Fin n)
-  deriving StateGuards
-
-example : (DepParamState.readyPreview (n := 2) (h := by omega))
-    (.ready ⟨1, by omega⟩) = some ⟨1, by omega⟩ := rfl
-
-inductive ImplicitFieldState where
-  | tagged {tag : Nat} [Inhabited Nat] (val : String)
-  deriving StateGuards
-
-example : ImplicitFieldState.taggedPreview (@ImplicitFieldState.tagged 1 _ "ok") =
-    some "ok" := rfl
 
 abbrev exhaustiveWhen : SessionState → Bool :=
   when% | .unauth | .active _ | .closed
@@ -512,24 +484,14 @@ theorem disjointReuseApi_wf (s : SessionState) : disjointReuseApi.WellFormedAt s
       RequestSpec.captureNames]
   | closed => decide
 
-/-! ## `.spawn` transitions, `deriving ApiGroup`, and dependent `StateGuards` -/
-
-/-- Dependent-field inductive exercising `Sigma` generation in `deriving StateGuards`. -/
-inductive DepCtorState where
-  | idle
-  | bounded (limit : Nat) (current : Fin limit)
-  deriving StateGuards
-
-example : DepCtorState.boundedPreview (.bounded 5 ⟨2, by omega⟩) =
-    some ⟨5, ⟨2, by omega⟩⟩ := rfl
-example : DepCtorState.boundedPreview .idle = none := rfl
+/-! ## `.spawn` transitions and `deriving ApiGroup` -/
 
 -- `.spawn` / `.spawnOnOk` combinators and automatic `hasBorrow = false` / `Lawful`.
 abbrev spawnInnerEp : Endpoint Nat SessionState :=
   "export" :> "begin" :> Post Nat |>.spawn fun uid _ ↦ .active uid
 
 abbrev spawnEp : ApiSpec SessionState :=
-  ApiSpec.guard SessionState.activePreview spawnInnerEp
+  ApiSpec.guard previewActive spawnInnerEp
 
 abbrev spawnOnOkEp : Endpoint SessionState :=
   "token" :> "fork" :> Post (Except ItemErr Nat) |>.spawnOnOk fun s _ ↦ s
@@ -654,15 +616,6 @@ structure OneFieldGroup where
 structure OneNestedGroup where
   inner : PrefixedPath OneFieldGroup := ⟨["v1"], {}⟩
   deriving ApiGroup
-
--- Dependent `StateGuards` when inductive parameter is named `a0`.
-inductive DepWithParam (a0 : Type) (s : Nat) where
-  | c (n : Nat) (i : Fin n) (x : a0) (y : Fin s)
-  deriving StateGuards
-
-example : (DepWithParam.cPreview (a0 := String) (s := 3))
-    (.c 2 ⟨1, by omega⟩ "hi" ⟨0, by omega⟩) =
-    some ⟨2, ⟨⟨1, by omega⟩, ⟨"hi", ⟨0, by omega⟩⟩⟩⟩ := rfl
 
 example : (ApiGroup.toServer outerSrv) ⟨.active 7, .inl ⟨⟨(7 : Nat), rfl⟩, ()⟩⟩ = (99 : Nat) := rfl
 

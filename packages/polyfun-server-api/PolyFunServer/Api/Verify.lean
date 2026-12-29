@@ -169,30 +169,62 @@ structure EmptyRoutes (S : Type := PUnit) : Type 1 where
   toAlt_ofAlt x := by cases x; rfl
   ofAlt_toAlt r := by cases r; rfl
 
-/-- Unified server handler bundle pairing named public and session `ApiGroup.Server` records. -/
-structure ServiceHandlers (m : Type → Type v) {G₁ G₂ : Type 1} {S : Type}
-    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S]
-    (pubRoutes : G₁) (sessRoutes : G₂) : Type v where
-  /-- Handlers for stateless public routes. -/
-  pub : ApiGroup.Server m pubRoutes
-  /-- Handlers for authenticated session routes. -/
-  session : ApiGroup.Server m sessRoutes
+/-- Default two-field container pairing separate public and session route records. -/
+structure ServicePair (α β : Type v) : Type v where
+  /-- Public-route record. -/
+  pub : α
+  /-- Session-route record. -/
+  session : β
 
-/-- Unified per-endpoint policy bundle pairing named public and session `ApiGroup.Policies`. -/
-structure ServicePolicies (P : Type) {G₁ G₂ : Type 1} {S : Type}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
-    (pubRoutes : G₁) (sessRoutes : G₂) : Type where
-  /-- Policies for stateless public routes. -/
-  pub : ApiGroup.Policies P pubRoutes
-  /-- Policies for authenticated session routes. -/
-  session : ApiGroup.Policies P sessRoutes
-
-/-- Default `ServicePolicies` assigning `default` to every public and session endpoint. -/
-instance instInhabitedServicePolicies {P : Type} {G₁ G₂ : Type 1} {S : Type}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [Inhabited P]
-    {pubRoutes : G₁} {sessRoutes : G₂} :
-    Inhabited (ServicePolicies P pubRoutes sessRoutes) :=
+/-- Default `ServicePair` combining `default` public and session records. -/
+instance instInhabitedServicePair {α β : Type v} [Inhabited α] [Inhabited β] :
+    Inhabited (ServicePair α β) :=
   ⟨⟨default, default⟩⟩
+
+/-- Combine public and session `ApiGroup.Record` views without dummy `PUnit` wrappers on
+one-sided services and with optional flat joined records on inline dual services. -/
+class ServiceJoin.{v'} (G₁ G₂ : Type 1) (S : Type)
+    [inst₁ : ApiGroup.{v'} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v'} G₂ S S] where
+  /-- Combined record type for `pubRoutes` and `sessRoutes`. -/
+  Joined : (pubRoutes : G₁) → (sessRoutes : G₂) →
+    (∀ {A B : Type}, StateOptic PUnit PUnit A B → Endpoint A B → Type v') →
+    (∀ {A B : Type}, StateOptic S S A B → Endpoint A B → Type v') → Type v'
+  /-- Pack separate public and session records into `Joined`. -/
+  mkJoined : ∀ {g₁ g₂ F₁ F₂}, inst₁.Record g₁ F₁ → inst₂.Record g₂ F₂ → Joined g₁ g₂ F₁ F₂
+  /-- Extract the public record from `Joined`. -/
+  fstJoined : ∀ {g₁ g₂ F₁ F₂}, Joined g₁ g₂ F₁ F₂ → inst₁.Record g₁ F₁
+  /-- Extract the session record from `Joined`. -/
+  sndJoined : ∀ {g₁ g₂ F₁ F₂}, Joined g₁ g₂ F₁ F₂ → inst₂.Record g₂ F₂
+
+attribute [reducible] ServiceJoin.Joined
+
+/-- Flat public-only `ServiceJoin` eliminating the unused `session : PUnit` field. -/
+@[reducible] instance (priority := default + 2) instServiceJoinPubOnly
+    {G₁ : Type 1} {S : Type} [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] :
+    ServiceJoin.{v} G₁ (EmptyRoutes S) S where
+  Joined g₁ _ F₁ _ := inst₁.Record g₁ F₁
+  mkJoined r₁ _ := r₁
+  fstJoined r := r
+  sndJoined _ := PUnit.unit
+
+/-- Flat session-only `ServiceJoin` eliminating the unused `pub : PUnit` field. -/
+@[reducible] instance (priority := default + 1) instServiceJoinSessOnly
+    {G₂ : Type 1} {S : Type} [inst₂ : ApiGroup.{v} G₂ S S] :
+    ServiceJoin.{v} (EmptyRoutes PUnit) G₂ S where
+  Joined _ g₂ _ F₂ := inst₂.Record g₂ F₂
+  mkJoined _ r₂ := r₂
+  fstJoined _ := PUnit.unit
+  sndJoined r := r
+
+/-- Default paired `ServiceJoin` yielding `{ pub, session }` for distinct route groups. -/
+@[reducible] instance (priority := low) instServiceJoinPair
+    {G₁ G₂ : Type 1} {S : Type}
+    [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v} G₂ S S] :
+    ServiceJoin.{v} G₁ G₂ S where
+  Joined g₁ g₂ F₁ F₂ := ServicePair (inst₁.Record g₁ F₁) (inst₂.Record g₂ F₂)
+  mkJoined r₁ r₂ := ⟨r₁, r₂⟩
+  fstJoined r := r.pub
+  sndJoined r := r.session
 
 /-- Verified service indexed directly by its public and session route-group values so `def`
 declarations keep proofs opaque while `.Server`, `.Policies`, `.publicApi`, and `.sessionApi`
@@ -275,23 +307,52 @@ theorem allBorrow (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
 
 end HasSpec
 
-/-- Named server handler bundle type for `svc`. -/
+/-- Named server handler bundle type for `svc` (flat for one-sided or inline dual services). -/
 abbrev Server {S : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
+    {pubRoutes : G₁} {sessRoutes : G₂}
     (_ : VerifiedServiceGroup S pubRoutes sessRoutes) (m : Type → Type v) : Type v :=
-  ServiceHandlers m pubRoutes sessRoutes
+  sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.HandlerT m) (fun _ ep ↦ ep.HandlerT m)
 
-/-- Named per-endpoint policy bundle type for `svc`. -/
+/-- Project the public `ApiGroup.Server` from a `svc.Server m`. -/
+abbrev pubServer {S : Type} {G₁ G₂ : Type 1}
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
+    {pubRoutes : G₁} {sessRoutes : G₂} {m : Type → Type v}
+    (_ : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (h : sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.HandlerT m) (fun _ ep ↦ ep.HandlerT m)) :
+    ApiGroup.Server m pubRoutes :=
+  sj.fstJoined h
+
+/-- Project the session `ApiGroup.Server` from a `svc.Server m`. -/
+abbrev sessServer {S : Type} {G₁ G₂ : Type 1}
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
+    {pubRoutes : G₁} {sessRoutes : G₂} {m : Type → Type v}
+    (_ : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (h : sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.HandlerT m) (fun _ ep ↦ ep.HandlerT m)) :
+    ApiGroup.Server m sessRoutes :=
+  sj.sndJoined h
+
+/-- Named per-endpoint policy bundle type for `svc` (flat for one-sided or inline dual services). -/
 abbrev Policies {S : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
+    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
+    {pubRoutes : G₁} {sessRoutes : G₂}
     (_ : VerifiedServiceGroup S pubRoutes sessRoutes) (P : Type) : Type :=
-  ServicePolicies P pubRoutes sessRoutes
+  sj.Joined pubRoutes sessRoutes (fun _ _ ↦ P) (fun _ _ ↦ P)
+
+/-- Populate every public and session policy slot in `svc.Policies P` with `val`. -/
+def constPolicies {S P : Type} {G₁ G₂ : Type 1}
+    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
+    {pubRoutes : G₁} {sessRoutes : G₂}
+    (_ : VerifiedServiceGroup S pubRoutes sessRoutes) (val : P) :
+    sj.Joined pubRoutes sessRoutes (fun _ _ ↦ P) (fun _ _ ↦ P) :=
+  sj.mkJoined (ApiGroup.Policies.const val) (ApiGroup.Policies.const val)
 
 /-- Compile a `svc.Policies P` table into a trie-backed `PolicyMatcher P`. -/
 def policyMatcher {S P : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
+    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
+    {pubRoutes : G₁} {sessRoutes : G₂}
     (svc : VerifiedServiceGroup S pubRoutes sessRoutes) (p : svc.Policies P) : PolicyMatcher P :=
-  ApiGroup.toPolicyMatcherPair p.pub p.session
+  ApiGroup.toPolicyMatcherPair (sj.fstJoined p) (sj.sndJoined p)
 
 end VerifiedServiceGroup
 

@@ -7,7 +7,7 @@ public import PolyFunServer.Api
 
 Defines:
 * `SessionState`: finite-state authentication & privilege lifecycle (`unauth → mfaPending uid →
-  active uid ↔ locked uid / stepUp uid → closed`), with derived `Wire` and `StateGuards`.
+  active uid ↔ locked uid / stepUp uid → closed`), with derived `Wire`.
 * Request/response DTOs with derived kernel-verified `Wire` (`HasSchema` + `LawfulHasSchema`).
 * Ownership-refined dependent response types (`OwnedEntry`, `OwnedEntries`, `OwnedExport`)
   enforcing tenant isolation at the type level.
@@ -38,7 +38,7 @@ inductive SessionState where
   | stepUp (userId : String)
   /-- Logged-out terminal session state. -/
   | closed
-  deriving DecidableEq, Repr, Wire, StateGuards
+  deriving DecidableEq, Repr, Wire
 
 /-- Registration payload for creating a new vault account. -/
 structure RegisterReq where

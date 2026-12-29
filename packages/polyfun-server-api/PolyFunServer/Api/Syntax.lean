@@ -8,25 +8,35 @@ public import PolyFunServer.Api.Verify
 # Declarative `routes` and `service` command DSL
 
 Provides a thin, opt-in declarative syntax (`open scoped PolyFunServer.Api.DSL`) that desugars
-transparently into `ApiGroup` structures, `ApiSpec` combinators, and `VerifiedService` values:
+transparently into `ApiGroup` structures, `ApiSpec` combinators, `VerifiedApi`, and
+`VerifiedServiceGroup` values:
 
 ```lean
 routes EntriesRoutes (String) where
   list   : GET => OwnedEntries
-  create : POST [CreateEntryReq] => fun uid ↦ Created (Except VaultError (OwnedEntry uid))
+  create : POST [Body CreateEntryReq] => fun uid ↦ Created (Except VaultError (OwnedEntry uid))
   get    : GET :id : Nat => fun uid ↦ Except VaultError (OwnedEntry uid)
     | summary "Fetch an owned entry"
+    | tag "vault"
+    | rateCost 2
 
 routes VaultRoutes (SessionState) where
-  mount entries at "vault" / "entries" | borrow SessionState.activePreview => EntriesRoutes
+  group entries (String) at "vault" / "entries" | when .active u => u where
+    list : GET => OwnedEntries
+  logout : POST "auth/logout" => NoContent
+    | when .active u | .locked u => u
+    | consume fun _ _ ↦ .closed
 
 service VaultService (SessionState, .unauth) where
-  | public  := PublicRoutes.routes
-  | session := VaultRoutes.routes
+  public where
+    health : GET "health" => PlainText
+  session where
+    mount vault => VaultRoutes
 ```
 
-All inner modifiers (`when`, `guard`, `consume*`, `spawn*`, `refine`, `summary`, `borrow`,
-`focus`, `focusOptic`, `at`, `session`) are non-reserved symbols so user identifiers remain free.
+All inner modifiers (`when`, `guard`, `consume*`, `spawn*`, `refine`, `summary`, `tag`,
+`rateCost`, `noRateLimit`, `borrow`, `focus`, `focusOptic`, `at`, `group`, `session`) are
+non-reserved symbols so user identifiers remain free; `public` and `mount` are keywords.
 -/
 
 @[expose] public section
@@ -57,8 +67,14 @@ scoped syntax "*" ident ":" term:max : apiPathSeg
 
 /-- Optional modifier clause on an endpoint inside `routes`. -/
 declare_syntax_cat apiRouteMod
-/-- Predicate state guard (`ApiSpec.when` / `ApiSpec.whenStay`). -/
-scoped syntax "| " &"when" term : apiRouteMod
+/-- Predicate, single/multi-pattern, or prism state guard (`| when pat₁ [| pat₂]* [=> rhs]`). -/
+scoped syntax (name := apiWhenMod) "| " &"when" term
+  (atomic("| " notFollowedBy(
+    &"when" <|> &"guard" <|> &"consume" <|> &"consumeWithParams" <|>
+    &"consumeOnOk" <|> &"consumeOnOkWith" <|> &"spawn" <|> &"spawnWithParams" <|>
+    &"spawnOnOk" <|> &"spawnOnOkWith" <|> &"refine" <|> &"summary" <|>
+    &"tag" <|> &"rateCost" <|> &"noRateLimit")) term)*
+  (" => " term)? : apiRouteMod
 /-- Prism state guard (`ApiSpec.guard` / `ApiSpec.guardStay` / `ApiSpec.focusBorrow`). -/
 scoped syntax "| " &"guard" term : apiRouteMod
 /-- Token-consuming state transition (`Endpoint.consume`). -/
@@ -67,22 +83,28 @@ scoped syntax "| " &"consume" term : apiRouteMod
 scoped syntax "| " &"consumeWithParams" term : apiRouteMod
 /-- Fallible token-consuming transition staying in place on `.error` (`Endpoint.consumeOnOk`). -/
 scoped syntax "| " &"consumeOnOk" term : apiRouteMod
-/-- Guard-stay token-consuming transition returning `Option S` (`Endpoint.consumeOnOk?`). -/
-scoped syntax "| " &"consumeOnOk?" term : apiRouteMod
+/-- Guard-stay token-consuming transition returning `Option S` (`Endpoint.consumeOnOkWith`). -/
+scoped syntax "| " &"consumeOnOkWith" term : apiRouteMod
 /-- Token-spawning child transition (`Endpoint.spawn`). -/
 scoped syntax "| " &"spawn" term : apiRouteMod
 /-- Parameter-aware token-spawning transition (`Endpoint.spawnWithParams`). -/
 scoped syntax "| " &"spawnWithParams" term : apiRouteMod
 /-- Fallible token-spawning transition staying in place on `.error` (`Endpoint.spawnOnOk`). -/
 scoped syntax "| " &"spawnOnOk" term : apiRouteMod
-/-- Guard-stay token-spawning transition returning `Option S` (`Endpoint.spawnOnOk?`). -/
-scoped syntax "| " &"spawnOnOk?" term : apiRouteMod
+/-- Guard-stay token-spawning transition returning `Option S` (`Endpoint.spawnOnOkWith`). -/
+scoped syntax "| " &"spawnOnOkWith" term : apiRouteMod
 /-- Dependent response predicate refinement (`Endpoint.refine`). -/
 scoped syntax "| " &"refine" term : apiRouteMod
 /-- Human-readable endpoint summary (`Endpoint.withSummary`). -/
 scoped syntax "| " &"summary" str : apiRouteMod
+/-- Repeatable endpoint tag (`Endpoint.withTag`). -/
+scoped syntax "| " &"tag" str : apiRouteMod
+/-- Explicit per-endpoint rate-limit cost (`Endpoint.rateCost`). -/
+scoped syntax "| " &"rateCost" term : apiRouteMod
+/-- Exempt endpoint from rate limiting (`Endpoint.noRateLimit`). -/
+scoped syntax "| " &"noRateLimit" : apiRouteMod
 
-/-- Optional state-optic wrapper on a `mount` item inside `routes`. -/
+/-- Optional state-optic wrapper on a `mount` or `group` item inside `routes`. -/
 declare_syntax_cat apiMountOpt
 /-- Read-only state borrow scoping (`Borrowed`). -/
 scoped syntax "| " &"borrow" term:max : apiMountOpt
@@ -91,7 +113,38 @@ scoped syntax "| " &"focus" term:max term:max : apiMountOpt
 /-- Lawful affine optic scoping (`ScopedOptic`). -/
 scoped syntax "| " &"focusOptic" term:max term:max term:max : apiMountOpt
 
-/-- Single endpoint or mounted sub-group item inside a `routes` block. -/
+/-- Optional state-optic wrapper on an inline `group` item (adds inline `| when pats => rhs`). -/
+declare_syntax_cat apiGroupOpt
+/-- Reuse any `apiMountOpt` on `group`. -/
+scoped syntax apiMountOpt : apiGroupOpt
+/-- Inline prism borrow scoping on `group`: `| when .active u => u`. -/
+scoped syntax (name := apiGroupWhenOpt) "| " &"when" term
+  (atomic("| " notFollowedBy(&"borrow" <|> &"focus" <|> &"focusOptic" <|> &"when")) term)*
+  " => " term : apiGroupOpt
+
+end PolyFunServer.Api.DSL
+
+end
+
+public meta section
+
+namespace PolyFunServer.Api.DSL
+
+/-- Non-reserved `group` keyword accepted even where `ident` is also valid. -/
+def groupKw : Lean.Parser.Parser := Lean.Parser.nonReservedSymbol "group" true
+
+/-- Non-reserved `session` keyword accepted even where `ident` is also valid. -/
+def sessionKw : Lean.Parser.Parser := Lean.Parser.nonReservedSymbol "session" true
+
+end PolyFunServer.Api.DSL
+
+end
+
+@[expose] public section
+
+namespace PolyFunServer.Api.DSL
+
+/-- Single endpoint, mounted sub-group, or inline nested `group` item inside a `routes` block. -/
 declare_syntax_cat apiRouteItem
 /-- Endpoint entry: `name : METHOD seg₁ / seg₂ [ext₁, ext₂] => Resp (| mod)*`. -/
 scoped syntax (name := apiEndpointItem) (docComment)? ident " : " apiMethod
@@ -104,21 +157,36 @@ scoped syntax (name := apiMountItem) (docComment)? "mount " ident
   (&"at" sepBy1(str, "/"))?
   (apiMountOpt)?
   " => " term : apiRouteItem
+/-- Inline nested route group: `group name ((S))? (at "a" / "b")? (| opt)? where items`. -/
+scoped syntax (name := apiGroupItem) (docComment)? groupKw ident
+  ("(" term:26 (" -> " term)? ")")?
+  (&"at" sepBy1(str, "/"))?
+  (apiGroupOpt)?
+  " where"
+  colGt withPosition((colGe apiRouteItem)+) : apiRouteItem
 
-/-- Declarative route-group command generating an `ApiGroup` structure plus `.routes` and `.api`
-abbreviations tagged `@[api_spec_simp]`. -/
+/-- Declarative route-group command generating an `ApiGroup` structure plus `.routes`, `.api`,
+and `.verified` declarations tagged `@[api_spec_simp]` where appropriate. -/
 scoped syntax (name := routesCmd) (docComment)? (Lean.Parser.Command.visibility)?
   "routes " ident ("(" term:26 (" -> " term)? ")")? " where"
   (colGt withPosition((colGe apiRouteItem)+))? : command
 
-/-- Entry inside a `service` block binding either `public` or `session`. -/
+/-- Entry inside a `service` block (`| public :=`, `| session :=`, inline blocks, or routes). -/
 declare_syntax_cat apiServiceItem
 /-- Stateless public API binding. -/
-scoped syntax "| " "public" " := " term : apiServiceItem
+scoped syntax (name := apiSvcPubBind) "| " "public" " := " term : apiServiceItem
 /-- Stateful session API binding. -/
-scoped syntax "| " &"session" " := " term : apiServiceItem
+scoped syntax (name := apiSvcSessBind) "| " &"session" " := " term : apiServiceItem
+/-- Inline stateless public route block. -/
+scoped syntax (name := apiSvcPubBlock) "public" " where"
+  colGt withPosition((colGe apiRouteItem)+) : apiServiceItem
+/-- Inline stateful session route block. -/
+scoped syntax (name := apiSvcSessBlock) sessionKw " where"
+  colGt withPosition((colGe apiRouteItem)+) : apiServiceItem
+/-- Direct route item inside `service` (session if `(S, init)` given, else public). -/
+scoped syntax (name := apiSvcDirectItem) apiRouteItem : apiServiceItem
 
-/-- Declarative verified-service command generating a `VerifiedService` with all lawfulness,
+/-- Declarative verified-service command generating a `VerifiedServiceGroup` with all lawfulness,
 well-formedness, borrow-safety, and disjointness proofs discharged automatically. -/
 scoped syntax (name := serviceCmd) (docComment)? (Lean.Parser.Command.visibility)?
   "service " ident ("(" term ", " term ")")? " where"
@@ -134,12 +202,19 @@ namespace PolyFunServer.Api.DSL
 
 open Lean Elab Command Term
 
+/-- Guard mode attached to an endpoint via `| when` or `| guard`. -/
+private inductive GuardKind where
+  | pred (isAuto : Bool) (pats : Array Term)
+  | prism (term : Term)
+
 /-- Parsed endpoint modifier clauses ensuring uniqueness and clean error reporting. -/
 private structure RouteMods where
-  guard? : Option (Syntax × Bool × Term) := none
+  guard? : Option (Syntax × GuardKind) := none
   trans? : Option (Syntax × Name × Bool × Term) := none
   refine? : Option Term := none
   summary? : Option (TSyntax `str) := none
+  tags : Array (TSyntax `str) := #[]
+  rate? : Option (Syntax × Option Term) := none
 
 /-- Map an `apiMethod` syntax node to the corresponding unified verb constructor. -/
 private def methodToVerb : TSyntax `apiMethod → CommandElabM Term
@@ -154,8 +229,7 @@ private def methodToVerb : TSyntax `apiMethod → CommandElabM Term
 rejecting interior or trailing empty segments (`"a//b"`, `"/auth/"`, `"//"`). -/
 private def splitPathLiteral (stx : TSyntax `str) : CommandElabM (Array (TSyntax `str)) := do
   let raw := stx.getString
-  if raw.isEmpty || raw == "/" then
-    return #[]
+  if raw.isEmpty || raw == "/" then return #[]
   let body := if raw.startsWith "/" then (raw.drop 1).toString else raw
   let parts := body.splitOn "/"
   if parts.any String.isEmpty then
@@ -166,55 +240,72 @@ private def splitPathLiteral (stx : TSyntax `str) : CommandElabM (Array (TSyntax
 private def pathSegToTerms : TSyntax `apiPathSeg → CommandElabM (Array Term)
   | `(apiPathSeg| $s:str) => return (← splitPathLiteral s).map (⟨·.raw⟩)
   | `(apiPathSeg| : $name:ident : $ty:term) =>
-    let nm := Syntax.mkStrLit name.getId.toString
-    return #[← `(PolyFunServer.Api.Capture $nm $ty)]
+    return #[← `(PolyFunServer.Api.Capture $(Syntax.mkStrLit name.getId.toString) $ty)]
   | `(apiPathSeg| * $name:ident : $ty:term) =>
-    let nm := Syntax.mkStrLit name.getId.toString
-    return #[← `(PolyFunServer.Api.CaptureAll $nm $ty)]
+    return #[← `(PolyFunServer.Api.CaptureAll $(Syntax.mkStrLit name.getId.toString) $ty)]
   | stx => throwErrorAt stx "invalid path segment"
 
 /-- Record a transition modifier, rejecting duplicates. -/
 private def setTrans (m : RouteMods) (stx : Syntax) (fn : Name) (isStay : Bool) (t : Term) :
     CommandElabM RouteMods := do
-  if m.trans?.isSome then
-    throwErrorAt stx "duplicate transition modifier on route"
+  if m.trans?.isSome then throwErrorAt stx "duplicate transition modifier on route"
   return { m with trans? := some (stx, fn, isStay, t) }
 
+/-- Build a `prism%` term matching `pats` and returning `rhs`. -/
+private def mkPrismTerm (pats : Array Term) (rhs : Term) : CommandElabM Term :=
+  `(prism% | $[$pats:term]|* => $rhs)
+
+/-- Parse one `| when ...` modifier syntax node into a `GuardKind`. -/
+private def parseWhenMod (stx : Syntax) : CommandElabM GuardKind := do
+  let args := stx.getArgs
+  let first : Term := ⟨args[2]!⟩
+  let extras : Array Term := args[3]!.getArgs.map fun n ↦ ⟨n.getArg 1⟩
+  let pats := #[first] ++ extras
+  let rhsNode := args[4]!
+  if !rhsNode.isNone then
+    return .prism (← mkPrismTerm pats ⟨rhsNode.getArg 1⟩)
+  return .pred (pats.size == 1) pats
+
+/-- Parse a single `apiRouteMod` into `RouteMods`. -/
+private def applyRouteMod (out : RouteMods) (mod : TSyntax `apiRouteMod) :
+    CommandElabM RouteMods := do
+  if mod.raw.getKind == ``apiWhenMod then
+    if out.guard?.isSome then throwErrorAt mod "duplicate guard modifier on route"
+    return { out with guard? := some (mod.raw, ← parseWhenMod mod.raw) }
+  match mod with
+  | `(apiRouteMod| | guard $t:term) =>
+    if out.guard?.isSome then throwErrorAt mod "duplicate guard modifier on route"
+    return { out with guard? := some (mod.raw, .prism t) }
+  | `(apiRouteMod| | consume $t:term) => setTrans out mod.raw ``Endpoint.consume false t
+  | `(apiRouteMod| | consumeWithParams $t:term) =>
+    setTrans out mod.raw ``Endpoint.consumeWithParams false t
+  | `(apiRouteMod| | consumeOnOk $t:term) => setTrans out mod.raw ``Endpoint.consumeOnOk false t
+  | `(apiRouteMod| | consumeOnOkWith $t:term) =>
+    setTrans out mod.raw ``Endpoint.consumeOnOkWith true t
+  | `(apiRouteMod| | spawn $t:term) => setTrans out mod.raw ``Endpoint.spawn false t
+  | `(apiRouteMod| | spawnWithParams $t:term) =>
+    setTrans out mod.raw ``Endpoint.spawnWithParams false t
+  | `(apiRouteMod| | spawnOnOk $t:term) => setTrans out mod.raw ``Endpoint.spawnOnOk false t
+  | `(apiRouteMod| | spawnOnOkWith $t:term) =>
+    setTrans out mod.raw ``Endpoint.spawnOnOkWith true t
+  | `(apiRouteMod| | refine $t:term) =>
+    if out.refine?.isSome then throwErrorAt mod "duplicate `refine` modifier on route"
+    return { out with refine? := some t }
+  | `(apiRouteMod| | summary $s:str) =>
+    if out.summary?.isSome then throwErrorAt mod "duplicate `summary` modifier on route"
+    return { out with summary? := some s }
+  | `(apiRouteMod| | tag $s:str) => return { out with tags := out.tags.push s }
+  | `(apiRouteMod| | rateCost $c:term) =>
+    if out.rate?.isSome then throwErrorAt mod "duplicate rate-limit modifier on route"
+    return { out with rate? := some (mod.raw, some c) }
+  | `(apiRouteMod| | noRateLimit) =>
+    if out.rate?.isSome then throwErrorAt mod "duplicate rate-limit modifier on route"
+    return { out with rate? := some (mod.raw, none) }
+  | stx => throwErrorAt stx "invalid route modifier"
+
 /-- Parse all modifier clauses attached to a route endpoint item. -/
-private def parseRouteMods (mods : Array (TSyntax `apiRouteMod)) : CommandElabM RouteMods := do
-  let mut out : RouteMods := {}
-  for mod in mods do
-    match mod with
-    | `(apiRouteMod| | when $t:term) =>
-      if out.guard?.isSome then throwErrorAt mod "duplicate guard modifier on route"
-      out := { out with guard? := some (mod.raw, true, t) }
-    | `(apiRouteMod| | guard $t:term) =>
-      if out.guard?.isSome then throwErrorAt mod "duplicate guard modifier on route"
-      out := { out with guard? := some (mod.raw, false, t) }
-    | `(apiRouteMod| | consume $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.consume false t
-    | `(apiRouteMod| | consumeWithParams $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.consumeWithParams false t
-    | `(apiRouteMod| | consumeOnOk $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.consumeOnOk false t
-    | `(apiRouteMod| | consumeOnOk? $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.consumeOnOk? true t
-    | `(apiRouteMod| | spawn $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.spawn false t
-    | `(apiRouteMod| | spawnWithParams $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.spawnWithParams false t
-    | `(apiRouteMod| | spawnOnOk $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.spawnOnOk false t
-    | `(apiRouteMod| | spawnOnOk? $t:term) =>
-      out ← setTrans out mod.raw ``Endpoint.spawnOnOk? true t
-    | `(apiRouteMod| | refine $t:term) =>
-      if out.refine?.isSome then throwErrorAt mod "duplicate `refine` modifier on route"
-      out := { out with refine? := some t }
-    | `(apiRouteMod| | summary $s:str) =>
-      if out.summary?.isSome then throwErrorAt mod "duplicate `summary` modifier on route"
-      out := { out with summary? := some s }
-    | stx => throwErrorAt stx "invalid route modifier"
-  return out
+private def parseRouteMods (mods : Array (TSyntax `apiRouteMod)) : CommandElabM RouteMods :=
+  mods.foldlM applyRouteMod {}
 
 /-- Attach a docstring to `declName` (respecting `private` visibility) if not yet documented. -/
 private def attachDoc (isPriv : Bool) (targetName : Name) (doc : String) : CommandElabM Unit := do
@@ -226,9 +317,65 @@ private def attachDoc (isPriv : Bool) (targetName : Name) (doc : String) : Comma
 /-- Resolve an optional user `docComment` node into a plain string with a default fallback. -/
 private def docText (doc? : Option (TSyntax `Lean.Parser.Command.docComment)) (fallback : String) :
     String :=
-  match doc? with
-  | some d => TSyntax.getDocString d
-  | none => fallback
+  match doc? with | some d => TSyntax.getDocString d | none => fallback
+
+/-- Apply metadata modifiers (`refine`, `summary`, `tag`, `rateCost`, `noRateLimit`, transition). -/
+private def applyEndpointModifiers (base : Term) (mods : RouteMods) :
+    CommandElabM (Term × Bool) := do
+  let mut expr := base
+  if let some p := mods.refine? then
+    expr ← `(PolyFunServer.Api.Endpoint.refine $expr $p)
+  if let some s := mods.summary? then
+    expr ← `(PolyFunServer.Api.Endpoint.withSummary $s $expr)
+  for t in mods.tags do
+    expr ← `(PolyFunServer.Api.Endpoint.withTag $t $expr)
+  if let some (_, cost?) := mods.rate? then
+    expr ← match cost? with
+      | some c => `(PolyFunServer.Api.Endpoint.rateCost $c $expr)
+      | none => `(PolyFunServer.Api.Endpoint.noRateLimit $expr)
+  let mut isStay := false
+  if let some (_, fn, stay, t) := mods.trans? then
+    let useWith := mods.guard?.isSome &&
+      (fn == ``Endpoint.consumeOnOk || fn == ``Endpoint.spawnOnOk)
+    let effFn := if !useWith then fn
+      else if fn == ``Endpoint.consumeOnOk then ``Endpoint.consumeOnOkWith
+      else ``Endpoint.spawnOnOkWith
+    isStay := stay || useWith
+    expr ← `($(mkCIdent effFn) $expr $t)
+  return (expr, isStay)
+
+/-- Wrap an endpoint expression in `ApiSpec.when*` / `guard*` / `focusBorrow` per `mods.guard?`. -/
+private def wrapEndpointGuard (sIn sOut : Term) (isEndo : Bool) (name : Ident)
+    (expr : Term) (isStay : Bool) (mods : RouteMods) : CommandElabM (Term × Term) := do
+  match mods.guard? with
+  | none =>
+    if isStay then
+      throwErrorAt name
+        "`consumeOnOkWith` / `spawnOnOkWith` requires a `| when` or `| guard` clause"
+    return (← `(PolyFunServer.Api.Endpoint $sIn $sOut), expr)
+  | some (gStx, gk) =>
+    if !isEndo then
+      throwErrorAt gStx "`| when` / `| guard` requires an endomorphic `routes Name (S)`"
+    let wrap ← match gk, isStay, mods.trans? with
+      | .pred isAuto pats, true, _ =>
+        let gTerm ← match isAuto, pats with
+          | true, #[p0] => `(whenAuto% $p0)
+          | _, _ => `(when% $[| $pats:term]*)
+        `(PolyFunServer.Api.ApiSpec.whenStay $gTerm
+            (.ep ($expr : PolyFunServer.Api.Endpoint PUnit (Option $sOut))))
+      | .pred isAuto pats, false, some _ =>
+        let gTerm ← match isAuto, pats with
+          | true, #[p0] => `(whenAuto% $p0)
+          | _, _ => `(when% $[| $pats:term]*)
+        `(PolyFunServer.Api.ApiSpec.when $gTerm
+            (.ep ($expr : PolyFunServer.Api.Endpoint PUnit $sOut)))
+      | .pred _ _, false, none =>
+        throwErrorAt gStx "`| when` requires a transition modifier (or `=> ctx` for `.borrow`)"
+      | .prism gTerm, true, _ => `(PolyFunServer.Api.ApiSpec.guardStay $gTerm (.ep <| $expr))
+      | .prism gTerm, false, some _ => `(PolyFunServer.Api.ApiSpec.guard $gTerm (.ep <| $expr))
+      | .prism gTerm, false, none =>
+        `(PolyFunServer.Api.ApiSpec.focusBorrow $gTerm (.ep <| $expr))
+    return (← `(PolyFunServer.Api.ApiSpec $sIn $sOut), wrap)
 
 /-- Build the endpoint term and field type (`Endpoint` or `ApiSpec`) from parsed parts. -/
 private def buildEndpointField (sIn sOut : Term) (isEndo : Bool) (name : Ident)
@@ -236,116 +383,50 @@ private def buildEndpointField (sIn sOut : Term) (isEndo : Bool) (name : Ident)
     (meth : TSyntax `apiMethod) (segs : Array (TSyntax `apiPathSeg))
     (exts : Array Term) (resp : Term) (mods : RouteMods) :
     CommandElabM (TSyntax ``Lean.Parser.Command.structSimpleBinder × Name × String) := do
-  let verb ← methodToVerb meth
-  let mut expr ← `($verb $resp)
+  let mut expr ← `($(← methodToVerb meth) $resp)
   for ext in exts.reverse do
     expr ← `(PolyFunServer.Api.ApiPrefix.prepend $ext $expr)
   for seg in segs.reverse do
     for part in (← pathSegToTerms seg).reverse do
       expr ← `(PolyFunServer.Api.ApiPrefix.prepend $part $expr)
-  if let some p := mods.refine? then
-    expr ← `(PolyFunServer.Api.Endpoint.refine $expr $p)
-  if let some s := mods.summary? then
-    expr ← `(PolyFunServer.Api.Endpoint.withSummary $s $expr)
-  let mut isStay := false
-  if let some (_, fn, stay, t) := mods.trans? then
-    isStay := stay
-    expr ← `($(mkCIdent fn) $expr $t)
-  let (fldTy, fldVal) ← match mods.guard? with
-    | none =>
-      if isStay then
-        throwErrorAt name "`consumeOnOk?` / `spawnOnOk?` requires a `| when` or `| guard` clause"
-      pure (← `(PolyFunServer.Api.Endpoint $sIn $sOut), expr)
-    | some (gStx, isWhen, gTerm) =>
-      if !isEndo then
-        throwErrorAt gStx "`| when` / `| guard` requires an endomorphic `routes Name (S)`"
-      let wrap ← match isWhen, isStay, mods.trans? with
-        | true, true, _ =>
-          `(PolyFunServer.Api.ApiSpec.whenStay $gTerm
-              (.ep ($expr : PolyFunServer.Api.Endpoint PUnit (Option $sOut))))
-        | true, false, some (tStx, fn, _, _) =>
-          if fn == ``Endpoint.consumeOnOk || fn == ``Endpoint.spawnOnOk then
-            let nm := if fn == ``Endpoint.consumeOnOk then "consumeOnOk" else "spawnOnOk"
-            throwErrorAt tStx s!"`{nm}` cannot be used with `| when`; use `{nm}?` instead"
-          `(PolyFunServer.Api.ApiSpec.when $gTerm
-              (.ep ($expr : PolyFunServer.Api.Endpoint PUnit $sOut)))
-        | true, false, none =>
-          throwErrorAt gStx "`| when` requires a transition modifier (use `| guard` for `.borrow`)"
-        | false, true, _ => `(PolyFunServer.Api.ApiSpec.guardStay $gTerm (.ep <| $expr))
-        | false, false, some _ => `(PolyFunServer.Api.ApiSpec.guard $gTerm (.ep <| $expr))
-        | false, false, none => `(PolyFunServer.Api.ApiSpec.focusBorrow $gTerm (.ep <| $expr))
-      pure (← `(PolyFunServer.Api.ApiSpec $sIn $sOut), wrap)
+  let (expr', isStay) ← applyEndpointModifiers expr mods
+  let (fldTy, fldVal) ← wrapEndpointGuard sIn sOut isEndo name expr' isStay mods
   let binder ← `(Lean.Parser.Command.structSimpleBinder| $name:ident : $fldTy := $fldVal)
   return (binder, name.getId, docText doc? s!"Route `{name.getId}`.")
 
-/-- Build a mounted sub-group structure field from parsed `mount` syntax. -/
-private def buildMountField (sIn sOut : Term) (isEndo : Bool) (name : Ident)
-    (doc? : Option (TSyntax `Lean.Parser.Command.docComment))
-    (atSegs? : Option (Array (TSyntax `str)))
-    (opt? : Option (TSyntax `apiMountOpt)) (grp : Term) :
-    CommandElabM (TSyntax ``Lean.Parser.Command.structSimpleBinder × Name × String) := do
-  let (innerTy, innerVal) ← match opt? with
-    | none => pure (grp, ← `({}))
-    | some opt =>
-      match opt with
-      | `(apiMountOpt| | borrow $prev:term) =>
-        if !isEndo then
-          throwErrorAt opt "`| borrow` requires an endomorphic `routes Name (S)`"
-        pure (← `(PolyFunServer.Api.Borrowed $sIn $grp), ← `(⟨$prev, {}⟩))
-      | `(apiMountOpt| | focus $prev:term $upd:term) =>
-        pure (← `(PolyFunServer.Api.Scoped $sIn $sOut $grp), ← `(⟨$prev, $upd, {}⟩))
-      | `(apiMountOpt| | focusOptic $prev:term $upd:term $gp:term) =>
-        if !isEndo then
-          throwErrorAt opt "`| focusOptic` requires an endomorphic `routes Name (S)`"
-        pure (← `(PolyFunServer.Api.ScopedOptic $sIn $grp), ← `(⟨$prev, $upd, $gp, {}⟩))
-      | stx => throwErrorAt stx "invalid mount option"
-  let (fldTy, fldVal) ← match atSegs? with
-    | none => pure (innerTy, innerVal)
-    | some segs =>
-      let mut flat : Array (TSyntax `str) := #[]
-      for seg in segs do
-        flat := flat ++ (← splitPathLiteral seg)
-      if flat.isEmpty then
-        pure (innerTy, innerVal)
-      else
-        pure (← `(PolyFunServer.Api.PrefixedPath $innerTy), ← `(⟨[$flat,*], $innerVal⟩))
-  let binder ← `(Lean.Parser.Command.structSimpleBinder| $name:ident : $fldTy := $fldVal)
-  return (binder, name.getId, docText doc? s!"Mounted route group `{name.getId}`.")
+/-- Wrap a mount/group type and value in `PrefixedPath` for `atSegs?`. -/
+private def wrapPrefixedPath (atSegs? : Option (Array (TSyntax `str)))
+    (innerTy innerVal : Term) : CommandElabM (Term × Term) := do
+  match atSegs? with
+  | none => return (innerTy, innerVal)
+  | some segs =>
+    let mut flat : Array (TSyntax `str) := #[]
+    for seg in segs do flat := flat ++ (← splitPathLiteral seg)
+    if flat.isEmpty then return (innerTy, innerVal)
+    return (← `(PolyFunServer.Api.PrefixedPath $innerTy), ← `(⟨[$flat,*], $innerVal⟩))
+
+/-- Apply an `apiMountOpt` wrapper around route group `grp`. -/
+private def wrapMountOpt (sIn sOut : Term) (isEndo : Bool) (opt? : Option (TSyntax `apiMountOpt))
+    (grp : Term) : CommandElabM (Term × Term) := do
+  match opt? with
+  | none => return (grp, ← `({}))
+  | some opt =>
+    match opt with
+    | `(apiMountOpt| | borrow $prev:term) =>
+      if !isEndo then throwErrorAt opt "`| borrow` requires an endomorphic `routes Name (S)`"
+      return (← `(PolyFunServer.Api.Borrowed $sIn $grp), ← `(⟨$prev, {}⟩))
+    | `(apiMountOpt| | focus $prev:term $upd:term) =>
+      return (← `(PolyFunServer.Api.Scoped $sIn $sOut $grp), ← `(⟨$prev, $upd, {}⟩))
+    | `(apiMountOpt| | focusOptic $prev:term $upd:term $gp:term) =>
+      if !isEndo then throwErrorAt opt "`| focusOptic` requires an endomorphic `routes Name (S)`"
+      return (← `(PolyFunServer.Api.ScopedOptic $sIn $grp), ← `(⟨$prev, $upd, $gp, {}⟩))
+    | stx => throwErrorAt stx "invalid mount option"
 
 /-- Extract optional child syntax node from an `optional(...)` wrapper node. -/
 private def getOptSyntax? (stx : Syntax) : Option Syntax :=
   if stx.isNone then none else some stx[0]
 
-/-- Elaborate a single `apiRouteItem` into a structure field binder and docstring entry. -/
-private def elabRouteItem (sIn sOut : Term) (isEndo : Bool) (stx : TSyntax `apiRouteItem) :
-    CommandElabM (TSyntax ``Lean.Parser.Command.structSimpleBinder × Name × String) := do
-  let args := stx.raw.getArgs
-  if stx.raw.getKind == ``apiEndpointItem then
-    -- [doc?, ident, ":", method, sepBy(pathSeg,"/"), opt([sepBy(term,",")]), "=>", resp, mods]
-    let doc? := (getOptSyntax? args[0]!).map (⟨·⟩)
-    let name : Ident := ⟨args[1]!⟩
-    let meth : TSyntax `apiMethod := ⟨args[3]!⟩
-    let segs : Array (TSyntax `apiPathSeg) := args[4]!.getSepArgs.map (⟨·⟩)
-    let extArr : Array Term :=
-      if args[5]!.isNone then #[] else args[5]!.getArg 1 |>.getSepArgs.map (⟨·⟩)
-    let resp : Term := ⟨args[7]!⟩
-    let mods : Array (TSyntax `apiRouteMod) := args[8]!.getArgs.map (⟨·⟩)
-    let parsed ← parseRouteMods mods
-    buildEndpointField sIn sOut isEndo name doc? meth segs extArr resp parsed
-  else if stx.raw.getKind == ``apiMountItem then
-    -- [doc?, "mount", ident, opt("at" sepBy1(str,"/")), opt(mountOpt), "=>", grp]
-    let doc? := (getOptSyntax? args[0]!).map (⟨·⟩)
-    let name : Ident := ⟨args[2]!⟩
-    let atSegs? : Option (Array (TSyntax `str)) :=
-      if args[3]!.isNone then none else some (args[3]!.getArg 1 |>.getSepArgs.map (⟨·⟩))
-    let opt? : Option (TSyntax `apiMountOpt) := (getOptSyntax? args[4]!).map (⟨·⟩)
-    let grp : Term := ⟨args[6]!⟩
-    buildMountField sIn sOut isEndo name doc? atSegs? opt? grp
-  else
-    throwErrorAt stx "invalid route item"
-
-/-- Return `true` when `vis?` specifies `private`, or when omitted inside a `module` file's
-non-exporting section. -/
+/-- Return `true` when `vis?` specifies `private`, or when omitted in a non-public `module`. -/
 private def isPrivateVis (vis? : Option (TSyntax ``Lean.Parser.Command.visibility)) :
     CommandElabM Bool := do
   match vis? with
@@ -353,19 +434,23 @@ private def isPrivateVis (vis? : Option (TSyntax ``Lean.Parser.Command.visibilit
     match v with
     | `(Lean.Parser.Command.visibility| private) => return true
     | _ => return false
-  | none =>
-    let env ← getEnv
-    return env.header.isModule && !(← getScope).isPublic
+  | none => return (← getEnv).header.isModule && !(← getScope).isPublic
 
 /-- Resolve the full declaration name for `id`, stripping a leading `_root_` prefix if present. -/
 private def resolveDeclName (id : Ident) : CommandElabM Name := do
   let nm := id.getId
-  if nm.getRoot == `_root_ then
-    return nm.replacePrefix `_root_ .anonymous
+  if nm.getRoot == `_root_ then return nm.replacePrefix `_root_ .anonymous
   return (← getCurrNamespace) ++ nm
 
-/-- Emit `toApiSpec`, `HasApiSpec`, `Record`, and `ApiGroup` for an empty `routes` block so
-explicit `(S)` and `(S_in -> S_out)` empty groups retain their declared state indices. -/
+/-- Parse optional `(S_in [-> S_out])` state header node. -/
+private def parseStateHeader (optNode : Syntax) : CommandElabM (Term × Term × Bool) := do
+  if optNode.isNone then return (← `(PUnit), ← `(PUnit), true)
+  let a : Term := ⟨optNode.getArg 1⟩
+  let tail := optNode.getArg 2
+  if tail.isNone then return (a, a, true)
+  return (a, ⟨tail.getArg 1⟩, false)
+
+/-- Emit `toApiSpec`, `HasApiSpec`, `Record`, and `ApiGroup` for an empty `routes` block. -/
 private def elabEmptyApiGroup (vis? : Option (TSyntax ``Lean.Parser.Command.visibility))
     (isPriv : Bool) (name : Ident) (fullStruct : Name) (sIn sOut : Term) :
     CommandElabM Unit := do
@@ -394,56 +479,263 @@ private def elabEmptyApiGroup (vis? : Option (TSyntax ``Lean.Parser.Command.visi
 private def checkReservedRouteNames (structName : Ident)
     (elaborated : Array (TSyntax ``Lean.Parser.Command.structSimpleBinder × Name × String)) :
     CommandElabM Unit := do
-  let reserved : List Name := [`routes, `api, `toApiSpec, `Record]
+  let reserved : List Name := [`routes, `api, `verified, `toApiSpec, `Record]
   for (_, fn, _) in elaborated do
     if reserved.contains fn then
       throwErrorAt structName
         s!"route name `{fn}` collides with generated declaration `{structName.getId}.{fn}`"
 
-/-- Command elaborator for `routes`. -/
-@[command_elab PolyFunServer.Api.DSL.routesCmd]
-def elabRoutesCmd : CommandElab := fun stx => do
-  -- [doc?, vis?, "routes", ident, opt("(", term:26, opt("->", term), ")"), "where", items]
-  let args := stx.getArgs
-  if stx.getKind != ``routesCmd then throwUnsupportedSyntax
-  let doc? : Option (TSyntax `Lean.Parser.Command.docComment) := (getOptSyntax? args[0]!).map (⟨·⟩)
-  let vis? : Option (TSyntax `Lean.Parser.Command.visibility) := (getOptSyntax? args[1]!).map (⟨·⟩)
-  let name : Ident := ⟨args[3]!⟩
-  let (sIn, sOut, isEndo) ←
-    if args[4]!.isNone then
-      pure (← `(PUnit), ← `(PUnit), true)
-    else
-      let a : Term := ⟨args[4]!.getArg 1⟩
-      let tail := args[4]!.getArg 2
-      if tail.isNone then pure (a, a, true)
-      else pure (a, ⟨tail.getArg 1⟩, false)
-  let items : Array (TSyntax `apiRouteItem) :=
-    if args[6]!.isNone then #[] else args[6]!.getArg 0 |>.getArgs.map (⟨·⟩)
-  let elaborated ← items.mapM (elabRouteItem sIn sOut isEndo)
+/-- Infer the child state type `C` from a prism `prev : sIn → Option C`. -/
+private def inferPrismChildType (sIn prev : Term) : CommandElabM Term := do
+  liftTermElabM do
+    let savedLog ← Core.getMessageLog
+    Core.resetMessageLog
+    let (sub, hasErrors) ← try
+      let sInE ← Term.elabTerm sIn (some (mkSort Level.one))
+      let subM ← Meta.mkFreshExprMVar (some (mkSort Level.one))
+      let optSub ← Meta.mkAppM ``Option #[subM]
+      let expTy := Expr.forallE `s sInE optSub .default
+      let _ ← Term.withoutErrToSorry <| Term.withSynthesize <| Term.elabTerm prev (some expTy)
+      pure (← instantiateMVars subM, (← Core.getMessageLog).hasErrors)
+    finally
+      Core.setMessageLog (savedLog.append (← Core.getMessageLog))
+    if sub.hasMVar && !hasErrors then
+      throwErrorAt prev "could not infer focused state type for `group`; write `group name (S)`"
+    if sub.hasMVar then throwAbortTerm
+    PolyFunServer.Schema.Deriving.exprToTerm sub
+
+/-- Parse a `group` option node into `(isWhen, rawOpt, optPrismPrev?)`. -/
+private def parseGroupOpt (opt? : Option Syntax) :
+    CommandElabM (Option (Bool × Syntax × Option Term)) := do
+  match opt? with
+  | none => return none
+  | some opt =>
+    if opt.getKind == ``apiGroupWhenOpt then
+      let first : Term := ⟨opt.getArg 2⟩
+      let extras : Array Term := opt.getArg 3 |>.getArgs.map fun n ↦ ⟨n.getArg 1⟩
+      let prev ← mkPrismTerm (#[first] ++ extras) ⟨opt.getArg 5⟩
+      return some (true, opt, some prev)
+    let inner := opt.getArg 0
+    match (⟨inner⟩ : TSyntax `apiMountOpt) with
+    | `(apiMountOpt| | borrow $prev:term)
+    | `(apiMountOpt| | focusOptic $prev:term $_ $_) => return some (false, inner, some prev)
+    | _ => return some (false, inner, none)
+
+mutual
+/-- Elaborate a single `apiRouteItem` into a structure field binder and docstring entry. -/
+private partial def elabRouteItem (vis? : Option (TSyntax ``Lean.Parser.Command.visibility))
+    (isPriv : Bool) (parentFull : Name) (sIn sOut : Term) (isEndo : Bool)
+    (stx : TSyntax `apiRouteItem) :
+    CommandElabM (TSyntax ``Lean.Parser.Command.structSimpleBinder × Name × String) := do
+  let args := stx.raw.getArgs
+  if stx.raw.getKind == ``apiEndpointItem then
+    let doc? := (getOptSyntax? args[0]!).map (⟨·⟩)
+    let extArr : Array Term :=
+      if args[5]!.isNone then #[] else args[5]!.getArg 1 |>.getSepArgs.map (⟨·⟩)
+    let mods ← parseRouteMods (args[8]!.getArgs.map (⟨·⟩))
+    buildEndpointField sIn sOut isEndo ⟨args[1]!⟩ doc? ⟨args[3]!⟩
+      (args[4]!.getSepArgs.map (⟨·⟩)) extArr ⟨args[7]!⟩ mods
+  else if stx.raw.getKind == ``apiMountItem then
+    let doc? := (getOptSyntax? args[0]!).map (⟨·⟩)
+    let name : Ident := ⟨args[2]!⟩
+    let atSegs? :=
+      if args[3]!.isNone then none else some (args[3]!.getArg 1 |>.getSepArgs.map (⟨·⟩))
+    let (innerTy, innerVal) ← wrapMountOpt sIn sOut isEndo ((getOptSyntax? args[4]!).map (⟨·⟩))
+      ⟨args[6]!⟩
+    let (fldTy, fldVal) ← wrapPrefixedPath atSegs? innerTy innerVal
+    return (← `(Lean.Parser.Command.structSimpleBinder| $name:ident : $fldTy := $fldVal),
+      name.getId, docText doc? s!"Mounted route group `{name.getId}`.")
+  else if stx.raw.getKind == ``apiGroupItem then
+    elabGroupItem vis? isPriv parentFull sIn sOut isEndo args
+  else
+    throwErrorAt stx "invalid route item"
+
+/-- Elaborate an inline nested `group` item by emitting a scoped child `ApiGroup` structure. -/
+private partial def elabGroupItem (vis? : Option (TSyntax ``Lean.Parser.Command.visibility))
+    (isPriv : Bool) (parentFull : Name) (sIn sOut : Term) (isEndo : Bool) (args : Array Syntax) :
+    CommandElabM (TSyntax ``Lean.Parser.Command.structSimpleBinder × Name × String) := do
+  let doc? := (getOptSyntax? args[0]!).map (⟨·⟩)
+  let name : Ident := ⟨args[2]!⟩
+  let parsedOpt ← parseGroupOpt (getOptSyntax? args[5]!)
+  if let some (true, inner, _) := parsedOpt then
+    if !isEndo then throwErrorAt inner "`| when` requires an endomorphic `routes Name (S)`"
+  let (subIn, subOut, subEndo) ← if !args[3]!.isNone then parseStateHeader args[3]!
+    else match parsedOpt with
+      | some (_, _, some prev) =>
+        let cTy ← inferPrismChildType sIn prev
+        pure (cTy, cTy, true)
+      | _ => pure (sIn, sOut, isEndo)
+  let atSegs? :=
+    if args[4]!.isNone then none else some (args[4]!.getArg 1 |>.getSepArgs.map (⟨·⟩))
+  let subFull := parentFull ++ Name.mkSimple (name.getId.toString ++ "Group")
+  let subIdent := mkIdent (`_root_ ++ subFull)
+  let _ ← emitRoutesStruct vis? isPriv subIdent subFull subIn subOut subEndo doc?
+    (args[7]!.getArgs.map (⟨·⟩)) false
+  let (innerTy, innerVal) : Term × Term ← match parsedOpt with
+    | none => pure ((subIdent : Term), ← `({}))
+    | some (true, _, some prev) =>
+      pure (← `(PolyFunServer.Api.Borrowed $sIn $subIdent), ← `(⟨$prev, {}⟩))
+    | some (_, inner, _) => wrapMountOpt sIn sOut isEndo (some ⟨inner⟩) (subIdent : Term)
+  let (fldTy, fldVal) ← wrapPrefixedPath atSegs? innerTy innerVal
+  return (← `(Lean.Parser.Command.structSimpleBinder| $name:ident : $fldTy := $fldVal),
+    name.getId, docText doc? s!"Nested route group `{name.getId}`.")
+
+/-- Emit a route-group structure, `.routes`, `.api`, and optionally `.verified`. -/
+private partial def emitRoutesStruct (vis? : Option (TSyntax ``Lean.Parser.Command.visibility))
+    (isPriv : Bool) (name : Ident) (fullStruct : Name) (sIn sOut : Term) (isEndo : Bool)
+    (doc? : Option (TSyntax `Lean.Parser.Command.docComment))
+    (items : Array (TSyntax `apiRouteItem)) (emitVerified : Bool) : CommandElabM (Array Name) := do
+  let elaborated ← items.mapM (elabRouteItem vis? isPriv fullStruct sIn sOut isEndo)
   checkReservedRouteNames name elaborated
   let fields := elaborated.map (·.1)
-  let isPriv ← isPrivateVis vis?
-  let fullStruct ← resolveDeclName name
   let structCmd ←
-    if items.isEmpty then
-      `($[$vis?:visibility]? structure $name : Type 1 where)
-    else
-      `($[$vis?:visibility]? structure $name : Type 1 where
-        $[$fields]*
-        deriving PolyFunServer.Api.ApiGroup)
+    if items.isEmpty then `($[$vis?:visibility]? structure $name : Type 1 where)
+    else `($[$vis?:visibility]? structure $name : Type 1 where
+             $[$fields]*
+             deriving PolyFunServer.Api.ApiGroup)
   elabCommand structCmd
   attachDoc isPriv fullStruct (docText doc? s!"Route group `{name.getId}`.")
-  for (_, fn, fdoc) in elaborated do
-    attachDoc isPriv (fullStruct ++ fn) fdoc
-  if items.isEmpty then
-    elabEmptyApiGroup vis? isPriv name fullStruct sIn sOut
-  let rName := mkIdent (name.getId ++ `routes)
-  let aName := mkIdent (name.getId ++ `api)
+  for (_, fn, fdoc) in elaborated do attachDoc isPriv (fullStruct ++ fn) fdoc
+  if items.isEmpty then elabEmptyApiGroup vis? isPriv name fullStruct sIn sOut
+  let rName := mkIdent (`_root_ ++ fullStruct ++ `routes)
+  let aName := mkIdent (`_root_ ++ fullStruct ++ `api)
   elabCommand (← `(@[api_spec_simp] $[$vis?:visibility]? abbrev $rName : $name := {}))
   attachDoc isPriv (fullStruct ++ `routes) s!"Default `{name.getId}` route-group instance."
   elabCommand (← `(@[api_spec_simp] $[$vis?:visibility]? abbrev $aName :
     PolyFunServer.Api.ApiSpec $sIn $sOut := PolyFunServer.Api.HasApiSpec.toApiSpec $rName))
   attachDoc isPriv (fullStruct ++ `api) s!"Compiled `ApiSpec` for `{name.getId}`."
+  if emitVerified then
+    let vName := mkIdent (`_root_ ++ fullStruct ++ `verified)
+    elabCommand (← `($[$vis?:visibility]? def $vName :
+      PolyFunServer.Api.VerifiedApi $sIn $sOut := PolyFunServer.Api.VerifiedApi.ofGroup $rName))
+    attachDoc isPriv (fullStruct ++ `verified) s!"Verified API bundle for `{name.getId}`."
+  return elaborated.map (·.2.1)
+end
+
+/-- Command elaborator for `routes`. -/
+@[command_elab PolyFunServer.Api.DSL.routesCmd]
+def elabRoutesCmd : CommandElab := fun stx => do
+  let args := stx.getArgs
+  if stx.getKind != ``routesCmd then throwUnsupportedSyntax
+  let doc? := (getOptSyntax? args[0]!).map (⟨·⟩)
+  let vis? := (getOptSyntax? args[1]!).map (⟨·⟩)
+  let name : Ident := ⟨args[3]!⟩
+  let (sIn, sOut, isEndo) ← parseStateHeader args[4]!
+  let items : Array (TSyntax `apiRouteItem) :=
+    if args[6]!.isNone then #[] else args[6]!.getArg 0 |>.getArgs.map (⟨·⟩)
+  let _ ← emitRoutesStruct vis? (← isPrivateVis vis?) name (← resolveDeclName name)
+    sIn sOut isEndo doc? items true
+
+/-- Collected clauses from a `service` declaration body. -/
+private structure ServiceBody where
+  pubTerm? : Option Term := none
+  sessTerm? : Option Term := none
+  pubItems : Array (TSyntax `apiRouteItem) := #[]
+  sessItems : Array (TSyntax `apiRouteItem) := #[]
+  sawClause : Bool := false
+  sawDirect : Bool := false
+
+/-- Parse all items inside a `service` declaration body. -/
+private def parseServiceBody (hasState : Bool) (items : Array (TSyntax `apiServiceItem)) :
+    CommandElabM ServiceBody := do
+  let mut out : ServiceBody := {}
+  for item in items do
+    let (k, args) := (item.raw.getKind, item.raw.getArgs)
+    if k == ``apiSvcPubBind || k == ``apiSvcPubBlock then
+      if out.sawDirect then
+        throwErrorAt item "cannot mix direct routes with `public`/`session` clauses in `service`"
+      if out.pubTerm?.isSome || !out.pubItems.isEmpty then
+        throwErrorAt item "duplicate `public` clause in `service`"
+      out := if k == ``apiSvcPubBind then
+               { out with pubTerm? := some ⟨args[3]!⟩, sawClause := true }
+             else { out with pubItems := args[2]!.getArgs.map (⟨·⟩), sawClause := true }
+    else if k == ``apiSvcSessBind || k == ``apiSvcSessBlock then
+      if !hasState then
+        throwErrorAt item "`session` clause requires a stateful `service Name (S, init)` header"
+      if out.sawDirect then
+        throwErrorAt item "cannot mix direct routes with `public`/`session` clauses in `service`"
+      if out.sessTerm?.isSome || !out.sessItems.isEmpty then
+        throwErrorAt item "duplicate `session` clause in `service`"
+      out := if k == ``apiSvcSessBind then
+               { out with sessTerm? := some ⟨args[3]!⟩, sawClause := true }
+             else { out with sessItems := args[2]!.getArgs.map (⟨·⟩), sawClause := true }
+    else if k == ``apiSvcDirectItem then
+      if out.sawClause then
+        throwErrorAt item "cannot mix direct routes with `public`/`session` clauses in `service`"
+      let ri : TSyntax `apiRouteItem := ⟨args[0]!⟩
+      out := if hasState then { out with sessItems := out.sessItems.push ri, sawDirect := true }
+             else { out with pubItems := out.pubItems.push ri, sawDirect := true }
+    else throwErrorAt item "invalid `service` item"
+  return out
+
+/-- Build `Record` binders and projections for `emitFlatServiceJoin`. -/
+private def mkJoinFieldTerms (fields : Array Name) (g r recV : Ident) (fId vId : Ident) :
+    CommandElabM (Array (TSyntax ``Lean.Parser.Command.structSimpleBinder) ×
+      Array Term × Array Term) := do
+  let binders ← fields.mapM fun fn ↦
+    let fi := mkIdent fn
+    `(Lean.Parser.Command.structSimpleBinder|
+      $fi:ident : PolyFunServer.Api.ApiGroup.Record.{$vId} ($g.$fi) $fId)
+  let fromSrc ← fields.mapM fun fn ↦ `($r.$(mkIdent fn))
+  let fromRec ← fields.mapM fun fn ↦ `($recV.$(mkIdent fn))
+  return (binders, fromSrc, fromRec)
+
+/-- Emit a structure-headed `Inhabited` instance for an inline dual service's `JoinedRecord`. -/
+private def emitFlatJoinInhabited (vis? : Option (TSyntax ``Lean.Parser.Command.visibility))
+    (vId g1 g2 pId sId jId : Ident) (used : Array String) : CommandElabM Unit := do
+  let pPol := mkIdent (Name.mkSimple (PolyFunServer.Schema.Deriving.freshFieldName used "P"))
+  elabCommand (← `(universe $vId in $[$vis?:visibility]? instance
+    {$pPol : Type $vId} [Inhabited $pPol] {$g1 : $pId} {$g2 : $sId} :
+    Inhabited ($jId.{$vId} $g1 $g2 (fun _ _ ↦ $pPol) (fun _ _ ↦ $pPol)) :=
+    ⟨PolyFunServer.Api.ServiceJoin.mkJoined
+      (default : PolyFunServer.Api.ApiGroup.Record.{$vId} $g1 (fun _ _ ↦ $pPol))
+      (default : PolyFunServer.Api.ApiGroup.Record.{$vId} $g2 (fun _ _ ↦ $pPol))⟩))
+
+/-- Emit a flat `JoinedRecord` structure and high-priority `ServiceJoin` instance for a dual
+inline `service` whose public and session top-level names are disjoint. -/
+private def emitFlatServiceJoin (vis? : Option (TSyntax ``Lean.Parser.Command.visibility))
+    (isPriv : Bool) (svcIdent : Ident) (svcFull pFull sFull : Name) (sTy : Term)
+    (pubFields sessFields : Array Name) : CommandElabM Unit := do
+  for fn in pubFields do
+    if sessFields.contains fn then
+      throwErrorAt svcIdent s!"inline `service` field `{fn}` appears in both `public` and `session`"
+  let jFull := svcFull ++ `JoinedRecord
+  let (jId, jMk) := (mkIdent (`_root_ ++ jFull), mkIdent (`_root_ ++ jFull ++ `mk))
+  let (pId, sId) := (mkIdent (`_root_ ++ pFull), mkIdent (`_root_ ++ sFull))
+  let pRecMk := mkIdent (`_root_ ++ pFull ++ `Record ++ `mk)
+  let sRecMk := mkIdent (`_root_ ++ sFull ++ `Record ++ `mk)
+  let used0 := (pubFields ++ sessFields).map (·.toString) ++
+    ((← getLevelNames).map (·.toString)).toArray
+  let mkF (b : String) (u : Array String) :=
+    let s := PolyFunServer.Schema.Deriving.freshFieldName u b
+    (mkIdent (Name.mkSimple s), u.push s)
+  let (vId, u1) := mkF "v" used0
+  let (g1, u2) := mkF "g1" u1; let (g2, u3) := mkF "g2" u2
+  let (f1, u4) := mkF "F1" u3; let (f2, u5) := mkF "F2" u4
+  let (r1, u6) := mkF "r1" u5; let (r2, u7) := mkF "r2" u6
+  let (rj, _) := mkF "r" u7
+  let (pB, pR1, pRj) ← mkJoinFieldTerms pubFields g1 r1 rj f1 vId
+  let (sB, sR2, sRj) ← mkJoinFieldTerms sessFields g2 r2 rj f2 vId
+  let allB := pB ++ sB
+  elabCommand (← `(universe $vId in $[$vis?:visibility]? structure $jId
+    ($g1 : $pId) ($g2 : $sId)
+    ($f1 : ∀ {A B : Type}, PolyFunServer.Api.StateOptic PUnit PUnit A B →
+      PolyFunServer.Api.Endpoint A B → Type $vId)
+    ($f2 : ∀ {A B : Type}, PolyFunServer.Api.StateOptic $sTy $sTy A B →
+      PolyFunServer.Api.Endpoint A B → Type $vId) : Type $vId where $[$allB]*))
+  attachDoc isPriv jFull s!"Flat joined record view for `{svcIdent.getId}`."
+  for fn in pubFields ++ sessFields do
+    attachDoc isPriv (jFull ++ fn) s!"Projected entry for `{fn}` in `{svcIdent.getId}`."
+  let (mkBody, fstBody, sndBody) : Term × Term × Term :=
+    (Syntax.mkApp jMk (pR1 ++ sR2), Syntax.mkApp pRecMk pRj, Syntax.mkApp sRecMk sRj)
+  elabCommand (← `(universe $vId in @[reducible] $[$vis?:visibility]? instance (priority := high) :
+    PolyFunServer.Api.ServiceJoin.{$vId} $pId $sId $sTy where
+      Joined := $jId.{$vId}
+      mkJoined := fun {$g1:ident} {$g2:ident} {$f1:ident} {$f2:ident} $r1:ident $r2:ident ↦
+        $mkBody
+      fstJoined := fun {$g1:ident} {$g2:ident} {$f1:ident} {$f2:ident} $rj:ident ↦ $fstBody
+      sndJoined := fun {$g1:ident} {$g2:ident} {$f1:ident} {$f2:ident} $rj:ident ↦ $sndBody))
+  emitFlatJoinInhabited vis? vId g1 g2 pId sId jId u7
 
 /-- Command elaborator for `service`. -/
 @[command_elab PolyFunServer.Api.DSL.serviceCmd]
@@ -452,31 +744,31 @@ def elabServiceCmd : CommandElab := fun stx => do
   | `(serviceCmd| $[$doc?:docComment]? $[$vis?:visibility]? service $name:ident
         $[($sTy?:term, $init?:term)]? where $items:apiServiceItem*) =>
     let (sTy, initTerm) ← match sTy?, init? with
-      | some s, some i => pure (s, i)
-      | _, _ => pure (← `(PUnit), ← `(PUnit.unit))
-    let mut pub? : Option Term := none
-    let mut sess? : Option Term := none
-    for item in items do
-      match item with
-      | `(apiServiceItem| | public := $t:term) =>
-        if pub?.isSome then throwErrorAt item "duplicate `| public` clause in `service`"
-        pub? := some t
-      | `(apiServiceItem| | session := $t:term) =>
-        if sess?.isSome then throwErrorAt item "duplicate `| session` clause in `service`"
-        sess? := some t
-      | stx => throwErrorAt stx "invalid `service` item"
-    let pubTerm ← match pub? with
-      | some t => pure t
-      | none => `((PolyFunServer.Api.EmptyRoutes.mk : PolyFunServer.Api.EmptyRoutes PUnit))
-    let sessTerm ← match sess? with
-      | some t => pure t
-      | none => `((PolyFunServer.Api.EmptyRoutes.mk : PolyFunServer.Api.EmptyRoutes $sTy))
-    let isPriv ← isPrivateVis vis?
-    let fullName ← resolveDeclName name
-    let defCmd ← `($[$vis?:visibility]? def $name :
-      PolyFunServer.Api.VerifiedServiceGroup $sTy $pubTerm $sessTerm where
-      init := $initTerm)
-    elabCommand defCmd
+      | some s, some i => pure (s, i) | _, _ => pure (← `(PUnit), ← `(PUnit.unit))
+    let body ← parseServiceBody sTy?.isSome items
+    let (isPriv, fullName) := (← isPrivateVis vis?, ← resolveDeclName name)
+    let pFull := fullName ++ `PublicRoutes
+    let sFull := fullName ++ `SessionRoutes
+    let (pubTerm, pubFlds?) ← match body.pubTerm?, body.pubItems.isEmpty with
+      | some t, _ => pure (t, none)
+      | none, false =>
+        let fs ← emitRoutesStruct vis? isPriv (mkIdent (`_root_ ++ pFull)) pFull
+          (← `(PUnit)) (← `(PUnit)) true none body.pubItems false
+        pure (mkIdent (`_root_ ++ pFull ++ `routes), some fs)
+      | none, true =>
+        pure (← `((PolyFunServer.Api.EmptyRoutes.mk : PolyFunServer.Api.EmptyRoutes PUnit)), none)
+    let (sessTerm, sessFlds?) ← match body.sessTerm?, body.sessItems.isEmpty with
+      | some t, _ => pure (t, none)
+      | none, false =>
+        let fs ← emitRoutesStruct vis? isPriv (mkIdent (`_root_ ++ sFull)) sFull
+          sTy sTy true none body.sessItems false
+        pure (mkIdent (`_root_ ++ sFull ++ `routes), some fs)
+      | none, true =>
+        pure (← `((PolyFunServer.Api.EmptyRoutes.mk : PolyFunServer.Api.EmptyRoutes $sTy)), none)
+    if let (some pf, some sf) := (pubFlds?, sessFlds?) then
+      emitFlatServiceJoin vis? isPriv name fullName pFull sFull sTy pf sf
+    elabCommand (← `($[$vis?:visibility]? def $name :
+      PolyFunServer.Api.VerifiedServiceGroup $sTy $pubTerm $sessTerm where init := $initTerm))
     attachDoc isPriv fullName (docText doc? s!"Verified service `{name.getId}`.")
   | _ => throwUnsupportedSyntax
 

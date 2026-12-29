@@ -309,33 +309,34 @@ def _root_.PolyFunServer.Api.ApiSpec.toFlatPublicClientAux {err : Type} {m : Typ
     inner.toFlatPublicClientAux onDecode wire (pfx ++ segs) hff
   | .focusOptic _ _ _ _, _, hff | .focus _ _ _, _, hff => by simp [ApiSpec.isFocusFree] at hff
 
-/-- Unified flat typed HTTP client pairing public and session route records.
+/-- Unified typed HTTP client joining public and session route records via `ServiceJoin`.
 Use `Endpoint.callHandleRecover` if you must retain rotated tokens on decode failure. -/
-structure ServiceClient (m : Type → Type v) (Tok err : Type)
-    {G₁ G₂ : Type 1} {S : Type} [ApiGroup.{v} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v} G₂ S S]
-    (pubRoutes : G₁) (sessRoutes : G₂) : Type v where
-  /-- Flat public-route client record returning `m (Except err R)`. -/
-  pub : ApiGroup.Server (fun β ↦ m (Except err β)) pubRoutes
-  /-- Flat `RespFamily`- and `Transition`-driven session client record. -/
-  session : inst₂.Record sessRoutes (Endpoint.FlatSessionClientT m Tok err)
+abbrev ServiceClient (m : Type → Type v) (Tok err : Type)
+    {G₁ G₂ : Type 1} {S : Type} [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S]
+    [sj : ServiceJoin.{v} G₁ G₂ S] (pubRoutes : G₁) (sessRoutes : G₂) : Type v :=
+  sj.Joined pubRoutes sessRoutes
+    (fun _ ep ↦ ep.HandlerT (fun β ↦ m (Except err β)))
+    (Endpoint.FlatSessionClientT m Tok err)
 
 /-- Build a `ServiceClient` from named `ApiGroup`s and a wire handler in `ExceptT err m`. -/
 def ServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
     [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v} G₂ S S]
+    [sj : ServiceJoin.{v} G₁ G₂ S]
     {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
     (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (wire : Handler (ExceptT err m) (HttpWire HttpBody))
     (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by rfl) :
-    ServiceClient m Tok err pubRoutes sessRoutes where
-  pub := inst₁.ofAlt ((HasApiSpec.toApiSpec pubRoutes).toFlatPublicClientAux onDecode wire [] hff)
-  session := inst₂.ofAlt ((HasApiSpec.toApiSpec sessRoutes).toFlatSessionClientAux
-    onAuth onDecode ((bearerClientMiddleware cfg tokCodec).apply wire) id [])
+    ServiceClient m Tok err pubRoutes sessRoutes :=
+  sj.mkJoined
+    (inst₁.ofAlt ((HasApiSpec.toApiSpec pubRoutes).toFlatPublicClientAux onDecode wire [] hff))
+    (inst₂.ofAlt ((HasApiSpec.toApiSpec sessRoutes).toFlatSessionClientAux
+      onAuth onDecode ((bearerClientMiddleware cfg tokCodec).apply wire) id []))
 
 /-- Build a `ServiceClient` from a pure `Handler m (HttpWire HttpBody)`. -/
 def ServiceClient.ofPureWire {G₁ G₂ : Type 1} {S Tok : Type}
-    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S]
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [ServiceJoin.{v} G₁ G₂ S]
     {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
     (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
     (wire : Handler m (HttpWire HttpBody))
@@ -347,7 +348,8 @@ def ServiceClient.ofPureWire {G₁ G₂ : Type 1} {S Tok : Type}
 /-- Derive a typed `IO` `ServiceClient` for a `VerifiedServiceGroup` over an `HttpClient`. -/
 def _root_.PolyFunServer.Api.VerifiedServiceGroup.client
     {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
-    {pubRoutes : G₁} {sessRoutes : G₂} (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
     (tokCodec : TokenTextCodec Tok) (http : HttpClient) (bearer : BearerConfig := {}) :
     ServiceClient IO Tok HttpClientError pubRoutes sessRoutes :=
   ServiceClient.ofGroups pubRoutes sessRoutes bearer tokCodec
@@ -356,7 +358,8 @@ def _root_.PolyFunServer.Api.VerifiedServiceGroup.client
 /-- Build an `HttpApp` and return a zero-socket in-memory `ServiceClient`. -/
 def _root_.PolyFunServer.Api.VerifiedServiceGroup.testClient
     {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
-    {pubRoutes : G₁} {sessRoutes : G₂} (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
     (tokCodec : TokenTextCodec Tok) (app : HttpApp) (bearer : BearerConfig := {}) :
     IO (ServiceClient IO Tok HttpClientError pubRoutes sessRoutes) := do
   pure (svc.client tokCodec (← HttpClient.ofApp app) bearer)

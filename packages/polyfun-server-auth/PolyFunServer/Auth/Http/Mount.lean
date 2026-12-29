@@ -196,13 +196,15 @@ end SessionAuth
 /-- Build a mounted `HttpApp` from a `VerifiedServiceGroup`, its unified `svc.Server IO`
 handlers, and a pluggable `SessionAuth` strategy. -/
 def _root_.PolyFunServer.Http.HttpApp.ofService {S : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
+    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [ServiceJoin.{0} G₁ G₂ S]
+    {pubRoutes : G₁} {sessRoutes : G₂}
     (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
     (handlers : svc.Server IO)
     (auth : SessionAuth svc.toVerifiedService) : PolyFunServer.Http.HttpApp where
   build := do
-    let pub := (httpServer svc.publicApi).apply (ApiGroup.toPFunctorHandler handlers.pub)
-    let sess ← auth.buildSession (ApiGroup.toServer handlers.session)
+    let pub := (httpServer svc.publicApi).apply
+      (ApiGroup.toPFunctorHandler (svc.pubServer handlers))
+    let sess ← auth.buildSession (ApiGroup.toServer (svc.sessServer handlers))
     pure (mountPublicAndSession svc.publicApi svc.sessionApi pub sess auth.bearer)
 
 end PolyFunServer.Auth

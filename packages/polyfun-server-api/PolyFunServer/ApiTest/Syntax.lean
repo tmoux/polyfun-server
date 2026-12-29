@@ -5,11 +5,11 @@ import PolyFunServer.Api
 # Tests for `routes`/`service` DSL, `PolicyMatcher`, `VerifiedApi`/`VerifiedService`, and `Derive`
 
 Exercises:
-1. `routes` for stateless, stateful `.borrow`, stateful transitions (`when`+`consumeOnOk?`,
-   `guard`+`consume`, `guard`+`spawnOnOk?`, `guard` borrow-only), two-index `(S_in -> S_out)`,
-   `refine` + `summary`, `mount` (`at`, `| borrow`, `| focus`), and `private routes`.
-2. `service` for dual-API and stateless `VerifiedService`, `.protocol`, `.publicVerified.roundtrip`,
-   `.describe`, named `ApiGroup.Server`, and trie dispatch.
+1. `routes` for stateless, stateful `.borrow`, stateful transitions (`when`+`consumeOnOk`,
+   `guard`+`consume`, `guard`+`spawnOnOk`, `guard` borrow-only), two-index `(S_in -> S_out)`,
+   `refine`, `summary`, `tag`, `rateCost`, `noRateLimit`, `mount` (`at`, `| borrow`, `| focus`),
+   nested `group` with inferred state, `Name.verified`, and `private routes`.
+2. `service` for dual-API, inline flat dual, stateless, and session-only `VerifiedServiceGroup`.
 3. `ApiGroup.Policies`, `PolicyMatcher.compile`, `PolicyMatcher.compilePair`, `lookup`, and
    instantiations of `lookup_some_implies` and `lookup_ofEntries_unique`.
 4. `deriving ApiGroup` with parameter literally named `v : Type` (`vId` collision test),
@@ -35,7 +35,7 @@ inductive SvcState where
   | locked (uid : String)
   /-- Closed terminal state. -/
   | closed
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema, StateGuards
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
 
 /-- Minimal error type for fallible endpoint tests. -/
 inductive SvcErr where
@@ -49,6 +49,9 @@ instance : ErrorStatus SvcErr where
 /-- Composite prism using `prism%` (partial match). -/
 abbrev authedUser : SvcState → Option String :=
   prism% | .active u | .locked u => u
+
+/-- Plain boolean predicate verifying `| when predFn` fallback works cleanly. -/
+def isAnonState : SvcState → Bool | .anon => true | _ => false
 
 /-- Exhaustive `when%` matching every constructor (must emit zero warnings). -/
 abbrev anyState : SvcState → Bool :=
@@ -68,13 +71,18 @@ abbrev stateTag : SvcState → Option String :=
 routes PubRoutes where
   /-- Liveness probe. -/
   health : GET "/health" => PlainText
+    | noRateLimit
   /-- Root route exercising `"/"`. -/
   root : GET "/" => PlainText
+    | tag "meta"
   /-- Multi-segment static path literal. -/
   keys : GET "/auth/public-keys" => String
+    | tag "auth"
+    | tag "public"
   /-- Echo endpoint with query and header extractors. -/
   echo : POST "echo" [Query "tag" (Option String), Body String] => Created String
     | summary "Echo payload"
+    | rateCost 5
 
 /-- Authenticated item routes operating directly on `uid : String`. -/
 routes ItemRoutes (String) where
@@ -90,18 +98,18 @@ routes ItemRoutes (String) where
 /-- Stateful auth and lifecycle routes exercising all transition modifiers. -/
 routes AuthRoutes (SvcState) where
   login : POST "login" [Body String] => Except SvcErr String
-    | when SvcState.anonPred
-    | consumeOnOk? fun _ u ↦ .active u
+    | when .anon
+    | consumeOnOk fun _ u ↦ .active u
   lock : POST "lock" => NoContent
-    | guard SvcState.activePreview
+    | when .active u => u
     | consume fun u _ ↦ .locked u
   child : POST "child" => Except SvcErr String
-    | guard SvcState.activePreview
-    | spawnOnOk? fun _ u ↦ .active u
+    | when .active u => u
+    | spawnOnOk fun _ u ↦ .active u
   whoami : GET "whoami" => String
-    | guard authedUser
+    | when .active u | .locked u => u
   logout : POST "logout" => NoContent
-    | guard authedUser
+    | when .active u | .locked u => u
     | consume fun _ _ ↦ .closed
 
 /-- Two-index sub-protocol handing off from `Nat` to `String`. -/
@@ -112,11 +120,32 @@ routes HandoffRoutes (Nat -> String) where
 /-- Mounted composite session routes with slash-delimited mount prefix. -/
 routes AppRoutes (SvcState) where
   mount auth at "/auth" => AuthRoutes
-  mount items at "/v1/items" | borrow SvcState.activePreview => ItemRoutes
+  mount items at "/v1/items" | borrow (prism% | .active u => u) => ItemRoutes
 
 /-- Borrow-only mounted session routes for `VerifiedServiceGroup.allBorrow`. -/
 routes BorrowOnlyRoutes (SvcState) where
-  mount items at "/items" | borrow SvcState.activePreview => ItemRoutes
+  mount items at "/items" | borrow (prism% | .active u => u) => ItemRoutes
+
+/-- Nested inline `group` with inferred child state type and `| when predFn`. -/
+routes NestedDslRoutes (SvcState) where
+  ping : POST "ping" => Except SvcErr NoContent
+    | when isAnonState
+    | consumeOnOk fun _ _ ↦ .closed
+  wild : POST "wild" => NoContent
+    | when _
+    | consume fun _ _ ↦ .closed
+  group notes at "/notes" | when .active u => u where
+    read : GET :id : Nat => String
+    group info at "/meta" where
+      ver : GET "v" => Nat
+  group multi at "/multi" | when .active _ | .closed => () where
+    len : GET => Nat
+  fork : POST "fork" => Except SvcErr String
+    | when .active u => u
+    | spawnOnOk fun u _ ↦ .active u
+  drop : POST "drop" => Except SvcErr NoContent
+    | when .active u => u
+    | consumeOnOk fun _ _ ↦ .closed
 
 /-- Focused unlawful sub-group test (transition-only inner route). -/
 routes LockOnly (SvcState) where
@@ -128,6 +157,9 @@ routes FocusedWrap (SvcState) where
 
 private routes SecretRoutes where
   ping : GET "ping" => PlainText
+
+example : VerifiedApi PUnit PUnit := PubRoutes.verified
+example : VerifiedApi SvcState SvcState := NestedDslRoutes.verified
 
 /-! ## `service` declarations (`VerifiedServiceGroup`) -/
 
@@ -143,6 +175,47 @@ service HealthService where
 /-- Session-only borrow-only verified service (omits `| public`). -/
 service BorrowOnlyService (SvcState, .anon) where
   | session := BorrowOnlyRoutes.routes
+
+/-- Stateless inline `service` with flat `Server` and `Policies`. -/
+service InlinePubService where
+  ping : GET "ping" => PlainText
+    | noRateLimit
+  info : GET "info" => String
+
+/-- Session-only inline `service` with flat `Server`. -/
+service InlineSessService (SvcState, .anon) where
+  enter : POST "enter" => NoContent
+    | when .anon
+    | consume fun _ _ ↦ .closed
+
+/-- Dual inline `service` with flat `Server` and `Policies`. -/
+service InlineDualService (SvcState, .anon) where
+  public where
+    status : GET "status" => PlainText
+      | noRateLimit
+  session where
+    whoami : GET "me" => String
+      | when .active u => u
+
+def inlinePubSrv : InlinePubService.Server IO :=
+  { ping := pure "ok", info := pure "v1" }
+
+def inlineSessSrv : InlineSessService.Server IO :=
+  { enter := pure () }
+
+def inlineDualSrv : InlineDualService.Server IO :=
+  { status := pure "up", whoami := fun u ↦ pure u }
+
+def inlineDualPol : InlineDualService.Policies Nat :=
+  { status := 0, whoami := 3 }
+
+example : AppService.Policies Nat := default
+example : InlineDualService.Policies Nat := default
+example : InlinePubService.Policies Nat := default
+example : InlineSessService.Policies Nat := default
+example : ApiGroup.Policies Nat PubRoutes.routes := default
+example := InlineDualService.pubServer inlineDualSrv
+example := InlineDualService.sessServer inlineDualSrv
 
 example : Protocol.{0, 0, 0} SvcState := AppService.protocol
 example : ∀ s r, BorrowOnlyService.protocol.usage s r = .borrow := BorrowOnlyService.allBorrow
@@ -371,13 +444,12 @@ example : catDupApi.WellFormedAt PUnit.unit = true := by
   api_wf
 
 /--
-error: `consumeOnOk` cannot be used with `| when`; use `consumeOnOk?` instead
+error: `consumeOnOkWith` / `spawnOnOkWith` requires a `| when` or `| guard` clause
 -/
 #guard_msgs in
-routes BadWhenConsume (SvcState) where
+routes BadConsumeOnOkWithNoGuard (SvcState) where
   login : POST "login" => Except SvcErr String
-    | when SvcState.anonPred
-    | consumeOnOk fun _ u ↦ .active u
+    | consumeOnOkWith fun _ _ ↦ .closed
 
 /--
 error: `| when` / `| guard` requires an endomorphic `routes Name (S)`
@@ -469,5 +541,40 @@ def spec : Spec :=
       shouldBe ((PolicyMatcher.ofEntries
         [((.get, [.capture "id"]), 100), ((.get, [.lit "fixed"]), 1)]).lookup
         (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 1)
+      let mm := AppService.metaRateMatcher (tagCosts := [("auth", some 7), ("meta", some 2)])
+      shouldBe (mm.lookup (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some none)
+      shouldBe (mm.lookup (⟨.get, [], [], [], (), none⟩ : HttpRequest Unit)) (some (some 2))
+      shouldBe (mm.lookup (⟨.get, ["auth", "public-keys"], [], [], (), none⟩ : HttpRequest Unit))
+        (some (some 7))
+      shouldBe (mm.lookup (⟨.post, ["echo"], [], [], (), none⟩ : HttpRequest Unit)) (some (some 5))
+      shouldBe InlineDualService.describe.length 2
+      shouldBe InlinePubService.describe.length 2
+      shouldBe InlineSessService.describe.length 1
+      shouldBe NestedDslRoutes.verified.describe.length 7
+      shouldBe (inlineDualPol.status, inlineDualPol.whoami) (0, 3)
+      let idm := InlineDualService.policyMatcher inlineDualPol
+      shouldBe (idm.lookup (⟨.get, ["status"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
+      shouldBe (idm.lookup (⟨.get, ["me"], [], [], (), none⟩ : HttpRequest Unit)) (some 3)
+
+/--
+error: `session` clause requires a stateful `service Name (S, init)` header
+-/
+#guard_msgs in
+service BadStatelessSession where
+  session where
+    x : GET "x" => String
+
+/--
+error: cannot mix direct routes with `public`/`session` clauses in `service`
+-/
+#guard_msgs in
+service BadMixedService where
+  public where
+    a : GET "a" => String
+  b : GET "b" => String
+
+private structure ParamNamedP (P : Type) [HasSchema P] [LawfulHasSchema P] : Type 1 where
+  getP : Endpoint := "p" :> Get P
+  deriving ApiGroup
 
 end PolyFunServer.ApiTest.Syntax

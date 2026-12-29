@@ -8,10 +8,6 @@ namespace BiscuitDocs
 open PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Auth
 open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
 
-/-- Preview matching any authenticated session state (`.active uid role`). -/
-abbrev activeCtxPreview : DocSessionState → Option (String × Role) :=
-  DocSessionState.activePreview
-
 /-- Preview matching any authenticated session state, extracting only `userId`. -/
 abbrev activeUserPreview : DocSessionState → Option String :=
   prism% | .active u _ => u
@@ -29,13 +25,13 @@ routes VerifierPublicRoutes where
 /-- Authentication and delegation endpoints mounted under `/auth`. -/
 routes AuthRoutes (DocSessionState) where
   login : POST "login" [Body LoginReq] => Except DocError LoginResp
-    | when DocSessionState.unauthPred
-    | consumeOnOk? fun _ r ↦ .active r.userId r.role
+    | when .unauth
+    | consumeOnOk fun _ r ↦ .active r.userId r.role
   delegate : POST "delegate" => DelegateResp
-    | guard activeCtxPreview
+    | when .active u r => (u, r)
     | spawn fun (uid, role) _ ↦ .active uid role
   logout : POST "logout" => NoContent
-    | guard activeCtxPreview
+    | when .active u r => (u, r)
     | consume fun _ _ ↦ .closed
 
 /-- Document CRUD endpoints over the authenticated `userId` (strictly `.borrow`). -/

@@ -42,13 +42,9 @@ theorem ApiSpec.flattenPolicies_length {S_in S_out P : Type} :
     simp [ApiSpec.flattenPolicies, ApiSpec.endpoints, flattenPolicies_length inner ps]
 
 /-- Build a constant `api.PolicyTable P` assigning `val` to every endpoint in `api`. -/
-def ApiSpec.constPolicies {S_in S_out P : Type} :
-    (api : ApiSpec S_in S_out) → P → api.PolicyTable P
-  | .empty, _ => PUnit.unit
-  | .ep _, val => val
-  | .alt l r, val => ⟨l.constPolicies val, r.constPolicies val⟩
-  | .prefixPath _ inner, val | .focusOptic _ _ _ inner, val | .focus _ _ inner, val =>
-    inner.constPolicies val
+def ApiSpec.constPolicies {S_in S_out P : Type}
+    (api : ApiSpec S_in S_out) (val : P) : api.PolicyTable P :=
+  api.constMapAlt val
 
 /-- Named per-endpoint policy record mirroring an `ApiGroup` structure. -/
 abbrev ApiGroup.Policies {G : Type 1} {S_in S_out : Type}
