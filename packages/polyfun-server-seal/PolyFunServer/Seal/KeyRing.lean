@@ -51,35 +51,7 @@ namespace GenericKeyRing
 variable {Kid : Type u} {SignKey : Type v} {VerifyKey : Type w}
 
 /-- Construct a single-key ring with no retired keys. -/
-def single (kid : Kid) (key : SignKey) : GenericKeyRing Kid SignKey VerifyKey :=
-  ⟨kid, key, []⟩
-
-/-- Project a signing key ring to its least-privilege verification-only view. -/
-def toVerifyRing [HasVerifyKey SignKey VerifyKey]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) : GenericKeyRing Kid VerifyKey VerifyKey :=
-  ⟨kr.activeKid, HasVerifyKey.verifyKey kr.activeKey, kr.retiredKeys⟩
-
-/-- Look up the verifying key for `kid`, checking `activeKid` first and then `retiredKeys`. -/
-def lookup [BEq Kid] [HasVerifyKey SignKey VerifyKey]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) (kid : Kid) : Option VerifyKey :=
-  if kid == kr.activeKid then some (HasVerifyKey.verifyKey kr.activeKey)
-  else (kr.retiredKeys.find? fun p ↦ p.1 == kid).map (·.2)
-
-/-- Check whether `kid` is already present as `activeKid` or in `retiredKeys`. -/
-def containsKid [BEq Kid] [HasVerifyKey SignKey VerifyKey]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) (kid : Kid) : Bool :=
-  (kr.lookup kid).isSome
-
-/-- Rotate to a new active `(newKid, newKey)`, demoting the old active verifying key into
-`retiredKeys`. Use `rotate?` to reject duplicate key IDs dynamically. -/
-def rotate [HasVerifyKey SignKey VerifyKey] (kr : GenericKeyRing Kid SignKey VerifyKey)
-    (newKid : Kid) (newKey : SignKey) : GenericKeyRing Kid SignKey VerifyKey :=
-  ⟨newKid, newKey, (kr.activeKid, HasVerifyKey.verifyKey kr.activeKey) :: kr.retiredKeys⟩
-
-/-- Rotate to a new active `(newKid, newKey)`, returning `none` if `newKid` already exists. -/
-def rotate? [BEq Kid] [HasVerifyKey SignKey VerifyKey] (kr : GenericKeyRing Kid SignKey VerifyKey)
-    (newKid : Kid) (newKey : SignKey) : Option (GenericKeyRing Kid SignKey VerifyKey) :=
-  if kr.containsKid newKid then none else some (kr.rotate newKid newKey)
+def single (kid : Kid) (key : SignKey) : GenericKeyRing Kid SignKey VerifyKey := ⟨kid, key, []⟩
 
 /-- Remove a retired key identifier from `retiredKeys`. -/
 def prune [BEq Kid] (kr : GenericKeyRing Kid SignKey VerifyKey) (kid : Kid) :
@@ -100,8 +72,7 @@ theorem listNodupB_eq_true_iff [BEq Kid] [LawfulBEq Kid] (xs : List Kid) :
     listNodupB xs = true ↔ xs.Nodup := by
   induction xs with
   | nil => simp [listNodupB]
-  | cons x xs ih =>
-    simp [listNodupB, ih, List.nodup_cons]
+  | cons x xs ih => simp [listNodupB, ih, List.nodup_cons]
 
 /-- Computable check for `DistinctKids`. -/
 def hasDistinctKids [BEq Kid] (kr : GenericKeyRing Kid SignKey VerifyKey) : Bool :=
@@ -109,14 +80,12 @@ def hasDistinctKids [BEq Kid] (kr : GenericKeyRing Kid SignKey VerifyKey) : Bool
 
 /-- `hasDistinctKids` holds iff `DistinctKids` holds. -/
 theorem hasDistinctKids_iff_distinctKids [BEq Kid] [LawfulBEq Kid]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) :
-    kr.hasDistinctKids = true ↔ kr.DistinctKids :=
+    (kr : GenericKeyRing Kid SignKey VerifyKey) : kr.hasDistinctKids = true ↔ kr.DistinctKids :=
   listNodupB_eq_true_iff _
 
 /-- Construct a key ring only when all key identifiers are pairwise distinct. -/
 def ofEntries? [BEq Kid] (activeKid : Kid) (activeKey : SignKey)
-    (retiredKeys : List (Kid × VerifyKey) := []) :
-    Option (GenericKeyRing Kid SignKey VerifyKey) :=
+    (retiredKeys : List (Kid × VerifyKey) := []) : Option (GenericKeyRing Kid SignKey VerifyKey) :=
   let kr : GenericKeyRing Kid SignKey VerifyKey := ⟨activeKid, activeKey, retiredKeys⟩
   if kr.hasDistinctKids then some kr else none
 
@@ -125,62 +94,86 @@ theorem distinctKids_of_ofEntries?_eq_some [BEq Kid] [LawfulBEq Kid]
     {activeKid : Kid} {activeKey : SignKey} {retiredKeys : List (Kid × VerifyKey)}
     {kr : GenericKeyRing Kid SignKey VerifyKey}
     (h : ofEntries? activeKid activeKey retiredKeys = some kr) : kr.DistinctKids := by
-  dsimp only [ofEntries?] at h
-  split at h
+  dsimp only [ofEntries?] at h; split at h
   · cases h; exact (hasDistinctKids_iff_distinctKids _).mp ‹_›
   · contradiction
 
+/-- A single-key ring always has distinct key IDs. -/
+theorem distinctKids_single (kid : Kid) (key : SignKey) :
+    (single (VerifyKey := VerifyKey) kid key).DistinctKids := by simp [DistinctKids, single]
+
+/-- Pruning a retired key ID preserves `DistinctKids`. -/
+theorem distinctKids_prune [BEq Kid] {kr : GenericKeyRing Kid SignKey VerifyKey} (kid : Kid)
+    (hd : kr.DistinctKids) : (kr.prune kid).DistinctKids := by
+  simp only [DistinctKids, prune, List.nodup_cons] at hd ⊢
+  have hsub : List.Sublist ((kr.retiredKeys.filter fun p ↦ p.1 != kid).map Prod.fst)
+      (kr.retiredKeys.map Prod.fst) := List.filter_sublist.map Prod.fst
+  exact ⟨fun hm ↦ hd.1 (hsub.subset hm), hd.2.sublist hsub⟩
+
+section WithVerifyKey
+
+variable [HasVerifyKey SignKey VerifyKey]
+
+/-- Project a signing key ring to its least-privilege verification-only view. -/
+def toVerifyRing (kr : GenericKeyRing Kid SignKey VerifyKey) :
+    GenericKeyRing Kid VerifyKey VerifyKey :=
+  ⟨kr.activeKid, HasVerifyKey.verifyKey kr.activeKey, kr.retiredKeys⟩
+
+/-- Rotate to a new active `(newKid, newKey)`, demoting the old active verifying key into
+`retiredKeys`. Use `rotate?` to reject duplicate key IDs dynamically. -/
+def rotate (kr : GenericKeyRing Kid SignKey VerifyKey) (newKid : Kid) (newKey : SignKey) :
+    GenericKeyRing Kid SignKey VerifyKey :=
+  ⟨newKid, newKey, (kr.activeKid, HasVerifyKey.verifyKey kr.activeKey) :: kr.retiredKeys⟩
+
+/-- Rotating to a fresh `newKid` preserves `DistinctKids`. -/
+theorem distinctKids_rotate {kr : GenericKeyRing Kid SignKey VerifyKey} {newKid : Kid}
+    (newKey : SignKey) (hd : kr.DistinctKids)
+    (hfresh : newKid ∉ kr.activeKid :: kr.retiredKeys.map Prod.fst) :
+    (kr.rotate newKid newKey).DistinctKids := by
+  simp only [DistinctKids, rotate, List.map_cons, List.nodup_cons] at hd ⊢
+  exact ⟨hfresh, hd⟩
+
+variable [BEq Kid]
+
+/-- Look up the verifying key for `kid`, checking `activeKid` first and then `retiredKeys`. -/
+def lookup (kr : GenericKeyRing Kid SignKey VerifyKey) (kid : Kid) : Option VerifyKey :=
+  if kid == kr.activeKid then some (HasVerifyKey.verifyKey kr.activeKey)
+  else (kr.retiredKeys.find? fun p ↦ p.1 == kid).map (·.2)
+
+/-- Check whether `kid` is already present as `activeKid` or in `retiredKeys`. -/
+def containsKid (kr : GenericKeyRing Kid SignKey VerifyKey) (kid : Kid) : Bool :=
+  (kr.lookup kid).isSome
+
+/-- Rotate to a new active `(newKid, newKey)`, returning `none` if `newKid` already exists. -/
+def rotate? (kr : GenericKeyRing Kid SignKey VerifyKey) (newKid : Kid) (newKey : SignKey) :
+    Option (GenericKeyRing Kid SignKey VerifyKey) :=
+  if kr.containsKid newKid then none else some (kr.rotate newKid newKey)
+
 /-- Projecting to the verification-only ring preserves every key lookup. -/
-@[simp] theorem lookup_toVerifyRing [BEq Kid] [HasVerifyKey SignKey VerifyKey]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) (kid : Kid) :
+@[simp] theorem lookup_toVerifyRing (kr : GenericKeyRing Kid SignKey VerifyKey) (kid : Kid) :
     kr.toVerifyRing.lookup kid = kr.lookup kid := rfl
 
 /-- Looking up `kr.activeKid` returns the verification form of `kr.activeKey`. -/
-@[simp] theorem lookup_active [BEq Kid] [ReflBEq Kid] [HasVerifyKey SignKey VerifyKey]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) :
-    kr.lookup kr.activeKid = some (HasVerifyKey.verifyKey kr.activeKey) := by
-  simp [lookup]
+@[simp] theorem lookup_active [ReflBEq Kid] (kr : GenericKeyRing Kid SignKey VerifyKey) :
+    kr.lookup kr.activeKid = some (HasVerifyKey.verifyKey kr.activeKey) := by simp [lookup]
 
 /-- Looking up `newKid` immediately after rotation returns the verification form of `newKey`. -/
-@[simp] theorem lookup_rotate_active [BEq Kid] [ReflBEq Kid] [HasVerifyKey SignKey VerifyKey]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) (newKid : Kid) (newKey : SignKey) :
+@[simp] theorem lookup_rotate_active [ReflBEq Kid] (kr : GenericKeyRing Kid SignKey VerifyKey)
+    (newKid : Kid) (newKey : SignKey) :
     (kr.rotate newKid newKey).lookup newKid = some (HasVerifyKey.verifyKey newKey) := by
   simp [rotate, lookup]
 
 /-- After rotating to a distinct `newKid`, any previously resolvable `oldKid` keeps its key. -/
-theorem lookup_rotate_old [BEq Kid] [LawfulBEq Kid] [HasVerifyKey SignKey VerifyKey]
-    (kr : GenericKeyRing Kid SignKey VerifyKey) {newKid oldKid : Kid} (newKey : SignKey)
-    (hne : oldKid ≠ newKid) :
+theorem lookup_rotate_old [LawfulBEq Kid] (kr : GenericKeyRing Kid SignKey VerifyKey)
+    {newKid oldKid : Kid} (newKey : SignKey) (hne : oldKid ≠ newKid) :
     (kr.rotate newKid newKey).lookup oldKid = kr.lookup oldKid := by
   have hbeq : (oldKid == newKid) = false := beq_eq_false_iff_ne.mpr hne
   simp only [rotate, lookup, hbeq, Bool.false_eq_true, ↓reduceIte, List.find?_cons]
   by_cases hold : oldKid = kr.activeKid
   · subst hold; simp
-  · have h1 : (kr.activeKid == oldKid) = false := beq_eq_false_iff_ne.mpr (Ne.symm hold)
-    have h2 : (oldKid == kr.activeKid) = false := beq_eq_false_iff_ne.mpr hold
-    simp [h1, h2]
+  · simp [beq_eq_false_iff_ne.mpr (Ne.symm hold), beq_eq_false_iff_ne.mpr hold]
 
-/-- A single-key ring always has distinct key IDs. -/
-theorem distinctKids_single (kid : Kid) (key : SignKey) :
-    (single (VerifyKey := VerifyKey) kid key).DistinctKids := by
-  simp [DistinctKids, single]
-
-/-- Rotating to a fresh `newKid` preserves `DistinctKids`. -/
-theorem distinctKids_rotate [HasVerifyKey SignKey VerifyKey]
-    {kr : GenericKeyRing Kid SignKey VerifyKey} {newKid : Kid} (newKey : SignKey)
-    (hd : kr.DistinctKids) (hfresh : newKid ∉ kr.activeKid :: kr.retiredKeys.map Prod.fst) :
-    (kr.rotate newKid newKey).DistinctKids := by
-  simp only [DistinctKids, rotate, List.map_cons, List.nodup_cons] at hd ⊢
-  exact ⟨hfresh, hd⟩
-
-/-- Pruning a retired key ID preserves `DistinctKids`. -/
-theorem distinctKids_prune [BEq Kid]
-    {kr : GenericKeyRing Kid SignKey VerifyKey} (kid : Kid) (hd : kr.DistinctKids) :
-    (kr.prune kid).DistinctKids := by
-  simp only [DistinctKids, prune, List.nodup_cons] at hd ⊢
-  have hsub : List.Sublist ((kr.retiredKeys.filter fun p ↦ p.1 != kid).map Prod.fst)
-      (kr.retiredKeys.map Prod.fst) := List.filter_sublist.map Prod.fst
-  exact ⟨fun hm ↦ hd.1 (hsub.subset hm), hd.2.sublist hsub⟩
+end WithVerifyKey
 
 end GenericKeyRing
 
@@ -192,41 +185,10 @@ namespace KeyRing
 /-- Construct a single-key ring with no retired keys. -/
 abbrev single (kid : String) (key : ByteArray) : KeyRing := GenericKeyRing.single kid key
 
-/-- Look up the key bytes for `kid`, checking `activeKid` first and then `retiredKeys`. -/
-abbrev lookup (kr : KeyRing) (kid : String) : Option ByteArray := GenericKeyRing.lookup kr kid
-
-/-- Check whether `kid` is already present as `activeKid` or in `retiredKeys`. -/
-abbrev containsKid (kr : KeyRing) (kid : String) : Bool := GenericKeyRing.containsKid kr kid
-
-/-- Rotate to a new active `(newKid, newKey)`, demoting the previous active key into retired. -/
-abbrev rotate (kr : KeyRing) (newKid : String) (newKey : ByteArray) : KeyRing :=
-  GenericKeyRing.rotate kr newKid newKey
-
-/-- Rotate to a new active `(newKid, newKey)`, returning `none` if `newKid` already exists. -/
-abbrev rotate? (kr : KeyRing) (newKid : String) (newKey : ByteArray) : Option KeyRing :=
-  GenericKeyRing.rotate? kr newKid newKey
-
-/-- Remove a retired key identifier from `retiredKeys`. -/
-abbrev prune (kr : KeyRing) (kid : String) : KeyRing := GenericKeyRing.prune kr kid
-
 /-- Construct a symmetric `KeyRing` rejecting duplicate key identifiers. -/
 abbrev ofEntries? (activeKid : String) (activeKey : ByteArray)
     (retiredKeys : List (String × ByteArray) := []) : Option KeyRing :=
   GenericKeyRing.ofEntries? activeKid activeKey retiredKeys
-
-/-- Looking up `kr.activeKid` returns `some kr.activeKey`. -/
-theorem lookup_active (kr : KeyRing) : kr.lookup kr.activeKid = some kr.activeKey :=
-  GenericKeyRing.lookup_active kr
-
-/-- Looking up `newKid` immediately after rotation returns `some newKey`. -/
-theorem lookup_rotate_active (kr : KeyRing) (newKid : String) (newKey : ByteArray) :
-    (kr.rotate newKid newKey).lookup newKid = some newKey :=
-  GenericKeyRing.lookup_rotate_active kr newKid newKey
-
-/-- Rotating to a distinct `newKid` preserves lookup of any `oldKid ≠ newKid`. -/
-theorem lookup_rotate_old (kr : KeyRing) {newKid oldKid : String} (newKey : ByteArray)
-    (hne : oldKid ≠ newKid) : (kr.rotate newKid newKey).lookup oldKid = kr.lookup oldKid :=
-  GenericKeyRing.lookup_rotate_old kr newKey hne
 
 end KeyRing
 
@@ -308,47 +270,38 @@ def toText (t : KeyedToken) : String :=
     base64UrlEncode t.payload ++ "." ++
     base64UrlEncode t.tag
 
+/-- Parse a dot-separated `KeyedToken`, optionally enforcing raw token and `kid` bounds before
+binary `kid` decoding or MAC verification. -/
+def ofTextWith (bounds? : Option (Nat × Nat)) (s : String) :
+    Except DecodeError KeyedToken := do
+  if let some (_, maxTokenBytes) := bounds? then
+    if s.utf8ByteSize > maxTokenBytes then
+      throw (.parseError "keyed token" "token exceeds maximum size")
+  let (kidEnc, '.' :: rest) := s.toList.span (· ≠ '.')
+    | throw (.parseError "keyed token" "malformed keyed token")
+  let (payloadEnc, '.' :: tagEnc) := rest.span (· ≠ '.')
+    | throw (.parseError "keyed token" "malformed keyed token")
+  if '.' ∈ tagEnc then throw (.parseError "keyed token" "malformed keyed token")
+  let kid ← match bounds? with
+    | none => decodeKid (← base64UrlDecode (String.ofList kidEnc))
+    | some (maxKidBytes, _) =>
+      if kidEnc.length > ((maxKidBytes + 2) / 3) * 4 then
+        throw (.parseError "keyed token" "oversized keyed token kid")
+      decodeKidBounded (← base64UrlDecode (String.ofList kidEnc)) maxKidBytes
+  pure ⟨kid, ← base64UrlDecode (String.ofList payloadEnc),
+    ← base64UrlDecode (String.ofList tagEnc)⟩
+
 /-- Parse the compact dot-separated text form of a `KeyedToken`, rejecting extra `.` chars. -/
-def ofText (s : String) : Except DecodeError KeyedToken :=
-  match s.toList.span (· ≠ '.') with
-  | (kidEnc, '.' :: rest) =>
-    match rest.span (· ≠ '.') with
-    | (payloadEnc, '.' :: tagEnc) =>
-      if '.' ∈ tagEnc then throw (.parseError "keyed token" s)
-      else do
-        let kidBytes ← base64UrlDecode (String.ofList kidEnc)
-        let kid ← decodeKid kidBytes
-        let payload ← base64UrlDecode (String.ofList payloadEnc)
-        let tag ← base64UrlDecode (String.ofList tagEnc)
-        pure ⟨kid, payload, tag⟩
-    | _ => throw (.parseError "keyed token" s)
-  | _ => throw (.parseError "keyed token" s)
+def ofText (s : String) : Except DecodeError KeyedToken := ofTextWith none s
 
 /-- Parse a `KeyedToken` from untrusted text enforcing raw token length and `kid` bounds before
 invoking binary `kid` decoding or MAC verification. -/
 def ofTextBounded (s : String) (maxKidBytes : Nat := defaultMaxKidBytes)
     (maxTokenBytes : Nat := defaultMaxTokenBytes) : Except DecodeError KeyedToken :=
-  if s.utf8ByteSize > maxTokenBytes then
-    throw (.parseError "keyed token" "token exceeds maximum size")
-  else
-    match s.toList.span (· ≠ '.') with
-    | (kidEnc, '.' :: rest) =>
-      match rest.span (· ≠ '.') with
-      | (payloadEnc, '.' :: tagEnc) =>
-        if '.' ∈ tagEnc || kidEnc.length > ((maxKidBytes + 2) / 3) * 4 then
-          throw (.parseError "keyed token" "malformed or oversized keyed token")
-        else do
-          let kidBytes ← base64UrlDecode (String.ofList kidEnc)
-          let kid ← decodeKidBounded kidBytes maxKidBytes
-          let payload ← base64UrlDecode (String.ofList payloadEnc)
-          let tag ← base64UrlDecode (String.ofList tagEnc)
-          pure ⟨kid, payload, tag⟩
-      | _ => throw (.parseError "keyed token" "malformed keyed token")
-    | _ => throw (.parseError "keyed token" "malformed keyed token")
+  ofTextWith (some (maxKidBytes, maxTokenBytes)) s
 
 /-- Kernel-verified round-trip soundness for `KeyedToken.ofText ∘ KeyedToken.toText`. -/
-@[simp] theorem ofText_toText (t : KeyedToken) :
-    ofText t.toText = .ok t := by
+@[simp] theorem ofText_toText (t : KeyedToken) : ofText t.toText = .ok t := by
   have hlist : t.toText.toList =
       base64UrlEncodeBytes (encodeKid t.kid).data.toList ++
         '.' :: (base64UrlEncodeBytes t.payload.data.toList ++
@@ -365,7 +318,8 @@ def ofTextBounded (s : String) (maxKidBytes : Nat := defaultMaxKidBytes)
   have hdec (bs : ByteArray) :
       base64UrlDecode (String.ofList (base64UrlEncodeBytes bs.data.toList)) = .ok bs :=
     base64UrlDecode_base64UrlEncode bs
-  simp [ofText, hlist, hspan1, hspan2, hnoDot, hdec, bind, Except.bind, pure, Except.pure]
+  simp [ofText, ofTextWith, hlist, hspan1, hspan2, hnoDot, hdec,
+    bind, Except.bind, pure, Except.pure]
 
 end KeyedToken
 
@@ -403,12 +357,9 @@ def ofMacKeyRing (B : MacBackend) (kr : KeyRing) (codec : ByteCodec C E) :
       | some k => (true, k)
       | none => (false, kr.activeKey)
     let tagOk := B.eqTag t.tag (B.mac key macInput)
-    if tagOk && found then
-      (codec.decode t.payload).mapError .badPayload
-    else
-      .error .badTag
+    if tagOk && found then (codec.decode t.payload).mapError .badPayload else .error .badTag
 
-instance (B : MacBackend) [B.Lawful] (kr : KeyRing) (codec : ByteCodec C E) [codec.Lawful] :
+instance (B : MacBackend) (kr : KeyRing) (codec : ByteCodec C E) [B.Lawful] [codec.Lawful] :
     (ofMacKeyRing B kr codec).Lawful where
   verify_mint c _ := by
     simp [ofMacKeyRing, MacBackend.Lawful.eqTag_eq_true, Except.mapError, HasVerifyKey.verifyKey]
@@ -435,16 +386,14 @@ theorem ofMacKeyRing_rotate_verifies_old (B : MacBackend) [B.Lawful] (kr : KeyRi
     (ofMacKeyRing B (kr.rotate newKid newKey) codec).verify
       ((ofMacKeyRing B kr codec).mint c ()) = .ok c := by
   have hlook : (kr.rotate newKid newKey).lookup kr.activeKid = some kr.activeKey := by
-    rw [kr.lookup_rotate_old newKey hne, kr.lookup_active]
+    rw [kr.lookup_rotate_old newKey hne, kr.lookup_active]; rfl
   simp [ofMacKeyRing, MacBackend.Lawful.eqTag_eq_true, hlook, Except.mapError]
 
 /-- Pure-Lean key-ring HMAC-SHA256 sealer authenticating `(kid, payload)` together. -/
-def hmacKeyRing (kr : KeyRing) (codec : ByteCodec C E) :
-    Sealer C KeyedToken Unit (SealError E) :=
+def hmacKeyRing (kr : KeyRing) (codec : ByteCodec C E) : Sealer C KeyedToken Unit (SealError E) :=
   ofMacKeyRing .pureHmacSha256 kr codec
 
-instance (kr : KeyRing) (codec : ByteCodec C E) [codec.Lawful] :
-    (hmacKeyRing kr codec).Lawful :=
+instance (kr : KeyRing) (codec : ByteCodec C E) [codec.Lawful] : (hmacKeyRing kr codec).Lawful :=
   inferInstanceAs (ofMacKeyRing .pureHmacSha256 kr codec).Lawful
 
 /-- Exact acceptance characterization for `Sealer.hmacKeyRing`. -/

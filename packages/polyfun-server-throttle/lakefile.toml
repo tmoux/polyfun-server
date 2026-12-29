@@ -27,6 +27,10 @@ name = "polyfun-server-api"
 path = "../polyfun-server-api"
 
 [[require]]
+name = "polyfun-server-http"
+path = "../polyfun-server-http"
+
+[[require]]
 name = "LSpec"
 git = "https://github.com/argumentcomputer/LSpec"
 rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"

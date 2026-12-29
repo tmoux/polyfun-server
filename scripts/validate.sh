@@ -172,7 +172,7 @@ declare -A root_map=(
   [polyfun-server-core]="PolyFunServer.Core"
   [polyfun-server-seal]="PolyFunServer.Seal"
   [polyfun-server-api]="PolyFunServer.Api PolyFunServer.Api.Introspect"
-  [polyfun-server-http]="PolyFunServer.Http"
+  [polyfun-server-http]="PolyFunServer.Http PolyFunServer.Http.OpenApi"
   [polyfun-server-auth]="PolyFunServer.Auth PolyFunServer.Auth.Http"
   [polyfun-server-throttle]="PolyFunServer.Throttle PolyFunServer.Throttle.Http"
 )

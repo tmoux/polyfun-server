@@ -17,12 +17,7 @@ open Cli PolyFunServer.Api PolyFunServer.Http PolyFunServer.Biscuit BiscuitDocs
 
 private def optFlag? {α : Type} [ParseableType α] (p : Parsed) (name : String) :
     Except String (Option α) :=
-  match p.flag? name with
-  | none => .ok none
-  | some f =>
-    match f.as? α with
-    | some v => .ok (some v)
-    | none => .error s!"invalid value for --{name}"
+  (p.flag? name).mapM fun f ↦ (f.as? α).elim (.error s!"invalid value for --{name}") .ok
 
 private def flagOr {α : Type} [ParseableType α] (p : Parsed) (name : String) (dflt : α) :
     Except String α :=
@@ -97,6 +92,13 @@ private def warnIfNonLoopback (host : String) : IO Unit := do
   if host != "127.0.0.1" && host != "localhost" && host != "::1" then
     IO.eprintln s!"WARNING: binding plaintext HTTP to non-loopback host '{host}'; use TLS."
 
+private def toCommonConfig (opts : ServerOpts) : CommonServerConfig :=
+  { http := { host := opts.ip, port := opts.port }
+    dbPath := opts.dbPath
+    tokenTtlSeconds := opts.tokenTtlSeconds
+    rateLimitPerWindow := opts.rateLimitPerWindow
+    rateLimitWindowMs := opts.rateLimitWindowMs }
+
 private def runVerifierMode (opts : ServerOpts) : IO UInt32 := do
   let envKey? ← IO.getEnv "DOCSHARE_SECRET_KEY"
   if opts.secretKeySpec?.isSome || envKey?.isSome || opts.ephemeralKey then
@@ -115,12 +117,7 @@ private def runVerifierMode (opts : ServerOpts) : IO UInt32 := do
   IO.println s!"Starting BiscuitDocs VERIFIER-ONLY server on http://{opts.host}:{opts.port}"
   IO.println s!"Active public key: {formatPublicKeySpec actKid actPk}"
   IO.println DocsVerifierService.sessionApi.formatRouteTable
-  serveDocsVerifier
-    { http := { host := opts.ip, port := opts.port }
-      dbPath := opts.dbPath, publicKeyRing := pkRing
-      tokenTtlSeconds := opts.tokenTtlSeconds
-      rateLimitPerWindow := opts.rateLimitPerWindow
-      rateLimitWindowMs := opts.rateLimitWindowMs }
+  serveDocsVerifier { toCommonConfig opts with publicKeyRing := pkRing }
   return 0
 
 private def runIssuerMode (opts : ServerOpts) : IO UInt32 := do
@@ -151,12 +148,7 @@ private def runIssuerMode (opts : ServerOpts) : IO UInt32 := do
   IO.println DocShareService.publicApi.formatRouteTable
   IO.println "=== Authenticated Workspace API ==="
   IO.println DocShareService.sessionApi.formatRouteTable
-  serveDocShare
-    { http := { host := opts.ip, port := opts.port }
-      dbPath := opts.dbPath, keyRing := keyRing
-      tokenTtlSeconds := opts.tokenTtlSeconds
-      rateLimitPerWindow := opts.rateLimitPerWindow
-      rateLimitWindowMs := opts.rateLimitWindowMs }
+  serveDocShare { toCommonConfig opts with keyRing := keyRing }
   return 0
 
 private def runDocShareServer (p : Parsed) : IO UInt32 := do

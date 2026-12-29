@@ -243,7 +243,9 @@ where
 
 /-! ## Proof helpers for percent-encoded delimiters -/
 
-private theorem char_not_mem_percentEncode (c : Char)
+/-- Any non-unreserved ASCII character other than `'%'` and uppercase hex digits never occurs in
+`percentEncode s`. -/
+theorem char_not_mem_percentEncode (c : Char)
     (h : decide (c.toNat < 128) && decide (c ≠ '%') &&
       !(c.isDigit || ('A' ≤ c && c ≤ 'F')) && !isUnreserved (UInt8.ofNat c.toNat)) (s : String) :
     c ∉ (percentEncode s).toList := by
@@ -261,52 +263,14 @@ private theorem char_not_mem_percentEncode (c : Char)
   simpa [percentEncode] using
     char_not_mem_percentEncodeBytes c h.1.1.2 h.1.2 hnotUnres s.toUTF8.data.toList
 
-/-- `'='` never occurs in `percentEncode s`. -/
-theorem eq_not_mem_percentEncode (s : String) : '=' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode '=' (by decide) s
-
-/-- `';'` never occurs in `percentEncode s`. -/
-theorem semi_not_mem_percentEncode (s : String) : ';' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode ';' (by decide) s
-
-/-- `'&'` never occurs in `percentEncode s`. -/
-theorem amp_not_mem_percentEncode (s : String) : '&' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode '&' (by decide) s
-
-/-- `'+'` never occurs in `percentEncode s`. -/
-theorem plus_not_mem_percentEncode (s : String) : '+' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode '+' (by decide) s
-
-/-- `' '` never occurs in `percentEncode s`. -/
-theorem space_not_mem_percentEncode (s : String) : ' ' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode ' ' (by decide) s
-
-/-- `'\t'` never occurs in `percentEncode s`. -/
-theorem tab_not_mem_percentEncode (s : String) : '\t' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode '\t' (by decide) s
-
-/-- `'\r'` never occurs in `percentEncode s`. -/
-theorem cr_not_mem_percentEncode (s : String) : '\r' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode '\r' (by decide) s
-
-/-- `'\n'` never occurs in `percentEncode s`. -/
-theorem lf_not_mem_percentEncode (s : String) : '\n' ∉ (percentEncode s).toList :=
-  char_not_mem_percentEncode '\n' (by decide) s
-
 /-! ## `Cookie` header parsing and lookup soundness -/
 
 private theorem trimAsciiWs_eq_self (s : String)
     (h : ∀ c ∈ s.toList, isAsciiWs c = false) : trimAsciiWs s = s := by
-  unfold trimAsciiWs
-  have h1 : s.toList.dropWhile isAsciiWs = s.toList := by
-    cases hl : s.toList with
-    | nil => rfl
-    | cons c cs => simp [List.dropWhile, h c (by simp [hl])]
-  have h2 : s.toList.reverse.dropWhile isAsciiWs = s.toList.reverse := by
-    cases hr : s.toList.reverse with
-    | nil => rfl
-    | cons c cs => simp [List.dropWhile, h c (List.mem_reverse.mp (by simp [hr]))]
-  simp [h1, h2]
+  have hd : ∀ xs : List Char, (∀ c ∈ xs, isAsciiWs c = false) → xs.dropWhile isAsciiWs = xs
+    | [], _ => rfl
+    | c :: _, hx => by simp [List.dropWhile, hx c List.mem_cons_self]
+  simp [trimAsciiWs, hd _ h, hd _ fun c hc ↦ h c (List.mem_reverse.mp hc)]
 
 private theorem no_ws_percentEncode (s : String) :
     ∀ c ∈ (percentEncode s).toList, isAsciiWs c = false := by
@@ -314,10 +278,10 @@ private theorem no_ws_percentEncode (s : String) :
   have hws : isAsciiWs c = true := Bool.eq_true_of_not_eq_false h
   simp only [isAsciiWs, Bool.or_eq_true, beq_iff_eq] at hws
   rcases hws with ((rfl | rfl) | rfl) | rfl
-  · exact space_not_mem_percentEncode s hc
-  · exact tab_not_mem_percentEncode s hc
-  · exact cr_not_mem_percentEncode s hc
-  · exact lf_not_mem_percentEncode s hc
+  · exact char_not_mem_percentEncode ' ' (by decide) s hc
+  · exact char_not_mem_percentEncode '\t' (by decide) s hc
+  · exact char_not_mem_percentEncode '\r' (by decide) s hc
+  · exact char_not_mem_percentEncode '\n' (by decide) s hc
 
 private theorem validCookieName_props {name : String} (h : validCookieName name = true) :
     ∀ c ∈ name.toList, c ≠ '=' ∧ c ≠ ';' ∧ c ≠ ' ' ∧ c ≠ '\t' ∧ c ≠ '\r' ∧ c ≠ '\n' := by
@@ -338,7 +302,7 @@ private theorem no_semi_in_cookie_line {name val : String} (hn : validCookieName
     ';' ∉ (name ++ "=" ++ percentEncode val).toList := by
   simp only [String.toList_append, List.mem_append, not_or]
   exact ⟨⟨fun hm ↦ (validCookieName_props hn ';' hm).2.1 rfl, by decide⟩,
-    semi_not_mem_percentEncode val⟩
+    char_not_mem_percentEncode ';' (by decide) val⟩
 
 private theorem parseCookiePair?_cookie_line {name val : String}
     (hn : validCookieName name = true) :

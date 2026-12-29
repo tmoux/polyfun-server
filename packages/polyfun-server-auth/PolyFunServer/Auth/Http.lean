@@ -13,8 +13,8 @@ Umbrella module re-exporting:
   `ApiSpec.toProtocol_allBorrow`, re-exported `TokenTextCodec`, and auth-scheme header helpers.
 * `PolyFunServer.Auth.Http.Bearer`: `BearerConfig`, `AuthErrorTag`, `bearerServerMiddleware`,
   `bearerClientMiddleware`, and `401`/`403`/`404`/`405`/`400` round-trip theorems.
-* `PolyFunServer.Auth.Http.Client`: unified `SessionHandle`, `SessionT`, curried
-  `Transition`-driven `ApiGroup.SessionClient`, flat public clients, and `ServiceClient`.
-* `PolyFunServer.Auth.Http.Mount`: trie-backed `mountMiddleware`, `mountPublicAndSession`, and
-  `ApiSpec.DisjointWith` soundness theorems.
+* `PolyFunServer.Auth.Http.Client`: `SessionHandle`, `Endpoint.callHandleRecover`, flat
+  `RespFamily`-driven `ServiceClient`, and `VerifiedServiceGroup.{client,testClient}`.
+* `PolyFunServer.Auth.Http.Mount`: `mountMiddleware`, `mountPublicAndSession`,
+  `ApiSpec.DisjointWith`, `ServiceRuntimeConfig`, `SessionAuth`, and `HttpApp.ofService`.
 -/

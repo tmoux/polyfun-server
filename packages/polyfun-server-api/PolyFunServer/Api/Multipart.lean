@@ -98,6 +98,14 @@ where
       go cs false false [] (String.ofList cur.reverse :: acc)
     | c :: cs, inQ, esc, cur, acc => go cs inQ esc (c :: cur) acc
 
+/-- Parse a quoted parameter value from a header parameter segment (`key=value`). -/
+def parseQuotedParam? (seg key : String) : Option String :=
+  match splitFirstChar '=' (trimAsciiWs seg).toList with
+  | none => none
+  | some (k, v) =>
+    if asciiToLower (trimAsciiWs (String.ofList k)) != key then none
+    else unquoteHttpString? (trimAsciiWs (String.ofList v))
+
 /-- Extract the `boundary` parameter from a `multipart/form-data` `Content-Type` header using
 quote-aware `;` splitting. -/
 def extractMultipartBoundary (contentType : String) : Option String :=
@@ -107,13 +115,7 @@ def extractMultipartBoundary (contentType : String) : Option String :=
     if asciiToLower (trimAsciiWs essence) != "multipart/form-data" then none
     else
       params.findSome? fun seg ↦
-        match splitFirstChar '=' (trimAsciiWs seg).toList with
-        | none => none
-        | some (k, v) =>
-          if asciiToLower (trimAsciiWs (String.ofList k)) != "boundary" then none
-          else
-            (unquoteHttpString? (trimAsciiWs (String.ofList v))).filter
-              fun u ↦ !u.isEmpty && u.length ≤ 70
+        (parseQuotedParam? seg "boundary").filter fun u ↦ !u.isEmpty && u.length ≤ 70
 
 /-- Compare `needle` against the slice of `haystack` starting at `start` without allocating. -/
 def bytesEqualAt (haystack needle : ByteArray) (start : Nat) : Bool :=
@@ -230,14 +232,6 @@ def encodeMultipart (form : MultipartForm) : String × ByteArray :=
       | none => disp
     acc ++ delim ++ crlf ++ hdr.toUTF8 ++ sep ++ p.body ++ crlf
   (ct, body ++ delim ++ "--\r\n".toUTF8)
-
-/-- Parse a quoted parameter value from a `Content-Disposition` parameter segment. -/
-def parseQuotedParam? (seg key : String) : Option String :=
-  match splitFirstChar '=' (trimAsciiWs seg).toList with
-  | none => none
-  | some (k, v) =>
-    if asciiToLower (trimAsciiWs (String.ofList k)) != key then none
-    else unquoteHttpString? (trimAsciiWs (String.ofList v))
 
 /-- Parse a single raw multipart section (`headers\r\n\r\nbody`). Unquotes `Content-Disposition`
 `name` and `filename` values using `unquoteHttpString?` (preserving literal `%` sequences). -/

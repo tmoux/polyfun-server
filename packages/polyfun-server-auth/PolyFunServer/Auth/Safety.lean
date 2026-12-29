@@ -285,6 +285,26 @@ private abbrev AppStepOk (oracle : IdealOracle P Id Time Tok TokErr)
     else
       res.2 = g2
 
+private theorem idealBackend_opApp (oracle : IdealOracle P Id Time Tok TokErr)
+    (ctx : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) (g : Ghost P Id Time) :
+    (idealBackend oracle (opApp ctx s r)).run g =
+      let resp := oracle.app g ctx s r
+      (resp, { g with edges := ⟨ctx, s, r, resp⟩ :: g.edges }) := rfl
+
+private theorem idealBackend_opNow (oracle : IdealOracle P Id Time Tok TokErr)
+    (g : Ghost P Id Time) :
+    (idealBackend oracle (opNow (P := P))).run g = (oracle.clock g, g) := rfl
+
+private theorem idealBackend_opVerify (oracle : IdealOracle P Id Time Tok TokErr)
+    (tok : Tok) (g : Ghost P Id Time) :
+    (idealBackend oracle (opVerify (P := P) tok)).run g = (oracle.verify g tok, g) := rfl
+
+private theorem idealBackend_opIssue (oracle : IdealOracle P Id Time Tok TokErr)
+    (s : S) (exp : Option Time) (g : Ghost P Id Time) :
+    (idealBackend oracle (opIssue (P := P) s exp)).run g =
+      let c : TokenClaims S Id Time := ⟨s, oracle.pickId g s exp, exp⟩
+      (oracle.formatTok g c, { g with minted := c :: g.minted }) := rfl
+
 private theorem runAppIdeal_spec (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr)
     (oracle : IdealOracle P Id Time Tok TokErr) (now : Time)
@@ -292,17 +312,15 @@ private theorem runAppIdeal_spec (cfg : AuthConfig S Time)
     AppStepOk oracle g1 claims s r
       (((runApp cfg codec now claims s r).liftM (idealBackend oracle)).run g1) := by
   unfold AppStepOk runApp
-  rw [freeM_liftM_liftBind, StateT.run_bind]
-  dsimp only [idealBackend, opApp, Handler.sum, bind, Bind.bind, StateT.mk]
-  split
-  · rw [freeM_liftM_liftBind, StateT.run_bind]
+  rw [freeM_liftM_liftBind, StateT.run_bind, idealBackend_opApp]
+  dsimp only [bind, Bind.bind]; split
+  · rw [freeM_liftM_liftBind, StateT.run_bind, idealBackend_opIssue]
     exact ⟨rfl, ⟨_, rfl, rfl⟩⟩
   · exact ⟨rfl, rfl⟩
 
 private theorem checkNullifierOpIdeal_spec (oracle : IdealOracle P Id Time Tok TokErr)
     (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s) (g : Ghost P Id Time)
-    (c : TokenClaims S Id Time) (hc : claims = some c)
-    (op : NullifierOp Id Time)
+    (c : TokenClaims S Id Time) (hc : claims = some c) (op : NullifierOp Id Time)
     (hop : op = .check c.id ∧ (P.usage s r).consumesToken = false ∨
            op = .burn c.id c.exp ∧ (P.usage s r).consumesToken = true)
     (k : FreeM (ServerInner P Id Time Tok TokErr)
@@ -316,19 +334,11 @@ private theorem checkNullifierOpIdeal_spec (oracle : IdealOracle P Id Time Tok T
       (c.id ∉ g.spent ∧ AppStepOk oracle (burnGhost g claims s r) claims s r res) := by
   subst hc; rw [freeM_liftM_liftBind, StateT.run_bind]
   rcases hop with ⟨rfl, hcon⟩ | ⟨rfl, hcon⟩ <;>
-    by_cases hmem : c.id ∈ g.spent
-  · refine Or.inl ?_
-    simp only [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
-      StateT.mk, StateT.run, hmem, ↓reduceIte, hAdd_B, hAdd_A, FreeM.pure_eq_pure]
-    exact ⟨rfl, rfl⟩
-  · exact Or.inr ⟨hmem, by simpa [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
-      StateT.mk, StateT.run, hmem, burnGhost, hcon] using hk⟩
-  · refine Or.inl ?_
-    simp only [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
-      StateT.mk, StateT.run, hmem, ↓reduceIte, hAdd_B, hAdd_A, FreeM.pure_eq_pure]
-    exact ⟨rfl, rfl⟩
-  · exact Or.inr ⟨hmem, by simpa [idealBackend, opNullifier, Handler.sum, bind, Bind.bind,
-      StateT.mk, StateT.run, hmem, burnGhost, hcon] using hk⟩
+    (by_cases hmem : c.id ∈ g.spent <;>
+      [exact .inl (by simp only [idealBackend, opNullifier, Handler.sum, hmem, bind, Bind.bind,
+          StateT.run_mk, ↓reduceIte]; exact ⟨rfl, rfl⟩);
+       exact .inr ⟨hmem, by simpa [idealBackend, opNullifier, Handler.sum, hmem, burnGhost, hcon,
+          bind, Bind.bind, StateT.mk, StateT.run] using hk⟩])
 
 private theorem checkNullifierIdeal_spec (cfg : AuthConfig S Time)
     (oracle : IdealOracle P Id Time Tok TokErr)
@@ -344,26 +354,25 @@ private theorem checkNullifierIdeal_spec (cfg : AuthConfig S Time)
           c.id ∉ g.spent) ∧
         AppStepOk oracle (burnGhost g claims s r) claims s r res) := by
   unfold checkNullifier nullifierOp?
-  cases hcon : (P.usage s r).consumesToken with
-  | false =>
-    cases claims with
-    | none => exact Or.inr ⟨(fun _ h _ ↦ nomatch h), by simpa [burnGhost, hcon] using hk⟩
-    | some c =>
+  cases claims with
+  | none =>
+    cases hcon : (P.usage s r).consumesToken <;>
+      exact .inr ⟨(fun _ h _ ↦ nomatch h), by simpa [burnGhost, hcon] using hk⟩
+  | some c =>
+    cases hcon : (P.usage s r).consumesToken with
+    | false =>
       cases hchk : cfg.checkRevocationOnBorrow with
       | false =>
-        exact Or.inr ⟨fun _ _ h ↦ by cases h <;> simp_all, by simpa [burnGhost, hcon] using hk⟩
+        exact .inr ⟨fun _ _ h ↦ by cases h <;> simp_all, by simpa [burnGhost, hcon] using hk⟩
       | true =>
         simp only [↓reduceIte]
         exact (checkNullifierOpIdeal_spec oracle (some c) s r g c rfl (.check c.id)
-          (Or.inl ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
-            ⟨fun c' hc' _ ↦ by cases hc'; exact hn, ha⟩
-  | true =>
-    cases claims with
-    | none => exact Or.inr ⟨(fun _ h _ ↦ nomatch h), by simpa [burnGhost, hcon] using hk⟩
-    | some c =>
+          (.inl ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
+            ⟨fun _ hc' _ ↦ by cases hc'; exact hn, ha⟩
+    | true =>
       exact (checkNullifierOpIdeal_spec oracle (some c) s r g c rfl (.burn c.id c.exp)
-        (Or.inr ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
-          ⟨fun c' hc' _ ↦ by cases hc'; exact hn, ha⟩
+        (.inr ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
+          ⟨fun _ hc' _ ↦ by cases hc'; exact hn, ha⟩
 
 private theorem afterVerifyIdeal_spec (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr)
@@ -378,12 +387,10 @@ private theorem afterVerifyIdeal_spec (cfg : AuthConfig S Time)
         AppStepOk oracle (burnGhost g claims s r) claims s r res := by
   unfold afterVerify
   cases codec.decodeReq s body with
-  | error _ => exact Or.inl ⟨rfl, rfl⟩
+  | error _ => exact .inl ⟨rfl, rfl⟩
   | ok r =>
-    rcases checkNullifierIdeal_spec cfg oracle claims s r g (runApp cfg codec now claims s r)
-        (runAppIdeal_spec cfg codec oracle now claims s r (burnGhost g claims s r)) with h | h
-    · exact Or.inl h
-    · exact Or.inr ⟨r, h⟩
+    exact (checkNullifierIdeal_spec cfg oracle claims s r g (runApp cfg codec now claims s r)
+      (runAppIdeal_spec cfg codec oracle now claims s r (burnGhost g claims s r))).imp id (⟨r, ·⟩)
 
 variable [LE Time] [DecidableLE Time]
 
@@ -398,32 +405,24 @@ private theorem runIdealStep_spec (cfg : AuthConfig S Time)
           ((P.usage s r).consumesToken = true ∨ cfg.checkRevocationOnBorrow = true) →
           c.id ∉ g.spent) ∧
         AppStepOk oracle (burnGhost g claims s r) claims s r res := by
-  have hopNow : (idealBackend oracle (opNow (P := P))).run g = (oracle.clock g, g) := rfl
-  have hopVer : ∀ tok,
-      (idealBackend oracle (opVerify (P := P) tok)).run g = (oracle.verify g tok, g) :=
-    fun _ ↦ rfl
   unfold runIdealStep
-  simp only [compile_apply, freeM_liftM_liftBind, StateT.run_bind, hopNow]
+  simp only [compile_apply, freeM_liftM_liftBind, StateT.run_bind, idealBackend_opNow]
   dsimp only [bind, Bind.bind]
   cases env.token with
   | none =>
-    rcases afterVerifyIdeal_spec cfg codec oracle (oracle.clock g) none P.init env.body g with
-      h | ⟨r, h⟩
-    · exact Or.inl h
-    · exact Or.inr ⟨none, P.init, r, rfl, h⟩
+    exact (afterVerifyIdeal_spec cfg codec oracle (oracle.clock g) none P.init env.body g).imp
+      id fun ⟨r, h⟩ ↦ ⟨none, P.init, r, rfl, h⟩
   | some tok =>
-    rw [freeM_liftM_liftBind, StateT.run_bind, hopVer]
+    rw [freeM_liftM_liftBind, StateT.run_bind, idealBackend_opVerify]
     dsimp only [bind, Bind.bind]
     cases hv : oracle.verify g tok with
-    | error _ => exact Or.inl ⟨rfl, rfl⟩
+    | error _ => exact .inl ⟨rfl, rfl⟩
     | ok c =>
-      dsimp only
-      split
-      · exact Or.inl ⟨rfl, rfl⟩
-      · rcases afterVerifyIdeal_spec cfg codec oracle (oracle.clock g) (some c) c.state
-            env.body g with h | ⟨r, h⟩
-        · exact Or.inl h
-        · exact Or.inr ⟨some c, c.state, r, ⟨oracle.verify_unforgeable g tok c hv, rfl⟩, h⟩
+      dsimp only; split
+      · exact .inl ⟨rfl, rfl⟩
+      · exact (afterVerifyIdeal_spec cfg codec oracle (oracle.clock g) (some c) c.state
+          env.body g).imp id fun ⟨r, h⟩ ↦
+            ⟨some c, c.state, r, ⟨oracle.verify_unforgeable g tok c hv, rfl⟩, h⟩
 
 /-- A rejected request leaves the ideal-world ghost state unchanged (in particular, a failed
 decode or replay never burns another identifier or mints a token). -/

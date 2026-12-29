@@ -142,32 +142,28 @@ private theorem evictExpired_usedIn_eq [LawfulBEq Key] [LawfulHashable Key]
 theorem ensureCapacity_inl_size_lt {maxKeys : Nat} {w : Win}
     {st st1 : Std.HashMap Key (Win × Nat)} {le le1 : Option Win}
     (h : ensureCapacity maxKeys w st le = .inl (st1, le1)) : st1.size < maxKeys := by
-  unfold ensureCapacity at h
-  by_cases hlt : st.size < maxKeys
-  · simp only [hlt, ↓reduceIte, Sum.inl.injEq, Prod.mk.injEq] at h; exact h.1 ▸ hlt
-  · simp only [hlt, ↓reduceIte] at h
-    by_cases hskip : shouldSkipEvict maxKeys w le = true
-    · simp only [hskip, ↓reduceIte, reduceCtorEq] at h
-    · simp only [hskip, Bool.false_eq_true, ↓reduceIte] at h
-      by_cases hlt1 : (evictExpired w st).size < maxKeys
-      · simp only [hlt1, ↓reduceIte, Sum.inl.injEq, Prod.mk.injEq] at h; exact h.1 ▸ hlt1
-      · simp only [hlt1, ↓reduceIte, reduceCtorEq] at h
+  dsimp only [ensureCapacity] at h
+  split at h
+  · simp only [Sum.inl.injEq, Prod.mk.injEq] at h; exact h.1 ▸ ‹_›
+  · split at h
+    · cases h
+    · split at h
+      · simp only [Sum.inl.injEq, Prod.mk.injEq] at h; exact h.1 ▸ ‹_›
+      · cases h
 
 /-- Any map returned in `.inr` by `ensureCapacity` never exceeds `maxKeys` when `st` does. -/
 theorem ensureCapacity_inr_size_le [EquivBEq Key] [LawfulHashable Key] {maxKeys : Nat} {w : Win}
     {st st1 : Std.HashMap Key (Win × Nat)} {le le1 : Option Win}
     (hsize : st.size ≤ maxKeys)
     (h : ensureCapacity maxKeys w st le = .inr (st1, le1)) : st1.size ≤ maxKeys := by
-  unfold ensureCapacity at h
-  by_cases hlt : st.size < maxKeys
-  · simp only [hlt, ↓reduceIte, reduceCtorEq] at h
-  · simp only [hlt, ↓reduceIte] at h
-    by_cases hskip : shouldSkipEvict maxKeys w le = true
-    · simp only [hskip, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at h; exact h.1 ▸ hsize
-    · simp only [hskip, Bool.false_eq_true, ↓reduceIte] at h
-      by_cases hlt1 : (evictExpired w st).size < maxKeys
-      · simp only [hlt1, ↓reduceIte, reduceCtorEq] at h
-      · simp only [hlt1, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at h
+  dsimp only [ensureCapacity] at h
+  split at h
+  · cases h
+  · split at h
+    · simp only [Sum.inr.injEq, Prod.mk.injEq] at h; exact h.1 ▸ hsize
+    · split at h
+      · cases h
+      · simp only [Sum.inr.injEq, Prod.mk.injEq] at h
         exact h.1 ▸ Nat.le_trans (evictExpired_size_le w st) hsize
 
 /-- Whenever `st.size < maxKeys`, `ensureCapacity` returns `.inl (st, le)` without scanning. -/
@@ -181,29 +177,24 @@ theorem ensureCapacity_getElem?_eq_or_none [EquivBEq Key] [LawfulHashable Key]
     (maxKeys : Nat) (w : Win) (st : Std.HashMap Key (Win × Nat)) (le : Option Win) (x : Key) :
     ((ensureCapacity maxKeys w st le).elim Prod.fst Prod.fst)[x]? = st[x]? ∨
       ((ensureCapacity maxKeys w st le).elim Prod.fst Prod.fst)[x]? = none := by
-  unfold ensureCapacity
-  by_cases hlt : st.size < maxKeys
-  · left; simp [hlt]
-  · by_cases hskip : shouldSkipEvict maxKeys w le = true
-    · left; simp [hlt, hskip]
-    · by_cases hlt1 : (evictExpired w st).size < maxKeys
-      · simp only [hlt, hskip, hlt1, ↓reduceIte]
-        exact evictExpired_getElem?_eq_or_none w st x
-      · simp only [hlt, hskip, hlt1, ↓reduceIte]
-        exact evictExpired_getElem?_eq_or_none w st x
+  dsimp only [ensureCapacity]
+  split
+  · exact Or.inl rfl
+  · split
+    · exact Or.inl rfl
+    · split <;> exact evictExpired_getElem?_eq_or_none w st x
 
 /-- `ensureCapacity` preserves `usedIn` for the active window `w`. -/
 theorem ensureCapacity_usedIn_eq [LawfulBEq Key] [LawfulHashable Key]
     (maxKeys : Nat) (w : Win) (st : Std.HashMap Key (Win × Nat)) (le : Option Win) (x : Key) :
     usedIn (fun k ↦ ((ensureCapacity maxKeys w st le).elim Prod.fst Prod.fst)[k]?) x w =
       usedIn (fun k ↦ st[k]?) x w := by
-  unfold ensureCapacity
-  by_cases hlt : st.size < maxKeys
-  · simp [hlt]
-  · by_cases hskip : shouldSkipEvict maxKeys w le = true
-    · simp [hlt, hskip]
-    · by_cases hlt1 : (evictExpired w st).size < maxKeys <;>
-        simp [hlt, hskip, hlt1, evictExpired_usedIn_eq]
+  dsimp only [ensureCapacity]
+  split
+  · rfl
+  · split
+    · rfl
+    · split <;> exact evictExpired_usedIn_eq w st x
 
 /-- `ensureCapacity` preserves `WithinLimit` across both branches. -/
 theorem ensureCapacity_preserves_withinLimit [LawfulBEq Key] [LawfulHashable Key]
@@ -237,30 +228,56 @@ private theorem withinLimit_insert [LawfulBEq Key] [LawfulHashable Key]
 
 variable [DecidableEq Win]
 
+private theorem stepBounded_cases (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
+    (now : Time) (k : Key) (cost : Nat) (st : Std.HashMap Key (Win × Nat)) (le : Option Win)
+    {P : Decision Time × BoundedWindowState Key Win → Prop}
+    (hHitAllow : ∀ w' u, st[k]? = some (w', u) →
+      (if w' = cfg.windowOf now then u else 0) + cost ≤ cfg.limit →
+      P (.allow, ⟨st.insert k (cfg.windowOf now,
+        (if w' = cfg.windowOf now then u else 0) + cost), le⟩))
+    (hHitDeny : ∀ w' u, st[k]? = some (w', u) →
+      ¬((if w' = cfg.windowOf now then u else 0) + cost ≤ cfg.limit) →
+      P (.deny (cfg.windowEnd (cfg.windowOf now)), ⟨st, le⟩))
+    (hMissAllow : st[k]? = none → cost ≤ cfg.limit → ∀ st1 le1,
+      ensureCapacity maxKeys (cfg.windowOf now) st le = .inl (st1, le1) →
+      P (.allow, ⟨st1.insert k (cfg.windowOf now, cost), le1⟩))
+    (hMissFull : st[k]? = none → cost ≤ cfg.limit → ∀ st1 le1,
+      ensureCapacity maxKeys (cfg.windowOf now) st le = .inr (st1, le1) →
+      P (.deny (cfg.windowEnd (cfg.windowOf now)), ⟨st1, le1⟩))
+    (hMissOver : st[k]? = none → ¬(cost ≤ cfg.limit) →
+      P (.deny (cfg.windowEnd (cfg.windowOf now)), ⟨st, le⟩)) :
+    P (stepBounded cfg maxKeys now k cost ⟨st, le⟩) := by
+  unfold stepBounded
+  cases hget : st[k]? with
+  | some e =>
+    simp only [hget]
+    by_cases hlim : (if e.1 = cfg.windowOf now then e.2 else 0) + cost ≤ cfg.limit
+    · simp only [hlim, ↓reduceIte]; exact hHitAllow e.1 e.2 hget hlim
+    · simp only [hlim, ↓reduceIte]; exact hHitDeny e.1 e.2 hget hlim
+  | none =>
+    simp only [hget]
+    by_cases hc : cost ≤ cfg.limit
+    · simp only [hc, ↓reduceIte]
+      cases hcap : ensureCapacity maxKeys (cfg.windowOf now) st le with
+      | inl p => exact hMissAllow hget hc p.1 p.2 hcap
+      | inr p => exact hMissFull hget hc p.1 p.2 hcap
+    · simp only [hc, ↓reduceIte]; exact hMissOver hget hc
+
 /-- Kernel-verified OOM bound: `stepBounded` preserves `entries.size ≤ maxKeys`. -/
 theorem stepBounded_size_le [EquivBEq Key] [LawfulHashable Key]
     (cfg : FixedWindowConfig Win Time) (maxKeys : Nat) (now : Time) (k : Key) (cost : Nat)
     (bstate : BoundedWindowState Key Win) (hsize : bstate.entries.size ≤ maxKeys) :
     (stepBounded cfg maxKeys now k cost bstate).2.entries.size ≤ maxKeys := by
   rcases bstate with ⟨st, le⟩
-  dsimp only at hsize
-  unfold stepBounded
-  cases hget : st[k]? with
-  | some entry =>
-    simp only [hget]
-    by_cases hlim : (if entry.1 = cfg.windowOf now then entry.2 else 0) + cost ≤ cfg.limit
-    · simp only [hlim, ↓reduceIte]
-      have hmem : k ∈ st := Std.HashMap.mem_iff_isSome_getElem?.mpr (by simp [hget])
-      rw [Std.HashMap.size_insert, ite_eq_left hmem]; exact hsize
-    · simp only [hlim, ↓reduceIte]; exact hsize
-  | none =>
-    simp only [hget]
-    by_cases hc : cost ≤ cfg.limit
-    · simp only [hc, ↓reduceIte]
-      cases hcap : ensureCapacity maxKeys (cfg.windowOf now) st le with
-      | inl p => exact Nat.le_trans Std.HashMap.size_insert_le (ensureCapacity_inl_size_lt hcap)
-      | inr p => exact ensureCapacity_inr_size_le hsize hcap
-    · simp only [hc, ↓reduceIte]; exact hsize
+  refine stepBounded_cases (P := fun r ↦ r.2.entries.size ≤ maxKeys)
+    cfg maxKeys now k cost st le
+    (fun _ _ hget _ ↦ by
+      have hm : k ∈ st := Std.HashMap.mem_iff_isSome_getElem?.mpr (by simp [hget])
+      rw [Std.HashMap.size_insert, ite_eq_left hm]; exact hsize)
+    (fun _ _ _ _ ↦ hsize)
+    (fun _ _ _ _ hcap ↦ Nat.le_trans Std.HashMap.size_insert_le (ensureCapacity_inl_size_lt hcap))
+    (fun _ _ _ _ hcap ↦ ensureCapacity_inr_size_le hsize hcap)
+    (fun _ _ ↦ hsize)
 
 /-- `runTraceBounded` preserves `entries.size ≤ maxKeys` across any request sequence. -/
 theorem runTraceBounded_size_le [EquivBEq Key] [LawfulHashable Key]
@@ -278,28 +295,15 @@ theorem stepBounded_preserves_withinLimit [LawfulBEq Key] [LawfulHashable Key]
     (hwl : WithinLimit cfg (fun x : Key ↦ bstate.entries[x]?)) :
     WithinLimit cfg (fun x : Key ↦ (stepBounded cfg maxKeys now k cost bstate).2.entries[x]?) := by
   rcases bstate with ⟨st, le⟩
-  dsimp only at hwl
-  unfold stepBounded
-  cases hget : st[k]? with
-  | some entry =>
-    simp only [hget]
-    by_cases hlim : (if entry.1 = cfg.windowOf now then entry.2 else 0) + cost ≤ cfg.limit
-    · simp only [hlim, ↓reduceIte]; exact withinLimit_insert hwl hlim
-    · simp only [hlim, ↓reduceIte]; exact hwl
-  | none =>
-    simp only [hget]
-    by_cases hc : cost ≤ cfg.limit
-    · simp only [hc, ↓reduceIte]
-      cases hcap : ensureCapacity maxKeys (cfg.windowOf now) st le with
-      | inl p =>
-        have hwl1 : WithinLimit cfg (fun x : Key ↦ p.1[x]?) := by
-          simpa [hcap] using
-            ensureCapacity_preserves_withinLimit maxKeys (cfg.windowOf now) st le hwl
-        exact withinLimit_insert hwl1 hc
-      | inr p =>
-        simpa [hcap] using
-          ensureCapacity_preserves_withinLimit maxKeys (cfg.windowOf now) st le hwl
-    · simp only [hc, ↓reduceIte]; exact hwl
+  have hcapWL := ensureCapacity_preserves_withinLimit maxKeys (cfg.windowOf now) st le hwl
+  refine stepBounded_cases
+    (P := fun r ↦ WithinLimit cfg (fun x : Key ↦ r.2.entries[x]?))
+    cfg maxKeys now k cost st le
+    (fun _ _ _ hlim ↦ withinLimit_insert hwl hlim)
+    (fun _ _ _ _ ↦ hwl)
+    (fun _ hc _ _ hcap ↦ withinLimit_insert (by simpa [hcap] using hcapWL) hc)
+    (fun _ _ _ _ hcap ↦ by simpa [hcap] using hcapWL)
+    (fun _ _ ↦ hwl)
 
 /-- On any key already tracked in `bstate.entries`, `stepBounded` produces the exact same decision
 as the pure reference `step` function. -/
@@ -310,8 +314,7 @@ theorem stepBounded_existing_fst_eq [DecidableEq Key]
     (stepBounded cfg maxKeys now k cost bstate).1 =
       (step cfg (fun x ↦ bstate.entries[x]?) now k cost).1 := by
   rcases bstate with ⟨st, le⟩
-  simp only [stepBounded, step, usedIn, hget]
-  split <;> split <;> rfl
+  simp only [stepBounded, step, usedIn, hget]; split <;> split <;> rfl
 
 /-- When `k ∈ bstate.entries` or `bstate.entries.size < maxKeys`, `stepBounded` agrees with `step`
 on both decision and projected map contents. -/
@@ -323,27 +326,24 @@ theorem stepBounded_eq_of_mem_or_lt [LawfulBEq Key] [LawfulHashable Key] [Decida
     (d, fun x : Key ↦ bs'.entries[x]?) = step cfg (fun x ↦ bstate.entries[x]?) now k cost := by
   have hFun (st : Std.HashMap Key (Win × Nat)) (v : Win × Nat) :
       (fun x : Key ↦ (st.insert k v)[x]?) = fun x ↦ if x = k then some v else st[x]? := by
-    funext x
-    rw [Std.HashMap.getElem?_insert]
+    funext x; rw [Std.HashMap.getElem?_insert]
     by_cases hkx : k = x <;> simp [hkx, Ne.symm]
   rcases bstate with ⟨st, le⟩
-  dsimp only at h
-  unfold stepBounded step usedIn
-  cases hget : st[k]? with
-  | some entry =>
-    simp only [hget]
-    by_cases hlim : (if entry.1 = cfg.windowOf now then entry.2 else 0) + cost ≤ cfg.limit
-    · simp only [hlim, ↓reduceIte, hFun]
-    · simp only [hlim, ↓reduceIte]
-  | none =>
-    have hlt : st.size < maxKeys := by
-      rcases h with hmem | hlt
-      · simp [Std.HashMap.mem_iff_isSome_getElem?, hget] at hmem
-      · exact hlt
-    simp only [hget, ensureCapacity_of_lt hlt, Nat.zero_add]
-    by_cases hc : cost ≤ cfg.limit
-    · simp only [hc, ↓reduceIte, hFun]
-    · simp only [hc, ↓reduceIte]
+  have hlt_of : st[k]? = none → st.size < maxKeys := fun hg ↦
+    h.elim (fun hm ↦ by simp [Std.HashMap.mem_iff_isSome_getElem?, hg] at hm) id
+  refine stepBounded_cases
+    (P := fun r ↦ (r.1, fun x : Key ↦ r.2.entries[x]?) =
+      step cfg (fun x ↦ st[x]?) now k cost)
+    cfg maxKeys now k cost st le
+    (fun _ _ hget hlim ↦ by simp [step, usedIn, hget, hlim, hFun])
+    (fun _ _ hget hlim ↦ by simp [step, usedIn, hget, hlim])
+    (fun hget hc _ _ hcap ↦ by
+      have := ensureCapacity_of_lt (w := cfg.windowOf now) (le := le) (hlt_of hget)
+      cases this.symm.trans hcap; simp [step, usedIn, hget, hc, hFun])
+    (fun hget _ _ _ hcap ↦ by
+      have := ensureCapacity_of_lt (w := cfg.windowOf now) (le := le) (hlt_of hget)
+      cases this.symm.trans hcap)
+    (fun hget hc ↦ by simp [step, usedIn, hget, hc])
 
 /-- When `bstate.entries.size < maxKeys`, `stepBounded` agrees with `step` on both decision and
 projected map contents. -/
@@ -360,36 +360,24 @@ private theorem stepBounded_getElem?_mem [LawfulBEq Key] [LawfulHashable Key]
     (hs : (stepBounded cfg maxKeys now k cost bs).2.entries[x]? = some (w', u')) :
     bs.entries[x]? = some (w', u') ∨ w' = cfg.windowOf now := by
   rcases bs with ⟨st, le⟩
-  unfold stepBounded at hs
-  cases hget : st[k]? with
-  | some entry =>
-    simp only [hget] at hs
-    by_cases hlim : (if entry.1 = cfg.windowOf now then entry.2 else 0) + cost ≤ cfg.limit
-    · simp only [hlim, ↓reduceIte] at hs
-      rw [Std.HashMap.getElem?_insert] at hs
-      by_cases hkx : (k == x) = true <;> simp_all
-    · simp only [hlim, ↓reduceIte] at hs; exact .inl hs
-  | none =>
-    simp only [hget] at hs
-    by_cases hc : cost ≤ cfg.limit
-    · simp only [hc, ↓reduceIte] at hs
-      cases hcap : ensureCapacity maxKeys (cfg.windowOf now) st le with
-      | inl p =>
-        simp only [hcap] at hs
-        rw [Std.HashMap.getElem?_insert] at hs
-        by_cases hkx : (k == x) = true
-        · simp only [hkx, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hs
-          exact .inr hs.1.symm
-        · simp only [hkx, Bool.false_eq_true, ↓reduceIte] at hs
-          have h := ensureCapacity_getElem?_eq_or_none maxKeys (cfg.windowOf now) st le x
-          simp only [hcap, Sum.elim_inl] at h
-          rcases h with heq | hnone <;> [exact .inl (heq ▸ hs); simp [hnone] at hs]
-      | inr p =>
-        simp only [hcap] at hs
-        have h := ensureCapacity_getElem?_eq_or_none maxKeys (cfg.windowOf now) st le x
-        simp only [hcap, Sum.elim_inr] at h
-        rcases h with heq | hnone <;> [exact .inl (heq ▸ hs); simp [hnone] at hs]
-    · simp only [hc, ↓reduceIte] at hs; exact .inl hs
+  have hcapE := ensureCapacity_getElem?_eq_or_none maxKeys (cfg.windowOf now) st le x
+  refine stepBounded_cases cfg maxKeys now k cost st le
+    (P := fun r ↦ r.2.entries[x]? = some (w', u') →
+      st[x]? = some (w', u') ∨ w' = cfg.windowOf now)
+    (fun _ _ _ _ hr ↦ by
+      rw [Std.HashMap.getElem?_insert] at hr; by_cases hkx : (k == x) = true <;> simp_all)
+    (fun _ _ _ _ hr ↦ .inl hr)
+    (fun _ _ _ _ hcap hr ↦ by
+      rw [Std.HashMap.getElem?_insert] at hr
+      by_cases hkx : (k == x) = true
+      · simp only [hkx, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hr; exact .inr hr.1.symm
+      · simp only [hkx, Bool.false_eq_true, ↓reduceIte] at hr
+        simp only [hcap, Sum.elim_inl] at hcapE
+        rcases hcapE with heq | hn <;> [exact .inl (heq ▸ hr); simp [hn] at hr])
+    (fun _ _ _ _ hcap hr ↦ by
+      simp only [hcap, Sum.elim_inr] at hcapE
+      rcases hcapE with heq | hn <;> [exact .inl (heq ▸ hr); simp [hn] at hr])
+    (fun _ _ hr ↦ .inl hr) hs
 
 private theorem stepBounded_usedIn_same [LawfulBEq Key] [LawfulHashable Key]
     (cfg : FixedWindowConfig Win Time) (maxKeys : Nat) (now : Time) (k : Key) {w : Win}
@@ -398,37 +386,27 @@ private theorem stepBounded_usedIn_same [LawfulBEq Key] [LawfulHashable Key]
       usedIn (fun x : Key ↦ bs.entries[x]?) k w +
         admittedCost (stepBounded cfg maxKeys now k cost bs).1 cost := by
   rcases bs with ⟨st, le⟩
-  unfold stepBounded
-  cases hget : st[k]? with
-  | some entry =>
-    simp only [hget, hw]
-    by_cases hlim : (if entry.1 = w then entry.2 else 0) + cost ≤ cfg.limit
-    · simp [hlim, usedIn, admittedCost, hget]
-    · simp [hlim, usedIn, admittedCost]
-  | none =>
-    simp only [hget, hw]
-    by_cases hc : cost ≤ cfg.limit
-    · simp only [hc, ↓reduceIte]
-      cases hcap : ensureCapacity maxKeys w st le with
-      | inl p => simp [usedIn, admittedCost, hget]
-      | inr p =>
-        have h := ensureCapacity_usedIn_eq maxKeys w st le k
-        simpa [hcap, admittedCost] using h
-    · simp [hc, usedIn, admittedCost, hget]
+  refine stepBounded_cases
+    (P := fun r ↦ usedIn (fun x : Key ↦ r.2.entries[x]?) k w =
+      usedIn (fun x : Key ↦ st[x]?) k w + admittedCost r.1 cost)
+    cfg maxKeys now k cost st le
+    (fun _ _ hget _ ↦ by simp [hw, usedIn, admittedCost, hget])
+    (fun _ _ _ _ ↦ by simp [admittedCost])
+    (fun hget _ _ _ _ ↦ by simp [hw, usedIn, admittedCost, hget])
+    (fun _ _ _ _ hcap ↦ by
+      have hu := ensureCapacity_usedIn_eq maxKeys w st le k
+      rw [hw] at hcap; simpa [hcap, admittedCost] using hu)
+    (fun _ _ ↦ by simp [admittedCost])
 
-private theorem admittedCostInWindow_bounded_eq_zero
-    [DecidableEq Key] (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
-    (bs : BoundedWindowState Key Win) (k : Key) (w : Win) (reqs : List (Time × Key × Nat))
-    (hne : ∀ r ∈ reqs, r.2.1 = k → cfg.windowOf r.1 ≠ w) :
-    admittedCostInWindow cfg k w (runTraceBounded cfg maxKeys bs reqs).1 = 0 := by
+private theorem runTraceBounded_fst_mem (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
+    (bs : BoundedWindowState Key Win) (reqs : List (Time × Key × Nat))
+    {e : (Time × Key × Nat) × Decision Time} (he : e ∈ (runTraceBounded cfg maxKeys bs reqs).1) :
+    e.1 ∈ reqs := by
   induction reqs generalizing bs with
-  | nil => rfl
+  | nil => simp [runTraceBounded] at he
   | cons r rest ih =>
-    obtain ⟨now, k', cost⟩ := r
-    have hhead : ¬(k' = k ∧ cfg.windowOf now = w) :=
-      fun ⟨hk, hw⟩ ↦ hne (now, k', cost) List.mem_cons_self hk hw
-    simp [runTraceBounded, admittedCostInWindow, hhead,
-      ih _ fun r' hr' ↦ hne r' (List.mem_cons_of_mem _ hr')]
+    simp only [runTraceBounded, List.mem_cons] at he ⊢
+    exact he.elim (fun h ↦ .inl (h ▸ rfl)) (fun h ↦ .inr (ih _ h))
 
 private theorem stepBounded_usedIn_ne_eq_of_window [LawfulBEq Key] [LawfulHashable Key]
     (cfg : FixedWindowConfig Win Time) (maxKeys : Nat) (now : Time) {k' k : Key} {w : Win}
@@ -436,28 +414,18 @@ private theorem stepBounded_usedIn_ne_eq_of_window [LawfulBEq Key] [LawfulHashab
     usedIn (fun x : Key ↦ (stepBounded cfg maxKeys now k' cost bs).2.entries[x]?) k w =
       usedIn (fun x : Key ↦ bs.entries[x]?) k w := by
   rcases bs with ⟨st, le⟩
-  unfold stepBounded
   have hkbeq : (k' == k) = false := beq_eq_false_iff_ne.mpr hne
-  cases hget : st[k']? with
-  | some entry =>
-    simp only [hget]
-    by_cases hlim : (if entry.1 = cfg.windowOf now then entry.2 else 0) + cost ≤ cfg.limit
-    · simp [hlim, usedIn, Std.HashMap.getElem?_insert, hkbeq]
-    · simp [hlim]
-  | none =>
-    simp only [hget]
-    by_cases hc : cost ≤ cfg.limit
-    · simp only [hc, ↓reduceIte]
-      cases hcap : ensureCapacity maxKeys (cfg.windowOf now) st le with
-      | inl q =>
-        have hu := ensureCapacity_usedIn_eq maxKeys w st le k
-        rw [hw] at hcap
-        simpa [hw, hcap, usedIn, Std.HashMap.getElem?_insert, hkbeq] using hu
-      | inr q =>
-        have hu := ensureCapacity_usedIn_eq maxKeys w st le k
-        rw [hw] at hcap
-        simpa [hw, hcap] using hu
-    · simp only [hc, ↓reduceIte]
+  have hu := ensureCapacity_usedIn_eq maxKeys w st le k
+  refine stepBounded_cases
+    (P := fun r ↦ usedIn (fun x : Key ↦ r.2.entries[x]?) k w =
+      usedIn (fun x : Key ↦ st[x]?) k w)
+    cfg maxKeys now k' cost st le
+    (fun _ _ _ _ ↦ by simp [usedIn, Std.HashMap.getElem?_insert, hkbeq])
+    (fun _ _ _ _ ↦ rfl)
+    (fun _ _ _ _ hcap ↦ by
+      rw [hw] at hcap; simpa [hw, hcap, usedIn, Std.HashMap.getElem?_insert, hkbeq] using hu)
+    (fun _ _ _ _ hcap ↦ by rw [hw] at hcap; simpa [hw, hcap] using hu)
+    (fun _ _ ↦ rfl)
 
 private theorem runTraceBounded_monotone_aux [LawfulBEq Key] [LawfulHashable Key]
     [DecidableEq Key] [PartialOrder Win] (cfg : FixedWindowConfig Win Time) (maxKeys : Nat)
@@ -478,17 +446,14 @@ private theorem runTraceBounded_monotone_aux [LawfulBEq Key] [LawfulHashable Key
     have hlim' := stepBounded_preserves_withinLimit cfg maxKeys now k' cost bs hlim
     have hmono' : ∀ r' ∈ rest, ∀ (x : Key) w' u',
         (stepBounded cfg maxKeys now k' cost bs).2.entries[x]? = some (w', u') →
-          w' ≤ cfg.windowOf r'.1 := by
-      intro r' hr' x w' u' hs
-      rcases stepBounded_getElem?_mem cfg maxKeys now k' cost bs hs with hold | rfl
-      · exact hmono r' (List.mem_cons_of_mem _ hr') x w' u' hold
-      · exact hle_now r' hr'
+          w' ≤ cfg.windowOf r'.1 := fun r' hr' x w' u' hs ↦
+      (stepBounded_getElem?_mem cfg maxKeys now k' cost bs hs).elim
+        (hmono r' (List.mem_cons_of_mem _ hr') x w' u') (· ▸ hle_now r' hr')
     have hih := ih _ hlim' hsorted.2 hmono'
     dsimp only [runTraceBounded, admittedCostInWindow]
     by_cases hw : cfg.windowOf now = w
     · by_cases hk : k' = k
-      · subst hk
-        rw [stepBounded_usedIn_same cfg maxKeys now k' cost bs hw] at hih
+      · subst hk; rw [stepBounded_usedIn_same cfg maxKeys now k' cost bs hw] at hih
         simp only [hw, and_self, ↓reduceIte]; omega
       · simp only [hk, false_and, ↓reduceIte, Nat.zero_add]
         rw [← stepBounded_usedIn_ne_eq_of_window cfg maxKeys now cost bs hk hw]; exact hih
@@ -497,9 +462,10 @@ private theorem runTraceBounded_monotone_aux [LawfulBEq Key] [LawfulHashable Key
       | none => simp [usedIn, hs] at hih ⊢; omega
       | some p =>
         by_cases hw0 : p.1 = w
-        · have hz := admittedCostInWindow_bounded_eq_zero cfg maxKeys
-            (stepBounded cfg maxKeys now k' cost bs).2 k w rest fun r' hr' _ heq ↦
-            hw <| le_antisymm (heq ▸ hle_now r' hr')
+        · have hz := admittedCostInWindow_eq_zero_of_all cfg k w
+            (runTraceBounded cfg maxKeys (stepBounded cfg maxKeys now k' cost bs).2 rest).1
+            fun e he _ heq ↦ hw <| le_antisymm
+              (heq ▸ hle_now e.1 (runTraceBounded_fst_mem _ _ _ _ he))
               (hw0 ▸ hmono (now, k', cost) List.mem_cons_self k p.1 p.2 hs)
           rw [hz, Nat.add_zero]; exact usedIn_le_limit hlim k w
         · have h0 : usedIn (fun x : Key ↦ bs.entries[x]?) k w = 0 := by simp [usedIn, hs, hw0]
@@ -525,8 +491,7 @@ theorem runTraceBounded_monotone_admittedCost_le [LawfulBEq Key] [LawfulHashable
 def boundedFixedWindow {m : Type → Type v} [Functor m]
     (cfg : FixedWindowConfig Win Time) (maxKeys : Nat) (clock : m Time) :
     Handler.Stateful m (BoundedWindowState Key Win) (RateLimitE Key Time) where
-  toFun q := StateT.mk fun bs ↦
-    (fun now ↦ stepBounded cfg maxKeys now q.1 q.2 bs) <$> clock
+  toFun q := StateT.mk fun bs ↦ (fun now ↦ stepBounded cfg maxKeys now q.1 q.2 bs) <$> clock
 
 /-- When capacity suffices for every absent key (for example, any key domain with cardinality at
 most `maxKeys`), `boundedFixedWindow` projects directly onto `fixedWindow` via `entries[·]?`. -/
@@ -540,26 +505,20 @@ theorem boundedFixedWindow_isProjection [LawfulBEq Key] [LawfulHashable Key] [De
   refine Handler.Stateful.IsProjection.of_map_run fun q bs ↦ ?_
   simp only [boundedFixedWindow_apply, fixedWindow_apply, StateT.run, StateT.mk, Functor.map_map]
   refine congrArg (· <$> clock) (funext fun now ↦ ?_)
-  have hmem : q.1 ∈ bs.entries ∨ bs.entries.size < maxKeys :=
-    if hm : q.1 ∈ bs.entries then .inl hm else .inr (hCap bs.entries q.1 hm)
-  exact stepBounded_eq_of_mem_or_lt cfg maxKeys now q.1 q.2 bs hmem
+  exact stepBounded_eq_of_mem_or_lt cfg maxKeys now q.1 q.2 bs
+    (if hm : q.1 ∈ bs.entries then .inl hm else .inr (hCap bs.entries q.1 hm))
 
 private theorem stepBounded_preserves_allMem [LawfulBEq Key] [LawfulHashable Key]
     (cfg : FixedWindowConfig Win Time) (maxKeys : Nat) (now : Time) (k : Key) (cost : Nat)
     (bs : BoundedWindowState Key Win) (hall : ∀ x, x ∈ bs.entries) :
     ∀ x, x ∈ (stepBounded cfg maxKeys now k cost bs).2.entries := by
   rcases bs with ⟨st, le⟩
-  dsimp only at hall
-  have hsome : ∃ e, st[k]? = some e :=
-    Option.isSome_iff_exists.mp (Std.HashMap.mem_iff_isSome_getElem?.mp (hall k))
-  rcases hsome with ⟨e, hget⟩
-  unfold stepBounded
-  simp only [hget]
-  by_cases hlim : (if e.1 = cfg.windowOf now then e.2 else 0) + cost ≤ cfg.limit
-  · simp only [hlim, ↓reduceIte]
-    intro x; exact Std.HashMap.mem_insert.mpr (.inr (hall x))
-  · simp only [hlim, ↓reduceIte]
-    exact hall
+  have hnone : st[k]? ≠ none := by simp [hall k]
+  refine stepBounded_cases (P := fun r ↦ ∀ x, x ∈ r.2.entries)
+    cfg maxKeys now k cost st le
+    (fun _ _ _ _ x ↦ Std.HashMap.mem_insert.mpr (.inr (hall x)))
+    (fun _ _ _ _ ↦ hall)
+    (fun hg ↦ absurd hg hnone) (fun hg ↦ absurd hg hnone) (fun hg ↦ absurd hg hnone)
 
 /-- On pre-populated states containing every key in `Key`, `boundedFixedWindow` projects onto
 `fixedWindow` without any capacity assumption because existing-key updates never evict. -/
@@ -577,8 +536,8 @@ theorem boundedFixedWindow_isProjection_of_allMem [LawfulBEq Key] [LawfulHashabl
     exact stepBounded_preserves_allMem cfg maxKeys now q.1 q.2 bs hall
   map_run q bs hall := by
     simp only [boundedFixedWindow_apply, fixedWindow_apply, StateT.run, StateT.mk, Functor.map_map]
-    refine congrArg (· <$> clock) (funext fun now ↦ ?_)
-    exact stepBounded_eq_of_mem_or_lt cfg maxKeys now q.1 q.2 bs (.inl (hall q.1))
+    exact congrArg (· <$> clock) (funext fun now ↦
+      stepBounded_eq_of_mem_or_lt cfg maxKeys now q.1 q.2 bs (.inl (hall q.1)))
 
 end StepBoundedProofs
 

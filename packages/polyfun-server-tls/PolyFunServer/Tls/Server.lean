@@ -65,15 +65,18 @@ def TlsServer.shutdownAndWait (srv : TlsServer) : IO Unit :=
     srv.context.cancel .shutdown
     await (← srv.shutdownDone.wait)
 
+/-- Release an optional connection permit if acquired. -/
+private def releasePermitIf (limit? : Option Std.Semaphore) (acquired : Bool) : BaseIO Unit :=
+  if acquired then
+    if let some limit := limit? then limit.release else pure ()
+  else pure ()
+
 /-- Release an already-counted task slot and signal `shutdownDone` once idle and cancelled. -/
 private def finishTask (srv : TlsServer) (releasePermit : Bool := false) : BaseIO Unit := do
-  if releasePermit then
-    if let some limit := srv.connectionLimit then
-      limit.release
+  releasePermitIf srv.connectionLimit releasePermit
   srv.activeConnections.atomically do
     modify (· - 1)
-    if (← get) = 0 && (← srv.context.isCancelled) then
-      srv.shutdownDone.cancel .shutdown
+    if (← get) = 0 && (← srv.context.isCancelled) then srv.shutdownDone.cancel .shutdown
 
 /-- Run `action` assuming `srv.activeConnections` was already incremented synchronously before
 spawning, guaranteeing decrement and optional permit release on exit. -/
@@ -89,26 +92,18 @@ private def serveAcceptedTls {σ : Type} [Std.Http.Server.Handler σ]
     match (← EIO.toBaseIO client.getPeerName) with
     | .ok addr => pure <| Std.Http.Extensions.empty.insert (Std.Http.Server.RemoteAddr.mk addr)
     | .error _ => pure Std.Http.Extensions.empty
-  let ch? ←
-    try pure (some (← TlsChannel.accept sctx client))
+  let ch ← try TlsChannel.accept sctx client catch err =>
+    try cfg.onHandlerError err catch _ => pure ()
+    try client.close catch _ => pure ()
+    return ()
+  let ok ← try
+      ch.handshake (some cfg.handshakeTimeoutMs) (some (← ContextAsync.doneSelector))
+      pure true
     catch err =>
-      try cfg.onHandlerError err catch _ => pure ()
-      try client.close catch _ => pure ()
-      pure none
-  match ch? with
-  | none => return ()
-  | some ch =>
-    let ok ←
-      try
-        ch.handshake (some cfg.handshakeTimeoutMs) (some (← ContextAsync.doneSelector))
-        pure true
-      catch err =>
-        if !(← ContextAsync.isCancelled) then
-          try cfg.onHandlerError err catch _ => pure ()
-        try ch.close catch _ => pure ()
-        pure false
-    if ok then
-      Std.Http.Server.serveConnection ch handler effCfg extensions
+      if !(← ContextAsync.isCancelled) then try cfg.onHandlerError err catch _ => pure ()
+      try ch.close catch _ => pure ()
+      pure false
+  if ok then Std.Http.Server.serveConnection ch handler effCfg extensions
 
 /-- Run the async TCP accept loop for `srv`, releasing permits on error and closing `listener`. -/
 private def runAcceptLoop {σ : Type} [Std.Http.Server.Handler σ]
@@ -117,36 +112,26 @@ private def runAcceptLoop {σ : Type} [Std.Http.Server.Handler σ]
   withCountedTask srv (action := do
     try
       while true do
-        let permitAcquired ←
-          if let some limit := srv.connectionLimit then
-            await (← limit.acquire)
-            pure true
-          else pure false
-        let accepted? ←
-          try
+        let permitAcquired ← match srv.connectionLimit with
+          | some limit => await (← limit.acquire); pure true
+          | none => pure false
+        let accepted? ← try
             pure (Except.ok (← Selectable.one #[
-              .case listener.acceptSelector (fun c ↦ pure (some c)),
-              .case (← ContextAsync.doneSelector) (fun _ ↦ pure none)
-            ]))
+              .case listener.acceptSelector (pure ∘ some),
+              .case (← ContextAsync.doneSelector) (fun _ ↦ pure none) ]))
           catch err => pure (Except.error err)
         match accepted? with
         | .error err =>
-          if permitAcquired then
-            if let some limit := srv.connectionLimit then limit.release
+          releasePermitIf srv.connectionLimit permitAcquired
           if ← ContextAsync.isCancelled then break
           try cfg.onHandlerError err catch _ => pure ()
-          srv.context.cancel .shutdown
-          break
-        | .ok none =>
-          if permitAcquired then
-            if let some limit := srv.connectionLimit then limit.release
-          break
+          srv.context.cancel .shutdown; break
+        | .ok none => releasePermitIf srv.connectionLimit permitAcquired; break
         | .ok (some client) =>
           -- Increment before spawning so shutdownAndWait cannot observe activeConnections = 0.
           srv.activeConnections.atomically (modify (· + 1))
-          ContextAsync.background <|
-            withCountedTask srv (releasePermit := permitAcquired)
-              (action := serveAcceptedTls sctx cfg effCfg handler client)
+          ContextAsync.background <| withCountedTask srv (releasePermit := permitAcquired)
+            (action := serveAcceptedTls sctx cfg effCfg handler client)
     finally
       try listener.close catch _ => pure ())
 

@@ -274,24 +274,21 @@ private theorem parseStrictNat_repr (n : Nat) : parseStrictNat (Nat.repr n) = .o
   simp [Nat.toDigits_ne_nil, toDigits_all_isDigit, Nat.ofDigitChars_ten_toDigits]
 
 private theorem parseStrictInt_repr (i : Int) : parseStrictInt (Int.repr i) = .ok i := by
-  rw [Int.repr_eq_ite]
-  cases i with
+  rw [Int.repr_eq_ite]; cases i with
   | ofNat m =>
     obtain ⟨c, cs, hcons, hne⟩ := toDigits_head_ne_dash m
-    simp only [Int.ofNat_eq_natCast, Int.natCast_nonneg, ↓reduceIte, Int.toNat_natCast]
-    unfold parseStrictInt; rw [Nat.toList_repr, hcons]
+    simp only [Int.ofNat_eq_natCast, Int.natCast_nonneg, ↓reduceIte, Int.toNat_natCast,
+      parseStrictInt, Nat.toList_repr, hcons]
     split
-    · rename_i heq; exact absurd (List.cons.inj heq).1 hne
+    · exact absurd (List.cons.inj ‹_›).1 hne
     · rw [← hcons]; simp [toDigits_all_isDigit, Nat.ofDigitChars_ten_toDigits]
   | negSucc m =>
-    have hnn : ¬(0 : Int) ≤ Int.negSucc m := by omega
-    have hneg : (-Int.negSucc m).toNat = m + 1 := by omega
-    simp only [hnn, ↓reduceIte, hneg]
-    unfold parseStrictInt
     have hrep : ("-" ++ Nat.repr (m + 1)).toList = '-' :: Nat.toDigits 10 (m + 1) := by
       rw [String.toList_append, Nat.toList_repr]; rfl
-    rw [hrep]
-    simp [Nat.toDigits_ne_nil, toDigits_all_isDigit, Nat.ofDigitChars_ten_toDigits, Int.negSucc_eq]
+    have hneg : ¬(0 : Int) ≤ Int.negSucc m := by omega
+    rw [ite_eq_right hneg, show (-Int.negSucc m).toNat = m + 1 by omega]
+    simp [parseStrictInt, hrep, Nat.toDigits_ne_nil, toDigits_all_isDigit,
+      Nat.ofDigitChars_ten_toDigits, Int.negSucc_eq]
 
 /-- `Scalar.decodeText` is a left inverse of `Scalar.encodeText` on all scalars. -/
 @[simp] theorem Scalar.decodeText_encodeText (s : Scalar) (v : s.Denote) :

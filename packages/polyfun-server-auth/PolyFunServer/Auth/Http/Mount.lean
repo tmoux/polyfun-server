@@ -1,6 +1,10 @@
 module
 
 public import PolyFunServer.Auth.Http.Bearer
+public import PolyFunServer.Auth.Http.Codec
+public import PolyFunServer.Http.App
+public import PolyFunServer.Http.Clock
+public import PolyFunServer.Seal.KeyRing
 
 /-!
 # Trie-backed route mounting middleware (`mountMiddleware`)
@@ -21,7 +25,7 @@ namespace PolyFunServer.Auth
 
 universe v
 
-open PFunctor PolyFunServer.Core PolyFunServer.Api
+open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Seal
 
 /-- Pure trie-backed middleware routing incoming HTTP requests between a stateless `publicApi`
 (left) and an authenticated `sessionApi` (right). Matches (including `400` parameter errors) on
@@ -142,5 +146,63 @@ theorem mountPublicAndSession_disjoint {m : Type → Type v} [Monad m] [LawfulMo
   simp only [mountPublicAndSession, Middleware.apply, Handler.comp]
   rw [mountMiddleware_disjoint publicApi sessionApi hdisj s req r hmatch bearerCfg]
   simp [Handler.sum]
+
+/-- Shared HTTP/session runtime defaults extendable by concrete service configurations. -/
+structure ServiceRuntimeConfig where
+  /-- TCP/HTTP server settings. -/
+  http : PolyFunServer.Http.ServerConfig := {}
+  /-- Session token TTL in seconds. -/
+  tokenTtlSeconds : Nat := 3600
+  /-- Wall-clock seconds provider for token expiry. -/
+  wallClockSec : IO Nat := PolyFunServer.Http.systemSecondsClock
+  /-- Monotonic millisecond clock provider. -/
+  monoClockMs : IO Nat := PolyFunServer.Http.monotonicMillisClock
+  /-- Bearer header layout. -/
+  bearer : BearerConfig := {}
+
+/-- Pluggable session authentication strategy wiring a `VerifiedService`'s protocol server into
+an `IO` HTTP wire handler. -/
+structure SessionAuth {S : Type} (svc : VerifiedService S) where
+  /-- Bearer header configuration shared with `mountPublicAndSession`. -/
+  bearer : BearerConfig := {}
+  /-- Compile the application's session server into a wire-level HTTP handler. -/
+  buildSession : svc.protocol.Server IO → IO (Handler IO (HttpWire HttpBody))
+
+namespace SessionAuth
+
+/-- Standard HMAC/keyed-token session backend wiring `AuthInfra`, `Auth.compile`, and
+`bearerServerMiddleware`. -/
+def hmac {S Id Time : Type} [LE Time] [DecidableLE Time]
+    (svc : VerifiedService S) (authCfg : AuthConfig S Time)
+    (clock : IO Time) (nullifier : Handler IO (NullifierE Id Time))
+    (issue : Handler IO (IssueE S Time KeyedToken))
+    (sealer : Sealer (TokenClaims S Id Time) KeyedToken Unit (SealError DecodeError))
+    (bearer : BearerConfig := {})
+    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedTokenBounded) :
+    SessionAuth svc where
+  bearer := bearer
+  buildSession srv := do
+    let infra : AuthInfra IO S Id Time KeyedToken (SealError DecodeError) :=
+      { clock := ⟨fun _ ↦ clock⟩
+        nullifier
+        issue
+        verify := ⟨fun tok ↦ pure (sealer.verify tok)⟩ }
+    let backend := infra.withServer srv
+    pure <| ((bearerServerMiddleware svc.sessionApi bearer tokCodec).andThen
+      (compile authCfg svc.toProtocolCodec)).apply backend
+
+end SessionAuth
+
+/-- Build a mounted `HttpApp` from a `VerifiedServiceGroup`, its unified `svc.Server IO`
+handlers, and a pluggable `SessionAuth` strategy. -/
+def _root_.PolyFunServer.Http.HttpApp.ofService {S : Type} {G₁ G₂ : Type 1}
+    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (handlers : svc.Server IO)
+    (auth : SessionAuth svc.toVerifiedService) : PolyFunServer.Http.HttpApp where
+  build := do
+    let pub := (httpServer svc.publicApi).apply (ApiGroup.toPFunctorHandler handlers.pub)
+    let sess ← auth.buildSession (ApiGroup.toServer handlers.session)
+    pure (mountPublicAndSession svc.publicApi svc.sessionApi pub sess auth.bearer)
 
 end PolyFunServer.Auth

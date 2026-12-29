@@ -77,54 +77,43 @@ def disjoint : List PathSeg → List PathSeg → Bool
 /-- Symmetry of `PathPattern.disjoint`. -/
 theorem disjoint_symm : ∀ (p₁ p₂ : List PathSeg), disjoint p₁ p₂ = disjoint p₂ p₁
   | [], [] => rfl
-  | [], .lit _ :: _ | [], .capture _ :: _ | [], .captureAll _ :: _
-  | .lit _ :: _, [] | .capture _ :: _, [] | .captureAll _ :: _, []
-  | .captureAll _ :: _, .lit _ :: _ | .captureAll _ :: _, .capture _ :: _
-  | .captureAll _ :: _, .captureAll _ :: _
+  | [], b :: _ => by cases b <;> rfl
+  | a :: _, [] => by cases a <;> rfl
+  | .captureAll _ :: _, b :: _ => by cases b <;> rfl
   | .lit _ :: _, .captureAll _ :: _ | .capture _ :: _, .captureAll _ :: _ => rfl
-  | .lit _ :: r₁, .lit _ :: r₂ => by
-    simp only [disjoint, bne_comm, disjoint_symm r₁ r₂]
+  | .lit _ :: r₁, .lit _ :: r₂ => by simp only [disjoint, bne_comm, disjoint_symm r₁ r₂]
   | .lit _ :: r₁, .capture _ :: r₂ | .capture _ :: r₁, .lit _ :: r₂
-  | .capture _ :: r₁, .capture _ :: r₂ => by
-    simp only [disjoint, disjoint_symm r₁ r₂]
+  | .capture _ :: r₁, .capture _ :: r₂ => by simp only [disjoint, disjoint_symm r₁ r₂]
 
 /-- Two disjoint path patterns never accept the same request path. -/
 theorem not_matches_of_disjoint :
     ∀ {p₁ p₂ : List PathSeg} {path : List String},
       disjoint p₁ p₂ = true → matchesPath p₁ path = true → matchesPath p₂ path = false
-  | [], [], _, hd, _
-  | .captureAll _ :: _, .lit _ :: _, _, hd, _
-  | .captureAll _ :: _, .capture _ :: _, _, hd, _
-  | .captureAll _ :: _, .captureAll _ :: _, _, hd, _
+  | [], [], _, hd, _ => by cases hd
+  | [], b :: _, [], hd, _ => by cases b <;> simp_all [disjoint, matchesPath]
+  | [], _ :: _, _ :: _, _, hm => by simp [matchesPath] at hm
+  | a :: _, [], [], hd, _ => by cases a <;> simp_all [disjoint, matchesPath]
+  | a :: _, [], _ :: _, hd, hm => by cases a <;> simp_all [disjoint, matchesPath]
+  | .captureAll _ :: _, b :: _, _, hd, _ => by cases b <;> simp [disjoint] at hd
   | .lit _ :: _, .captureAll _ :: _, _, hd, _
-  | .capture _ :: _, .captureAll _ :: _, _, hd, _
-  | .captureAll _ :: _, [], _, hd, _
-  | [], .captureAll _ :: _, _, hd, _ => by simp [disjoint] at hd
-  | [], .lit _ :: _, [], _, _ | [], .capture _ :: _, [], _, _
-  | .lit _ :: _, [], _ :: _, _, _ | .capture _ :: _, [], _ :: _, _, _ => rfl
-  | [], .lit _ :: _, _ :: _, _, hm | [], .capture _ :: _, _ :: _, _, hm
-  | .lit _ :: _, [], [], _, hm | .capture _ :: _, [], [], _, hm
-  | .lit _ :: _, .lit _ :: _, [], _, hm | .lit _ :: _, .capture _ :: _, [], _, hm
-  | .capture _ :: _, .lit _ :: _, [], _, hm | .capture _ :: _, .capture _ :: _, [], _, hm => by
-    simp [matchesPath] at hm
+  | .capture _ :: _, .captureAll _ :: _, _, hd, _ => by cases hd
   | .lit _ :: _, .lit _ :: _, _ :: _, hd, hm => by
     simp only [disjoint, Bool.or_eq_true, bne_iff_ne] at hd
     simp only [matchesPath, Bool.and_eq_true, beq_iff_eq] at hm ⊢
-    rcases hd with hne | hrest
-    · simp [beq_eq_false_iff_ne.mpr (hm.1 ▸ hne.symm)]
-    · simp [not_matches_of_disjoint hrest hm.2]
+    exact hd.elim (fun hne ↦ by simp [beq_eq_false_iff_ne.mpr (hm.1 ▸ hne.symm)])
+      (fun hr ↦ by simp [not_matches_of_disjoint hr hm.2])
   | .lit _ :: _, .capture _ :: _, _ :: _, hd, hm => by
-    simp only [disjoint] at hd
-    simp only [matchesPath, Bool.and_eq_true] at hm ⊢
+    simp only [disjoint] at hd; simp only [matchesPath, Bool.and_eq_true] at hm ⊢
     exact not_matches_of_disjoint hd hm.2
   | .capture _ :: _, .lit _ :: _, _ :: _, hd, hm => by
-    simp only [disjoint] at hd
-    simp only [matchesPath] at hm ⊢
+    simp only [disjoint] at hd; simp only [matchesPath] at hm ⊢
     simp [not_matches_of_disjoint hd hm]
   | .capture _ :: _, .capture _ :: _, _ :: _, hd, hm => by
-    simp only [disjoint] at hd
-    simp only [matchesPath] at hm ⊢
+    simp only [disjoint] at hd; simp only [matchesPath] at hm ⊢
     exact not_matches_of_disjoint hd hm
+  | .lit _ :: _, .lit _ :: _, [], _, hm | .lit _ :: _, .capture _ :: _, [], _, hm
+  | .capture _ :: _, .lit _ :: _, [], _, hm | .capture _ :: _, .capture _ :: _, [], _, hm => by
+    simp [matchesPath] at hm
 
 end PathPattern
 
@@ -137,9 +126,8 @@ def encodeParts (method : Std.Http.Method) :
     (parts : List RoutePart) → Params parts → HttpRequest HttpBody
   | [], _ => ⟨method, [], [], [], .empty, none⟩
   | part :: rest, p =>
-    let v := ParamsCons.fst part.unitParam p
-    let pr := ParamsCons.snd (defaultOfNoParams rest) p
-    part.encode v (encodeParts method rest pr)
+    part.encode (ParamsCons.fst part.unitParam p)
+      (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p))
 
 /-- Decode all request parameters from `req` given remaining path segments `remPath`. -/
 def decodeParts :
@@ -192,26 +180,20 @@ theorem encodeParts_matchesPath (method : Std.Http.Method) :
       (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p))
     dsimp only [encodeParts, pathPattern] at ih ⊢
     cases hs : part.pathSeg? with
-    | none =>
-      simp only [hs] at hpath
-      simpa [List.filterMap_cons, hs, hpath] using ih
+    | none => simp only [hs] at hpath; simpa [List.filterMap_cons, hs, hpath] using ih
     | some seg =>
       simp only [hs] at hpath
       cases seg with
-      | lit s =>
-        simp only [List.filterMap_cons, hs, hpath, PathPattern.matchesPath, beq_self_eq_true,
-          Bool.true_and]
-        exact ih
+      | lit _ =>
+        simp only [List.filterMap_cons, hs, hpath, PathPattern.matchesPath,
+          beq_self_eq_true, Bool.true_and]; exact ih
       | capture _ =>
-        rcases hpath with ⟨segVal, heq⟩
-        simp only [List.filterMap_cons, hs, heq, PathPattern.matchesPath]
-        exact ih
+        rcases hpath with ⟨_, heq⟩
+        simp only [List.filterMap_cons, hs, heq, PathPattern.matchesPath]; exact ih
       | captureAll _ =>
-        have hnil : rest.filterMap (·.pathSeg?) = [] := by
-          cases hr : rest.filterMap (·.pathSeg?) with
-          | nil => rfl
-          | cons _ _ => simp [pathPattern, hs, hr, pathPatternWF] at hwf
-        simp [hs, hnil, PathPattern.matchesPath]
+        cases hr : rest.filterMap (·.pathSeg?) with
+        | nil => simp [hs, hr, PathPattern.matchesPath]
+        | cons _ _ => simp [pathPattern, hs, hr, pathPatternWF] at hwf
 
 private theorem encodeParts_path_nil (method : Std.Http.Method) :
     ∀ (parts : List RoutePart), LawfulParts parts → pathPattern parts = [] →
@@ -223,16 +205,9 @@ private theorem encodeParts_path_nil (method : Std.Http.Method) :
     | none =>
       have hpath := hl.head.encode_path (ParamsCons.fst part.unitParam p)
         (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p))
-      simp only [hs] at hpath
-      have hpRest : pathPattern rest = [] := by
-        simpa [pathPattern, List.filterMap_cons, hs] using hp
-      dsimp only [encodeParts]
-      rw [hpath, encodeParts_path_nil method rest hl.tail hpRest]
-
-private theorem mem_filterMap_cons_of_mem {α : Type _} {β : Type _} {f : α → Option β}
-    {a : α} {as : List α} {b : β} (hb : b ∈ as.filterMap f) : b ∈ (a :: as).filterMap f := by
-  simp only [List.filterMap_cons]
-  cases f a <;> simp [hb]
+      simp only [hs] at hpath; dsimp only [encodeParts]
+      rw [hpath, encodeParts_path_nil method rest hl.tail
+        (by simpa [pathPattern, List.filterMap_cons, hs] using hp)]
 
 private theorem encodeParts_emptyAt (method : Std.Http.Method) :
     ∀ (parts : List RoutePart), LawfulParts parts → parts.all (·.wf) = true →
@@ -246,7 +221,7 @@ private theorem encodeParts_emptyAt (method : Std.Http.Method) :
       (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p)) hsn
       (fun s₀ hs₀ ↦ hdisj s₀ (by simp [hs₀]))
     have hempty := encodeParts_emptyAt method rest hl.tail hwf.2 s hsn
-      (fun s₀ hs₀ ↦ hdisj s₀ (mem_filterMap_cons_of_mem hs₀))
+      (fun s₀ hs₀ ↦ hdisj s₀ (by simp only [List.filterMap_cons]; split <;> simp [hs₀]))
       (ParamsCons.snd (defaultOfNoParams rest) p)
     cases s with
     | body => trivial
@@ -255,10 +230,11 @@ private theorem encodeParts_emptyAt (method : Std.Http.Method) :
 /-- Well-formed parts have a well-formed static path pattern. -/
 theorem partsWF_pathPatternWF {parts : List RoutePart} (hwf : partsWF parts = true) :
     pathPatternWF (pathPattern parts) = true := by
-  simp only [partsWF, Bool.and_eq_true] at hwf
-  exact hwf.1.1.1
+  simp only [partsWF, Bool.and_eq_true] at hwf; exact hwf.1.1.1
 
-private theorem partsWF_cons {part : RoutePart} {rest : List RoutePart}
+/-- Decompose `partsWF (part :: rest)` into tail well-formedness, path WF, head WF, and slot
+disjointness. -/
+theorem partsWF_cons {part : RoutePart} {rest : List RoutePart}
     (hwf : partsWF (part :: rest) = true) :
     partsWF rest = true ∧
       pathPatternWF (pathPattern (part :: rest)) = true ∧
@@ -280,14 +256,10 @@ private theorem partsWF_cons {part : RoutePart} {rest : List RoutePart}
       (rest.filterMap (·.slot?)).Pairwise (fun a b ↦ a.disjoint b = true) := by
     simp only [List.filterMap_cons] at hslot
     cases hps : part.slot? with
-    | none =>
-      refine ⟨(fun _ h ↦ nomatch h), ?_⟩
-      simpa [hps] using hslot
+    | none => exact ⟨(fun _ h ↦ nomatch h), by simpa [hps] using hslot⟩
     | some s₁ =>
       simp only [hps, List.pairwise_cons] at hslot
-      refine ⟨fun s heq s₂ hs₂ ↦ ?_, hslot.2⟩
-      cases heq
-      exact hslot.1 s₂ hs₂
+      exact ⟨fun _ heq s₂ hs₂ ↦ by cases heq; exact hslot.1 s₂ hs₂, hslot.2⟩
   exact ⟨by simp [partsWF, pathPatternWF_tail hpp, hcapR, hrwf, hslotPair.2],
     hpp, hpwf, hslotPair.1⟩
 
@@ -302,36 +274,27 @@ private theorem decodeParts_encodeParts_aux (method : Std.Http.Method) :
     obtain ⟨hwfRest, hpp, hpwf, hdisj⟩ := partsWF_cons hwf
     have hwfAll : rest.all (·.wf) = true := by
       simp only [partsWF, Bool.and_eq_true] at hwfRest; exact hwfRest.1.2
-    have hdec1 : part.decode
-        (part.encode (ParamsCons.fst part.unitParam p)
-          (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p))).path req =
-        .ok (ParamsCons.fst part.unitParam p,
-          (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p)).path) :=
-      hl.head.decode_encode hpwf (ParamsCons.fst part.unitParam p)
-        (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p)) req
-        (fun n hs ↦ by
-          have hnil : pathPattern rest = [] := by
-            simp only [pathPattern, List.filterMap_cons, hs] at hpp ⊢
-            cases hr : rest.filterMap (·.pathSeg?) with
-            | nil => rfl
-            | cons _ _ => simp [hr, pathPatternWF] at hpp
-          exact encodeParts_path_nil method rest hl.tail hnil _)
+    let v := ParamsCons.fst part.unitParam p
+    let pr := ParamsCons.snd (defaultOfNoParams rest) p
+    let encR := encodeParts method rest pr
+    have hdec1 : part.decode (part.encode v encR).path req = .ok (v, encR.path) :=
+      hl.head.decode_encode hpwf v encR req
+        (fun _ hs ↦ encodeParts_path_nil method rest hl.tail (by
+          simp only [pathPattern, List.filterMap_cons, hs] at hpp ⊢
+          cases hr : rest.filterMap (·.pathSeg?) with
+          | nil => rfl | cons _ _ => simp [hr, pathPatternWF] at hpp) pr)
         (fun s hs ↦ hsame s (by simp [hs]))
-        (fun s hs ↦ encodeParts_emptyAt method rest hl.tail hwfAll s
-          (hl.head.slot_norm s hs) (fun s₀ hs₀ ↦ (ReqSlot.disjoint_symm _ _).symm ▸
-            hdisj s hs s₀ hs₀) _)
-    have hdec2 : decodeParts rest
-        (encodeParts method rest (ParamsCons.snd (defaultOfNoParams rest) p)).path req =
-        .ok (ParamsCons.snd (defaultOfNoParams rest) p) :=
-      decodeParts_encodeParts_aux method rest hl.tail hwfRest _ req fun s hs ↦
-        (hsame s (mem_filterMap_cons_of_mem hs)).trans
-          (hl.head.encode_frame hpwf s (ParamsCons.fst part.unitParam p) _
-            (by
-              rcases List.mem_filterMap.mp hs with ⟨p₀, hp₀, hp₀s⟩
-              exact (hl.tail.lawful p₀ hp₀).slot_norm s hp₀s)
-            (fun s₀ hs₀ ↦ hdisj s₀ hs₀ s hs))
-    have hmk := ParamsCons.mk_fst_snd part.unitParam (defaultOfNoParams rest) p
-    simp only [encodeParts, decodeParts, hdec1, hdec2, hmk,
+        (fun s hs ↦ encodeParts_emptyAt method rest hl.tail hwfAll s (hl.head.slot_norm s hs)
+          (fun s₀ hs₀ ↦ (ReqSlot.disjoint_symm _ _).symm ▸ hdisj s hs s₀ hs₀) pr)
+    have hdec2 : decodeParts rest encR.path req = .ok pr :=
+      decodeParts_encodeParts_aux method rest hl.tail hwfRest pr req fun s hs ↦
+        (hsame s (by simp only [List.filterMap_cons]; split <;> simp [hs])).trans
+          (hl.head.encode_frame hpwf s v encR (by
+            rcases List.mem_filterMap.mp hs with ⟨p₀, hp₀, hp₀s⟩
+            exact (hl.tail.lawful p₀ hp₀).slot_norm s hp₀s) (fun s₀ hs₀ ↦ hdisj s₀ hs₀ s hs))
+    dsimp only [v, pr, encR] at hdec1 hdec2
+    simp only [encodeParts, decodeParts, hdec1, hdec2,
+      ParamsCons.mk_fst_snd part.unitParam (defaultOfNoParams rest) p,
       bind, Except.bind, pure, Except.pure]
 
 /-- Decoding an encoded request always recovers the exact typed request parameters

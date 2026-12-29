@@ -243,14 +243,12 @@ theorem requestLoggingMiddleware_noninterference
         req
     resp.status = (srv req).status ∧ resp.body = (srv req).body := by
   dsimp only [Handler.comp_apply, Middleware.apply, requestLoggingMiddleware, resolveRequestId]
-  cases h : lookupHeaderAll req.headers "x-request-id" with
+  cases lookupHeaderAll req.headers "x-request-id" with
   | nil => exact ⟨rfl, rfl⟩
-  | cons a rest =>
-    cases rest with
+  | cons a rest => cases rest with
     | nil =>
-      by_cases hv : isValidRequestId a
-      · simp only [hv]; exact ⟨rfl, rfl⟩
-      · simp only [hv]; exact ⟨rfl, rfl⟩
+      by_cases hv : isValidRequestId a = true <;>
+        simp only [hv, ↓reduceIte, Bool.false_eq_true] <;> exact ⟨rfl, rfl⟩
     | cons _ _ => exact ⟨rfl, rfl⟩
 
 /-- Combined logging and metrics observability preserves response status and body identically. -/
@@ -284,27 +282,28 @@ open PFunctor PolyFunServer.Api
 def jsonLogSink (ev : RequestLogEvent) : IO Unit :=
   IO.println ev.toJson.compress
 
+private def emitLog (sink : RequestLogEvent → IO Unit) (reqId : String)
+    (req : HttpRequest HttpBody) (status : UInt16) (t0 : Nat) : IO Unit := do
+  let ev := mkRequestLogEvent reqId req status t0 (← IO.monoMsNow)
+  try sink ev catch _ => pure ()
+
 /-- Wrap an `IO` HTTP handler with request-ID propagation, monotonic latency measurement, and
 structured logging via `sink` (including exceptions logged with status `500`). -/
 def withRequestLogging (handler : Handler IO (HttpWire HttpBody))
     (sink : RequestLogEvent → IO Unit := jsonLogSink) :
     IO (Handler IO (HttpWire HttpBody)) := do
   let nextIdRef ← IO.mkRef (0 : Nat)
-  let genId : IO String := do
-    let n ← nextIdRef.modifyGet fun c ↦ (c + 1, c + 1)
-    pure s!"req-{n}"
+  let genId : IO String := (s!"req-{·}") <$> nextIdRef.modifyGet fun c ↦ (c + 1, c + 1)
   pure ⟨fun req ↦ do
     let reqId ← resolveRequestId req genId
     let t0 ← IO.monoMsNow
     try
       let resp ← handler req
-      let ev := mkRequestLogEvent reqId req resp.status.toCode t0 (← IO.monoMsNow)
-      try sink ev catch _ => pure ()
+      emitLog sink reqId req resp.status.toCode t0
       pure { resp with
         headers := ("x-request-id", reqId) :: stripHeader resp.headers "x-request-id" }
     catch err =>
-      let ev := mkRequestLogEvent reqId req 500 t0 (← IO.monoMsNow)
-      try sink ev catch _ => pure ()
+      emitLog sink reqId req 500 t0
       throw err⟩
 
 /-- Thread-safe server metrics collector backed by `Std.Mutex`. -/
@@ -349,17 +348,20 @@ def withMetrics (metrics : ServerMetrics) (handler : Handler IO (HttpWire HttpBo
       metrics.onError ((← IO.monoMsNow) - t0)
       throw err⟩
 
+private def tryAcquireSlot (ref : Std.Mutex Nat) (maxConcurrent : Nat) : IO Bool :=
+  ref.atomically do
+    let cur ← get
+    if cur ≥ maxConcurrent then pure false
+    else set (cur + 1); pure true
+
 /-- Enforce a hard cap on concurrently executing requests using a `Std.Mutex` counter. -/
 def withServerConcurrencyCap (maxConcurrent : Nat) (retryAfterSecs : Nat := 1)
     (handler : Handler IO (HttpWire HttpBody)) :
     IO (Handler IO (HttpWire HttpBody)) := do
   let inFlightRef ← Std.Mutex.new (0 : Nat)
   pure ⟨fun req ↦ do
-    let acquired ← inFlightRef.atomically do
-      let cur ← get
-      if cur ≥ maxConcurrent then pure false
-      else set (cur + 1); pure true
-    if !acquired then pure (serviceUnavailableResponse retryAfterSecs)
+    if !(← tryAcquireSlot inFlightRef maxConcurrent) then
+      pure (serviceUnavailableResponse retryAfterSecs)
     else
       try handler req
       finally inFlightRef.atomically (modify fun c ↦ c - 1)⟩
@@ -422,11 +424,8 @@ def withBoundedRequestTimeout (maxConcurrent : Nat) (timeoutMs : Nat)
   let inFlightRef ← Std.Mutex.new (0 : Nat)
   pure ⟨fun req ↦ do
     if timeoutMs == 0 then return gatewayTimeoutResponse 0
-    let acquired ← inFlightRef.atomically do
-      let cur ← get
-      if cur ≥ maxConcurrent then pure false
-      else set (cur + 1); pure true
-    if !acquired then return serviceUnavailableResponse retryAfterSecs
+    if !(← tryAcquireSlot inFlightRef maxConcurrent) then
+      return serviceUnavailableResponse retryAfterSecs
     raceWithTimer timeoutMs (handler req) (inFlightRef.atomically (modify fun c ↦ c - 1))⟩
 
 /-- Run an `IO` HTTP handler with a cancellable libuv wall-clock deadline (`timeoutMs`, full

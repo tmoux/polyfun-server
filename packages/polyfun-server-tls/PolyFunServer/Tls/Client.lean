@@ -24,22 +24,16 @@ def dialTls (ctx : TlsClientCtx) (cfg : TlsClientConfig)
     (connectTimeoutMs? : Option Nat := cfg.toClientConfig.connectTimeoutMs) :
     Async (Except TransportError (TlsChannel Socket.Client)) := do
   -- Validate serverName and allocate the TLS engine before opening a TCP socket.
-  let engine ←
-    try pure (Except.ok (← tlsEngineNewClient ctx cfg.serverName))
-    catch err => pure (Except.error (TransportError.connectFailed (toString err)))
-  let engine ← match engine with
-    | .ok e => pure e
-    | .error err => return .error err
+  let engine ← try tlsEngineNewClient ctx cfg.serverName catch err =>
+    return .error (.connectFailed (toString err))
   let deadlineMs? ← (computeDeadlineMs connectTimeoutMs? : IO (Option Nat))
-  let sock? ← connectTarget cfg.toClientConfig connectTimeoutMs?
-  match sock? with
+  match ← connectTarget cfg.toClientConfig connectTimeoutMs? with
   | .error err =>
     try tlsEngineClose engine catch _ => pure ()
     return .error err
   | .ok sock =>
-    let writeSem ← Std.Semaphore.new 1
-    let closed ← IO.mkRef false
-    let ch : TlsChannel Socket.Client := { transport := sock, engine, writeSem, closed }
+    let ch : TlsChannel Socket.Client :=
+      { transport := sock, engine, writeSem := ← Std.Semaphore.new 1, closed := ← IO.mkRef false }
     let rem? ← (effectiveTimeoutMs connectTimeoutMs? deadlineMs? : IO (Option Nat))
     try
       ch.handshake rem?
@@ -47,8 +41,7 @@ def dialTls (ctx : TlsClientCtx) (cfg : TlsClientConfig)
     catch err =>
       try ch.close catch _ => pure ()
       let msg := toString err
-      if msg == handshakeTimeoutErrorMsg then return .error .timedOut
-      else return .error (.connectFailed msg)
+      return .error (if msg == handshakeTimeoutErrorMsg then .timedOut else .connectFailed msg)
 
 /-- Keep-alive HTTPS/1.1 connection pool backed by a reusable `TlsClientCtx`. -/
 abbrev TlsPool : Type := TransportPool (TlsChannel Socket.Client)
@@ -94,37 +87,19 @@ def sendHttpsRequestWithCtx (ctx : TlsClientCtx) (cfg : TlsClientConfig)
         try
           let outcome ← exchangeOverTransport httpCfg ch req head reqBytes false deadlineMs?
           return outcome.result.map Prod.fst
-        finally
-          ch.close
+        finally ch.close
 
 /-- Send a single HTTP/1.1 request over TLS (OpenSSL) and parse the response. -/
 def sendHttpsRequest (cfg : TlsClientConfig) (req : HttpRequest HttpBody) :
     IO (Except TransportError (HttpResponse HttpBody)) := do
-  let ctx ←
-    try pure (Except.ok (← tlsClientCtxNew cfg.caCertPath cfg.insecureSkipVerify))
-    catch err => pure (Except.error (TransportError.connectFailed (toString err)))
-  match ctx with
-  | .error err => return .error err
-  | .ok c => sendHttpsRequestWithCtx c cfg req
-
-/-- `PFunctor.Handler` sending HTTPS/1.1 requests over a reusable `TlsClientCtx`. -/
-@[expose, simps]
-def httpsClientWithCtx (ctx : TlsClientCtx) (cfg : TlsClientConfig) :
-    Handler (ExceptT TransportError IO) (HttpWire HttpBody) where
-  toFun req := ExceptT.mk (sendHttpsRequestWithCtx ctx cfg req)
+  let ctx ← try tlsClientCtxNew cfg.caCertPath cfg.insecureSkipVerify catch err =>
+    return .error (.connectFailed (toString err))
+  sendHttpsRequestWithCtx ctx cfg req
 
 /-- `PFunctor.Handler` sending requests over HTTPS/1.1 using OpenSSL. -/
 @[expose, simps]
 def httpsClient (cfg : TlsClientConfig) :
     Handler (ExceptT TransportError IO) (HttpWire HttpBody) where
   toFun req := ExceptT.mk (sendHttpsRequest cfg req)
-
-/-- Construct a unified `HttpClient` sending HTTPS/1.1 requests over a fresh TLS connection. -/
-def tlsHttpClient (cfg : TlsClientConfig) : HttpClient where
-  send := sendHttpsRequest cfg
-
-/-- Construct a unified `HttpClient` reusing an existing `TlsClientCtx`. -/
-def tlsHttpClientWithCtx (ctx : TlsClientCtx) (cfg : TlsClientConfig) : HttpClient where
-  send := sendHttpsRequestWithCtx ctx cfg
 
 end PolyFunServer.Tls

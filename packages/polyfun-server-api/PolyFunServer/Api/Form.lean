@@ -89,10 +89,11 @@ private theorem decodeFormEntry_encode (k v : String) :
       (percentEncode k).toList ++ '=' :: (percentEncode v).toList := by
     simp [String.toList_append, List.append_assoc]
   unfold decodeFormEntry
-  rw [hlist, splitFirstChar_append_sep '=' _ _ (eq_not_mem_percentEncode k)]
-  simp only [String.ofList_toList, plusToSpace_of_not_mem _ (plus_not_mem_percentEncode k),
-    plusToSpace_of_not_mem _ (plus_not_mem_percentEncode v), percentDecode_percentEncode,
-    bind, Except.bind, pure, Except.pure]
+  rw [hlist, splitFirstChar_append_sep '=' _ _ (char_not_mem_percentEncode '=' (by decide) k)]
+  simp only [String.ofList_toList,
+    plusToSpace_of_not_mem _ (char_not_mem_percentEncode '+' (by decide) k),
+    plusToSpace_of_not_mem _ (char_not_mem_percentEncode '+' (by decide) v),
+    percentDecode_percentEncode, bind, Except.bind, pure, Except.pure]
 
 /-- Decoding an encoded `UrlEncodedForm` always recovers the exact original form. -/
 theorem decodeFormUrlEncoded_encodeFormUrlEncoded (form : UrlEncodedForm) :
@@ -115,7 +116,8 @@ theorem decodeFormUrlEncoded_encodeFormUrlEncoded (form : UrlEncodedForm) :
       intro xs hxs; simp only [pairs, List.mem_map] at hxs
       rcases hxs with ⟨_, ⟨⟨k, v⟩, _, rfl⟩, rfl⟩
       simp only [String.toList_append, List.mem_append, not_or]
-      exact ⟨⟨amp_not_mem_percentEncode k, by decide⟩, amp_not_mem_percentEncode v⟩
+      exact ⟨⟨char_not_mem_percentEncode '&' (by decide) k, by decide⟩,
+        char_not_mem_percentEncode '&' (by decide) v⟩
     have hmap : ∀ (fs : List (String × String)),
         (fs.map fun (k, v) ↦ (percentEncode k ++ "=" ++ percentEncode v).toList).mapM
           decodeFormEntry = .ok fs := fun fs ↦ by

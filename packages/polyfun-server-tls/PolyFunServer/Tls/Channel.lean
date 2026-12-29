@@ -60,39 +60,49 @@ private def withWriteLock {t α : Type} (ch : TlsChannel t) (action : Async α) 
   await (← ch.writeSem.acquire)
   try action finally ch.writeSem.release
 
+/-- Race `base` against optional cancellation and deadline selectors. -/
+private def selectWithCancelAndDeadline {α : Type} (base : Array (Selectable α))
+    (deadlineMs? : Option Nat) (cancel? : Option (Selector Unit))
+    (onCancel : Async α) : Async α := do
+  let mut sels := base
+  if let some cancelSel := cancel? then
+    sels := sels.push (.case cancelSel fun _ ↦ onCancel)
+  if let some dl := deadlineMs? then
+    let now ← IO.monoMsNow
+    if now ≥ dl then throw (IO.userError handshakeTimeoutErrorMsg)
+    let sleepSel ← Selector.sleep (.ofNat (min (dl - now) (UInt64.size - 1)))
+    sels := sels.push (.case sleepSel fun _ ↦ throw (IO.userError handshakeTimeoutErrorMsg))
+  Selectable.one sels
+
+/-- Drain pending encrypted bytes from `wbio` and send them on `transport` (caller holds lock). -/
+private def flushOutUnlocked {t : Type} [Std.Http.Transport t]
+    (ch : TlsChannel t) : Async Unit := do
+  let out ← tlsEngineDrainOut ch.engine
+  if !out.isEmpty then Std.Http.Transport.sendAll ch.transport #[out]
+
 /-- Drain pending encrypted bytes from `wbio` and send them in order under `writeSem`. -/
 private def flushOut {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) : Async Unit :=
-  ch.withWriteLock do
-    let out ← tlsEngineDrainOut ch.engine
-    if !out.isEmpty then
-      Std.Http.Transport.sendAll ch.transport #[out]
+  ch.withWriteLock ch.flushOutUnlocked
 
 /-- Flush pending handshake output bounded by `deadlineMs?` and `cancel?`. -/
 private def flushOutBounded {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
     (deadlineMs? : Option Nat) (cancel? : Option (Selector Unit)) : Async Unit := do
-  if deadlineMs?.isNone && cancel?.isNone then
-    return ← ch.flushOut
+  if deadlineMs?.isNone && cancel?.isNone then return ← ch.flushOut
   let prom ← (IO.Promise.new (α := Except IO.Error Unit) : IO _)
   let claimed ← (IO.mkRef false : IO (IO.Ref Bool))
-  let mut sels : Array (Selectable Unit) :=
+  let base : Array (Selectable Unit) :=
     #[.case { tryFn := pure none
-              registerFn := fun w ↦ do
+              registerFn := fun w ↦
                 IO.chainTask prom.result? fun
                   | none => pure ()
                   | some r => w.race (pure ()) (fun p ↦ p.resolve r)
               unregisterFn := pure () } (fun () ↦ pure ())]
-  if let some cancelSel := cancel? then
-    sels := sels.push (.case cancelSel (fun _ ↦ throw (IO.userError "TLS handshake cancelled")))
-  if let some dl := deadlineMs? then
-    let now ← IO.monoMsNow
-    if now ≥ dl then throw (IO.userError handshakeTimeoutErrorMsg)
-    let rem := min (dl - now) (UInt64.size - 1)
-    let sleepSel ← Selector.sleep (.ofNat rem)
-    sels := sels.push (.case sleepSel (fun _ ↦ throw (IO.userError handshakeTimeoutErrorMsg)))
   Std.Async.background do
     let res ← try pure (Except.ok (← ch.flushOut)) catch err => pure (Except.error err)
     if !(← (claimed.swap true : IO Bool)) then prom.resolve res
-  try Selectable.one sels
+  try
+    selectWithCancelAndDeadline base deadlineMs? cancel?
+      (throw (IO.userError "TLS handshake cancelled"))
   finally let _ ← (claimed.swap true : IO Bool)
 
 /-- Read one encrypted wire chunk during handshake, honoring optional timeout and cancellation. -/
@@ -100,17 +110,9 @@ private def recvHandshakeChunk {t : Type} [Std.Http.Transport t] (ch : TlsChanne
     (deadlineMs? : Option Nat) (cancel? : Option (Selector Unit)) : Async (Option ByteArray) := do
   if deadlineMs?.isNone && cancel?.isNone then
     return ← Std.Http.Transport.recv ch.transport 16384
-  let mut sels : Array (Selectable (Option (Option ByteArray))) :=
+  let base : Array (Selectable (Option (Option ByteArray))) :=
     #[.case (Std.Http.Transport.recvSelector ch.transport 16384) (fun x ↦ pure (some x))]
-  if let some cancelSel := cancel? then
-    sels := sels.push (.case cancelSel (fun _ ↦ pure none))
-  if let some dl := deadlineMs? then
-    let now ← IO.monoMsNow
-    if now ≥ dl then throw (IO.userError handshakeTimeoutErrorMsg)
-    let rem := min (dl - now) (UInt64.size - 1)
-    let sleepSel ← Selector.sleep (.ofNat rem)
-    sels := sels.push (.case sleepSel (fun _ ↦ throw (IO.userError handshakeTimeoutErrorMsg)))
-  match ← Selectable.one sels with
+  match ← selectWithCancelAndDeadline base deadlineMs? cancel? (pure none) with
   | some chunk => pure chunk
   | none => throw (IO.userError "TLS handshake cancelled")
 
@@ -225,9 +227,7 @@ def sendAll {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) (chunks : Arra
       let slice := if off == 0 && stop == chunk.size then chunk else chunk.extract off stop
       ch.withWriteLock do
         tlsEngineWrite ch.engine slice
-        let out ← tlsEngineDrainOut ch.engine
-        if !out.isEmpty then
-          Std.Http.Transport.sendAll ch.transport #[out]
+        ch.flushOutUnlocked
       off := stop
 
 /-- Send TLS `close_notify` and half-close the underlying transport under `writeSem`. -/
@@ -236,9 +236,7 @@ def shutdown {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) : Async Bool 
     if ← ch.closed.get then return false
     try
       let _ ← tlsEngineShutdown ch.engine
-      let out ← tlsEngineDrainOut ch.engine
-      if !out.isEmpty then
-        Std.Http.Transport.sendAll ch.transport #[out]
+      ch.flushOutUnlocked
       Std.Http.Transport.shutdown ch.transport
     catch _ =>
       pure false

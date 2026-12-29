@@ -64,10 +64,14 @@ abbrev stateTag : SvcState → Option String :=
 
 /-! ## Declarative `routes` (stateless, stateful, two-index, private, mounts) -/
 
-/-- Public routes declared via `routes`. -/
+/-- Public routes declared via `routes` using slash-delimited path literals. -/
 routes PubRoutes where
   /-- Liveness probe. -/
-  health : GET "health" => PlainText
+  health : GET "/health" => PlainText
+  /-- Root route exercising `"/"`. -/
+  root : GET "/" => PlainText
+  /-- Multi-segment static path literal. -/
+  keys : GET "/auth/public-keys" => String
   /-- Echo endpoint with query and header extractors. -/
   echo : POST "echo" [Query "tag" (Option String), Body String] => Created String
     | summary "Echo payload"
@@ -105,10 +109,14 @@ routes HandoffRoutes (Nat -> String) where
   advance : POST "next" [Body String] => String
     | consume fun n s ↦ s!"{n}:{s}"
 
-/-- Mounted composite session routes. -/
+/-- Mounted composite session routes with slash-delimited mount prefix. -/
 routes AppRoutes (SvcState) where
-  mount auth at "auth" => AuthRoutes
-  mount items at "items" | borrow SvcState.activePreview => ItemRoutes
+  mount auth at "/auth" => AuthRoutes
+  mount items at "/v1/items" | borrow SvcState.activePreview => ItemRoutes
+
+/-- Borrow-only mounted session routes for `VerifiedServiceGroup.allBorrow`. -/
+routes BorrowOnlyRoutes (SvcState) where
+  mount items at "/items" | borrow SvcState.activePreview => ItemRoutes
 
 /-- Focused unlawful sub-group test (transition-only inner route). -/
 routes LockOnly (SvcState) where
@@ -121,27 +129,36 @@ routes FocusedWrap (SvcState) where
 private routes SecretRoutes where
   ping : GET "ping" => PlainText
 
-/-! ## `service` declarations (`VerifiedService`) -/
+/-! ## `service` declarations (`VerifiedServiceGroup`) -/
 
 /-- Dual-API verified service combining `PubRoutes` and `AppRoutes`. -/
 service AppService (SvcState, .anon) where
   | public  := PubRoutes.routes
   | session := AppRoutes.routes
 
-/-- Stateless verified service. -/
+/-- Stateless verified service (omits `| session`). -/
 service HealthService where
   | public := PubRoutes.routes
 
+/-- Session-only borrow-only verified service (omits `| public`). -/
+service BorrowOnlyService (SvcState, .anon) where
+  | session := BorrowOnlyRoutes.routes
+
 example : Protocol.{0, 0, 0} SvcState := AppService.protocol
+example : ∀ s r, BorrowOnlyService.protocol.usage s r = .borrow := BorrowOnlyService.allBorrow
 example : AppService.publicVerified.api.Lawful := inferInstance
 example : AppService.sessionVerified.api.Lawful := inferInstance
 
 def pubHandlers : ApiGroup.Server Id PubRoutes.routes :=
   { health := (PlainText.mk "ok" : Id PlainText)
+    root := (PlainText.mk "root" : Id PlainText)
+    keys := ("keys" : Id String)
     echo := fun _ body ↦ (body : Id String) }
 
 def pubHandlersIO : ApiGroup.Server IO PubRoutes.routes :=
   { health := return "ok"
+    root := return "root"
+    keys := return "keys"
     echo := fun _ body ↦ pure body }
 
 def authHandlersIO : ApiGroup.Server IO AuthRoutes.routes :=
@@ -151,23 +168,34 @@ def authHandlersIO : ApiGroup.Server IO AuthRoutes.routes :=
     whoami := fun u ↦ pure u
     logout := fun _ ↦ pure () }
 
+def appHandlersIO : AppService.Server IO :=
+  { pub := pubHandlersIO
+    session :=
+      { auth := authHandlersIO
+        items :=
+          { list := fun _ ↦ pure []
+            get := fun _ _ ↦ pure ⟨"item", rfl⟩
+            del := fun _ _ ↦ pure () } } }
+
 example (req : PubRoutes.api.toPFunctor.A) :
     ((httpClient PubRoutes.api).andThen (httpServer PubRoutes.api)).apply
       (ApiGroup.toPFunctorHandler pubHandlers) req =
       Except.ok <$> ApiGroup.toPFunctorHandler pubHandlers req :=
   AppService.publicVerified.roundtrip (ApiGroup.toPFunctorHandler pubHandlers) req
 
-/-! ## `PolicyMatcher` and `ApiGroup.Policies` -/
+/-! ## `PolicyMatcher` and `VerifiedServiceGroup.Policies` -/
 
 def pubCosts : ApiGroup.Policies Nat PubRoutes.routes :=
-  { health := 0, echo := 5 }
+  { health := 0, root := 0, keys := 1, echo := 5 }
 
 def appCosts : ApiGroup.Policies Nat AppRoutes.routes :=
   { auth := { login := 10, lock := 1, child := 3, whoami := 1, logout := 1 }
     items := { list := 1, get := 2, del := 4 } }
 
-def combinedMatcher : PolicyMatcher Nat :=
-  ApiGroup.toPolicyMatcherPair pubCosts appCosts
+def appPolicies : AppService.Policies Nat :=
+  { pub := pubCosts, session := appCosts }
+
+def combinedMatcher : PolicyMatcher Nat := AppService.policyMatcher appPolicies
 
 def pubMatcher : PolicyMatcher Nat := ApiGroup.toPolicyMatcher pubCosts
 
@@ -395,6 +423,13 @@ example : ApiSpec PUnit PUnit := HasApiSpec.toApiSpec ({} : GroupWithUnivV)
 
 end UniverseV
 
+/--
+error: invalid path literal "a//b": empty path segment
+-/
+#guard_msgs in
+routes BadEmptySegRoutes where
+  bad : GET "a//b" => String
+
 /-- `LSpec` suite for `routes`/`service` DSL, `PolicyMatcher`, and guards. -/
 def spec : Spec :=
   describe "Syntax" do
@@ -405,10 +440,14 @@ def spec : Spec :=
       shouldBe (anyState .closed) true
       shouldBe (stateTag .anon) (some "anon")
     it "compiles service specs, descriptions, and trie routing" do
-      shouldBe AppService.describe.length 10
-      shouldBe HealthService.describe.length 2
+      shouldBe AppService.describe.length 12
+      shouldBe HealthService.describe.length 4
       expect ((RouteTrie.compile AppService.sessionApi).matchRequestAt (.active "alice")
-        ⟨.get, ["items", "7"], [], [], .empty, none⟩ |>.toExcept.isOk)
+        ⟨.get, ["v1", "items", "7"], [], [], .empty, none⟩ |>.toExcept.isOk)
+      expect ((RouteTrie.compile AppService.publicApi).matchRequestAt PUnit.unit
+        ⟨.get, [], [], [], .empty, none⟩ |>.toExcept.isOk)
+      expect ((RouteTrie.compile AppService.publicApi).matchRequestAt PUnit.unit
+        ⟨.get, ["auth", "public-keys"], [], [], .empty, none⟩ |>.toExcept.isOk)
       shouldBe (HasApiSpec.toApiSpec ({} : ParamNamedV String)).describe.length 1
       expect OpticWrap.api.borrowSafe
       shouldBe PolyFunServerApiRootTest.api.describe.length 1
@@ -420,7 +459,7 @@ def spec : Spec :=
       shouldBe (combinedMatcher.lookup
         (⟨.post, ["auth", "login"], [], [], (), none⟩ : HttpRequest Unit)) (some 10)
       shouldBe (combinedMatcher.lookup
-        (⟨.delete, ["items", "42"], [], [], (), none⟩ : HttpRequest Unit)) (some 4)
+        (⟨.delete, ["v1", "items", "42"], [], [], (), none⟩ : HttpRequest Unit)) (some 4)
       shouldBe (combinedMatcher.lookup
         (⟨.get, ["unknown"], [], [], (), none⟩ : HttpRequest Unit)) none
       shouldBe (pubMatcher.lookup

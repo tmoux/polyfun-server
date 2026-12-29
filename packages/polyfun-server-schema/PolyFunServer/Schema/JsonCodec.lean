@@ -187,23 +187,4 @@ abbrev Schema.encodeJson : (s : Schema) → s.Denote → Json := Schema.encodeJs
 abbrev Schema.decodeJson : (s : Schema) → Json → Except DecodeError s.Denote :=
   Schema.decodeJsonWith {}
 
-/-- Encode a record spine using default JSON options (`{}`). -/
-abbrev Entries.encodeRecordMap :
-    (fs : Entries) → fs.RecordDenote → Std.TreeMap.Raw String Json compare :=
-  Entries.encodeRecordMapWith {}
-
-/-- Decode a record spine using default JSON options (`{}`). -/
-abbrev Entries.decodeRecordMap :
-    (fs : Entries) → Std.TreeMap.Raw String Json compare → Except DecodeError fs.RecordDenote :=
-  Entries.decodeRecordMapWith {}
-
-/-- Encode a tagged union value using default JSON options (`{}`). -/
-abbrev Entries.encodeTagged : (vs : Entries) → vs.TaggedDenote → Json :=
-  Entries.encodeTaggedWith {}
-
-/-- Decode a tagged union payload using default JSON options (`{}`). -/
-abbrev Entries.decodeTagged :
-    (vs : Entries) → String → Json → Except DecodeError vs.TaggedDenote :=
-  Entries.decodeTaggedWith {}
-
 end PolyFunServer.Schema

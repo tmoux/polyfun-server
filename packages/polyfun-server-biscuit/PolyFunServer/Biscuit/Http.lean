@@ -1,6 +1,8 @@
 import PolyFunServer.Biscuit
 import PolyFunServer.Api
 import PolyFunServer.Auth.Http
+import PolyFunServer.Http.App
+import PolyFunServer.Http.Clock
 
 /-!
 # Opt-in HTTP and `ApiSpec` Biscuit authorization middleware (`PolyFunServer.Biscuit.Http`)
@@ -112,6 +114,17 @@ def biscuitVerifyEffectHandler {S : Type} (api : ApiSpec S S)
     let facts := httpRequestFacts p.1 ++ apiRouteFacts api p.1 ++ (← extraFacts p.1)
     verifyBiscuitToVerifiedIO suite kr cfg p.2 facts
 
+/-- Enforce segment count limit and parse/strip the Bearer Biscuit token header. -/
+private def parseBiscuitBearerReq (bearerCfg : BearerConfig)
+    (maxSegments maxTokenBytes : Nat) (req : HttpRequest HttpBody) :
+    Except (HttpResponse HttpBody) (Envelope BiscuitToken (HttpRequest HttpBody)) :=
+  if req.path.length > maxSegments then
+    .error (tagAuthErrorHeader bearerCfg "bad_request"
+      (HttpError.badRequest "request path exceeds maximum segment count"))
+  else
+    (parseBearerRequest bearerCfg (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req).mapError
+      fun msg ↦ tagAuthErrorHeader bearerCfg "bad_token" (HttpError.unauthorized msg)
+
 /-- Pure middleware enforcing Biscuit Datalog policies before delegating to `inner`. Rejects
 paths exceeding `maxSegments` with `400 Bad Request` (no silent truncation) and oversized bearer
 tokens exceeding `maxTokenBytes` before base64url decoding. -/
@@ -121,18 +134,13 @@ def biscuitPolicyMiddleware (bearerCfg : BearerConfig := {})
     (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes) :
     Middleware (HttpWire HttpBody) (BiscuitVerifyE + HttpWire HttpBody) where
   toFun req :=
-    if req.path.length > maxSegments then
-      FreeM.pure (tagAuthErrorHeader bearerCfg "bad_request"
-        (HttpError.badRequest "request path exceeds maximum segment count"))
-    else
-      match parseBearerRequest bearerCfg (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req with
-      | .error msg =>
-        FreeM.pure (tagAuthErrorHeader bearerCfg "bad_token" (HttpError.unauthorized msg))
-      | .ok ⟨none, _⟩ => FreeM.lift (P := BiscuitVerifyE + HttpWire HttpBody) (Sum.inr req)
-      | .ok ⟨some tok, _⟩ =>
-        FreeM.liftBind (P := BiscuitVerifyE + HttpWire HttpBody) (Sum.inl (req, tok)) fun
-          | .error err => FreeM.pure (biscuitErrorToHttpResponse bearerCfg err)
-          | .ok _ => FreeM.lift (P := BiscuitVerifyE + HttpWire HttpBody) (Sum.inr req)
+    match parseBiscuitBearerReq bearerCfg maxSegments maxTokenBytes req with
+    | .error resp => FreeM.pure resp
+    | .ok ⟨none, _⟩ => FreeM.lift (P := BiscuitVerifyE + HttpWire HttpBody) (Sum.inr req)
+    | .ok ⟨some tok, _⟩ =>
+      FreeM.liftBind (P := BiscuitVerifyE + HttpWire HttpBody) (Sum.inl (req, tok)) fun
+        | .error err => FreeM.pure (biscuitErrorToHttpResponse bearerCfg err)
+        | .ok _ => FreeM.lift (P := BiscuitVerifyE + HttpWire HttpBody) (Sum.inr req)
 
 /-- `biscuitPolicyMiddleware` performs at most one verification and one inner request call. -/
 theorem biscuitPolicyMiddleware_withinCharge (bearerCfg : BearerConfig := {})
@@ -140,18 +148,14 @@ theorem biscuitPolicyMiddleware_withinCharge (bearerCfg : BearerConfig := {})
     (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes) (cVerify cInner : Nat) :
     (biscuitPolicyMiddleware bearerCfg maxSegments maxTokenBytes).WithinCharge
       (Sum.elim (fun _ ↦ cVerify) (fun _ ↦ cInner)) (fun _ ↦ cVerify + cInner) := by
-  intro req
-  simp only [biscuitPolicyMiddleware_apply]
-  split
-  · exact Nat.zero_le _
-  · cases parseBearerRequest bearerCfg (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req with
-    | error _ => exact Nat.zero_le _
-    | ok env =>
-      rcases env with ⟨_ | _, _⟩
-      · simp
-      · simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inl, Nat.zero_add]
-        refine ⟨Nat.le_add_right _ _, fun r ↦ ?_⟩
-        cases r <;> simp
+  intro req; simp only [biscuitPolicyMiddleware_apply]
+  cases parseBiscuitBearerReq bearerCfg maxSegments maxTokenBytes req with
+  | error _ => exact Nat.zero_le _
+  | ok env =>
+    rcases env with ⟨_ | _, _⟩
+    · simp
+    · simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inl, Nat.zero_add]
+      exact ⟨Nat.le_add_right _ _, fun | .error _ => by simp | .ok _ => by simp⟩
 
 /-- Session-layer wire signature for single-pass Biscuit authentication. -/
 abbrev BiscuitStatelessF : PFunctor.{0, 0} :=
@@ -171,25 +175,20 @@ def biscuitBearerServerMiddleware {S : Type} (api : ApiSpec S S) (bearerCfg : Be
     (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes) :
     Middleware (HttpWire HttpBody) (BiscuitVerifyE + BiscuitStatelessF) where
   toFun req :=
-    if req.path.length > maxSegments then
-      FreeM.pure (tagAuthErrorHeader bearerCfg "bad_request"
-        (HttpError.badRequest "request path exceeds maximum segment count"))
-    else
-      match parseBearerRequest bearerCfg (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req with
-      | .error msg =>
-        FreeM.pure (tagAuthErrorHeader bearerCfg "bad_token" (HttpError.unauthorized msg))
-      | .ok ⟨none, bodyReq⟩ =>
-        FreeM.liftBind (P := BiscuitVerifyE + BiscuitStatelessF) (Sum.inr ⟨none, bodyReq⟩) fun
-          | .error err => FreeM.pure (authErrorToHttpResponse api bearerCfg false bodyReq err)
-          | .ok acc => FreeM.pure (attachSessionToken bearerCfg acc)
-      | .ok ⟨some tok, bodyReq⟩ =>
-        FreeM.liftBind (P := BiscuitVerifyE + BiscuitStatelessF) (Sum.inl (req, tok)) fun
-          | .error err => FreeM.pure (biscuitErrorToHttpResponse bearerCfg err)
-          | .ok verified =>
-            FreeM.liftBind (P := BiscuitVerifyE + BiscuitStatelessF)
-              (Sum.inr ⟨some (.verified verified), bodyReq⟩) fun
-                | .error err => FreeM.pure (authErrorToHttpResponse api bearerCfg true bodyReq err)
-                | .ok acc => FreeM.pure (attachSessionToken bearerCfg acc)
+    match parseBiscuitBearerReq bearerCfg maxSegments maxTokenBytes req with
+    | .error resp => FreeM.pure resp
+    | .ok ⟨none, bodyReq⟩ =>
+      FreeM.liftBind (P := BiscuitVerifyE + BiscuitStatelessF) (Sum.inr ⟨none, bodyReq⟩) fun
+        | .error err => FreeM.pure (authErrorToHttpResponse api bearerCfg false bodyReq err)
+        | .ok acc => FreeM.pure (attachSessionToken bearerCfg acc)
+    | .ok ⟨some tok, bodyReq⟩ =>
+      FreeM.liftBind (P := BiscuitVerifyE + BiscuitStatelessF) (Sum.inl (req, tok)) fun
+        | .error err => FreeM.pure (biscuitErrorToHttpResponse bearerCfg err)
+        | .ok verified =>
+          FreeM.liftBind (P := BiscuitVerifyE + BiscuitStatelessF)
+            (Sum.inr ⟨some (.verified verified), bodyReq⟩) fun
+              | .error err => FreeM.pure (authErrorToHttpResponse api bearerCfg true bodyReq err)
+              | .ok acc => FreeM.pure (attachSessionToken bearerCfg acc)
 
 /-- `biscuitBearerServerMiddleware` performs at most one verify and one session call. -/
 theorem biscuitBearerServerMiddleware_withinCharge {S : Type} (api : ApiSpec S S)
@@ -197,25 +196,17 @@ theorem biscuitBearerServerMiddleware_withinCharge {S : Type} (api : ApiSpec S S
     (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes) (cVerify cInner : Nat) :
     (biscuitBearerServerMiddleware api bearerCfg maxSegments maxTokenBytes).WithinCharge
       (Sum.elim (fun _ ↦ cVerify) (fun _ ↦ cInner)) (fun _ ↦ cVerify + cInner) := by
-  intro req
-  simp only [biscuitBearerServerMiddleware_apply]
-  split
-  · exact Nat.zero_le _
-  · cases parseBearerRequest bearerCfg (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req with
-    | error _ => exact Nat.zero_le _
-    | ok env =>
-      rcases env with ⟨_ | _, _⟩
-      · simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inr, Nat.zero_add]
-        refine ⟨Nat.le_add_left _ _, fun r ↦ ?_⟩
-        cases r <;> simp
-      · simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inl, Nat.zero_add]
-        refine ⟨Nat.le_add_right _ _, fun r ↦ ?_⟩
-        cases r with
-        | error _ => simp
-        | ok _ =>
-          simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inr]
-          refine ⟨Nat.le_refl _, fun r2 ↦ ?_⟩
-          cases r2 <;> simp
+  intro req; simp only [biscuitBearerServerMiddleware_apply]
+  cases parseBiscuitBearerReq bearerCfg maxSegments maxTokenBytes req with
+  | error _ => exact Nat.zero_le _
+  | ok env =>
+    rcases env with ⟨_ | _, _⟩
+    · simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inr, Nat.zero_add]
+      exact ⟨Nat.le_add_left _ _, fun | .error _ => by simp | .ok _ => by simp⟩
+    · simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inl, Nat.zero_add]
+      refine ⟨Nat.le_add_right _ _, fun | .error _ => by simp | .ok _ => ?_⟩
+      simp only [FreeM.isChargeBound_liftBind_iff, Sum.elim_inr]
+      exact ⟨Nat.le_refl _, fun | .error _ => by simp | .ok _ => by simp⟩
 
 /-- Attach Biscuit Datalog policy checking outside an existing HTTP handler in `IO`. -/
 def withBiscuitPolicy {S : Type} (api : ApiSpec S S) (kr : BiscuitPublicKeyRing)
@@ -239,5 +230,55 @@ def withBiscuitSession {S : Type} (api : ApiSpec S S) (kr : BiscuitPublicKeyRing
     (stateless : Handler IO BiscuitStatelessF) : Handler IO (HttpWire HttpBody) :=
   (biscuitBearerServerMiddleware api bearerCfg maxSegments maxTokenBytes).apply
     (Handler.sum (biscuitVerifyEffectHandler api kr cfg extraFacts suite) stateless)
+
+private def mkBiscuitSessionAuth {S : Type} (svc : VerifiedService S)
+    (publicKeyRing : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
+    (extraFacts : HttpRequest HttpBody → IO (List DatalogFact)) (bearer : BearerConfig)
+    (maxSegments maxTokenBytes : Nat) (suite : SignatureSuite IO)
+    (compileSrv : svc.protocol.Server IO → Handler IO BiscuitStatelessF) : SessionAuth svc where
+  bearer := bearer
+  buildSession srv :=
+    pure <| withBiscuitSession svc.sessionApi publicKeyRing cfg bearer
+      extraFacts maxSegments maxTokenBytes suite (compileSrv srv)
+
+/-- Single-pass Biscuit session backend wiring `AuthInfra`, `Auth.compile`, and
+`withBiscuitSession`. Custom `extraFacts` replaces the default `[currentTimeFact (← clock)]`. -/
+def _root_.PolyFunServer.Auth.SessionAuth.biscuit {S Id : Type}
+    [HasSchema (TokenClaims S Id Nat)]
+    (svc : VerifiedService S) (authCfg : AuthConfig S Nat)
+    (keyRing : BiscuitKeyRing) (cfg : BiscuitConfig := {})
+    (nullifier : Handler IO (NullifierE Id Nat)) (nextId : IO Id)
+    (clock : IO Nat := PolyFunServer.Http.systemSecondsClock)
+    (extraFacts : HttpRequest HttpBody → IO (List DatalogFact) :=
+      fun _ ↦ do return [currentTimeFact (← clock)])
+    (bearer : BearerConfig := {}) (maxSegments : Nat := defaultMaxHttpSegments)
+    (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes)
+    (suite : SignatureSuite IO := BiscuitExtern.suite) : SessionAuth svc :=
+  mkBiscuitSessionAuth svc keyRing.toVerifyRing cfg extraFacts bearer maxSegments maxTokenBytes
+    suite fun srv ↦
+      let infra : AuthInfra IO S Id Nat BiscuitSessionToken (BiscuitError DecodeError) :=
+        { clock := ⟨fun _ ↦ clock⟩, nullifier
+          issue := biscuitSessionIssueHandler keyRing cfg nextId suite
+          verify := biscuitSessionVerifyHandler cfg }
+      (compile authCfg svc.toProtocolCodec).apply (infra.withServer srv)
+
+/-- Public-key-only Biscuit verifier backend statically eliminating `IssueE` and
+`NullifierOp.burn`. Custom `extraFacts` replaces the default `[currentTimeFact (← clock)]`. -/
+def _root_.PolyFunServer.Auth.SessionAuth.biscuitVerifier {S Id : Type}
+    [HasSchema (TokenClaims S Id Nat)]
+    (svc : VerifiedService S) (hall : svc.protocol.AllBorrow)
+    (authCfg : AuthConfig S Nat) (publicKeyRing : BiscuitPublicKeyRing)
+    (cfg : BiscuitConfig := {}) (checkNullifier : Handler IO (RevocationCheckE Id))
+    (clock : IO Nat := PolyFunServer.Http.systemSecondsClock)
+    (extraFacts : HttpRequest HttpBody → IO (List DatalogFact) :=
+      fun _ ↦ do return [currentTimeFact (← clock)])
+    (bearer : BearerConfig := {}) (maxSegments : Nat := defaultMaxHttpSegments)
+    (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes)
+    (suite : SignatureSuite IO := BiscuitExtern.suite) : SessionAuth svc :=
+  mkBiscuitSessionAuth svc publicKeyRing cfg extraFacts bearer maxSegments maxTokenBytes
+    suite fun srv ↦
+      let infra : VerifierAuthInfra IO S Id Nat BiscuitSessionToken (BiscuitError DecodeError) :=
+        { clock := ⟨fun _ ↦ clock⟩, checkNullifier, verify := biscuitSessionVerifyHandler cfg }
+      (compileVerifier hall authCfg svc.toProtocolCodec).apply (infra.withServer srv)
 
 end PolyFunServer.Biscuit

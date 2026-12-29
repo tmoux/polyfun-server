@@ -107,77 +107,62 @@ end Endpoint.Lawful
 
 namespace ApiSpec.Lawful
 
+variable {S_in S_out : Type}
+
 /-- Left branch of a lawful alternation is lawful. -/
-theorem left {S_in S_out : Type} {l r : ApiSpec S_in S_out}
-    (h : (ApiSpec.alt l r).Lawful) : l.Lawful :=
+theorem left {l r : ApiSpec S_in S_out} (h : (ApiSpec.alt l r).Lawful) : l.Lawful :=
   ⟨fun m hm ↦ h.lawful m (by simp [ApiSpec.endpoints, hm])⟩
 
 /-- Right branch of a lawful alternation is lawful. -/
-theorem right {S_in S_out : Type} {l r : ApiSpec S_in S_out}
-    (h : (ApiSpec.alt l r).Lawful) : r.Lawful :=
+theorem right {l r : ApiSpec S_in S_out} (h : (ApiSpec.alt l r).Lawful) : r.Lawful :=
   ⟨fun m hm ↦ h.lawful m (by simp [ApiSpec.endpoints, hm])⟩
 
 /-- Singleton lawful API yields a lawful endpoint. -/
-theorem ofEp {S_in S_out : Type} {e : Endpoint S_in S_out}
-    (h : (ApiSpec.ep e).Lawful) : e.Lawful :=
+theorem ofEp {e : Endpoint S_in S_out} (h : (ApiSpec.ep e).Lawful) : e.Lawful :=
   h.lawful ⟨S_in, S_out, StateOptic.id, [], e⟩ (by simp [ApiSpec.endpoints])
 
 /-- Inner API under a lawful `prefixPath` is lawful. -/
-theorem ofPrefixPath {S_in S_out : Type} {segs : List String} {inner : ApiSpec S_in S_out}
+theorem ofPrefixPath {segs : List String} {inner : ApiSpec S_in S_out}
     (h : (ApiSpec.prefixPath segs inner).Lawful) : inner.Lawful :=
-  ⟨fun m hm ↦ h.lawful (m.mountPrefix segs) (by
-    simp only [ApiSpec.endpoints, List.mem_map]; exact ⟨m, hm, rfl⟩)⟩
+  ⟨fun m hm ↦ h.lawful (m.mountPrefix segs) (List.mem_map.mpr ⟨m, hm, rfl⟩)⟩
 
 /-- Inner API under a lawful `focusOptic` is lawful. -/
 theorem ofFocusOptic {S S' : Type} {p : S → Option S'} {u : S → S' → S}
     {gp : ∀ s s', p s = some s' → u s s' = s} {inner : ApiSpec S' S'}
     (h : (ApiSpec.focusOptic p u gp inner).Lawful) : inner.Lawful :=
-  ⟨fun m hm ↦ h.lawful (m.mountFocus p u) (by
-    simp only [ApiSpec.endpoints, List.mem_map]; exact ⟨m, hm, rfl⟩)⟩
+  ⟨fun m hm ↦ h.lawful (m.mountFocus p u) (List.mem_map.mpr ⟨m, hm, rfl⟩)⟩
 
 /-- Inner API under a lawful `focus` is lawful. -/
-theorem ofFocus {S_in S_out S_in' S_out' : Type}
+theorem ofFocus {S_in' S_out' : Type}
     {p : S_in → Option S_in'} {u : S_in → S_out' → S_out} {inner : ApiSpec S_in' S_out'}
     (h : (ApiSpec.focus p u inner).Lawful) : inner.Lawful :=
-  ⟨fun m hm ↦ h.lawful (m.mountFocus p u) (by
-    simp only [ApiSpec.endpoints, List.mem_map]; exact ⟨m, hm, rfl⟩)⟩
+  ⟨fun m hm ↦ h.lawful (m.mountFocus p u) (List.mem_map.mpr ⟨m, hm, rfl⟩)⟩
 
-instance instEmpty {S_in S_out : Type} :
-    (ApiSpec.empty (S_in := S_in) (S_out := S_out)).Lawful where
+instance instEmpty : (ApiSpec.empty (S_in := S_in) (S_out := S_out)).Lawful where
   lawful _ h := by simp [ApiSpec.endpoints] at h
 
-instance instEp {S_in S_out : Type} (e : Endpoint S_in S_out) [h : e.Lawful] :
-    (ApiSpec.ep e).Lawful where
-  lawful m hm := by
-    simp only [ApiSpec.endpoints, List.mem_singleton] at hm
-    exact hm ▸ h
+instance instEp (e : Endpoint S_in S_out) [h : e.Lawful] : (ApiSpec.ep e).Lawful where
+  lawful _ hm := by simp only [ApiSpec.endpoints, List.mem_singleton] at hm; exact hm ▸ h
 
-instance instAlt {S_in S_out : Type} (l r : ApiSpec S_in S_out) [hl : l.Lawful] [hr : r.Lawful] :
+instance instAlt (l r : ApiSpec S_in S_out) [hl : l.Lawful] [hr : r.Lawful] :
     (ApiSpec.alt l r).Lawful where
   lawful m hm := by
     simp only [ApiSpec.endpoints, List.mem_append] at hm
     exact hm.elim (hl.lawful m) (hr.lawful m)
 
-instance instPrefixPath {S_in S_out : Type} (segs : List String)
-    (inner : ApiSpec S_in S_out) [h : inner.Lawful] :
+instance instPrefixPath (segs : List String) (inner : ApiSpec S_in S_out) [h : inner.Lawful] :
     (ApiSpec.prefixPath segs inner).Lawful where
-  lawful _ hm := by
-    rcases List.mem_map.mp hm with ⟨m, hmem, rfl⟩
-    exact h.lawful m hmem
+  lawful _ hm := by rcases List.mem_map.mp hm with ⟨m, hmem, rfl⟩; exact h.lawful m hmem
 
 instance instFocusOptic {S S' : Type} (p : S → Option S') (u : S → S' → S)
     (gp : ∀ s s', p s = some s' → u s s' = s) (inner : ApiSpec S' S') [h : inner.Lawful] :
     (ApiSpec.focusOptic p u gp inner).Lawful where
-  lawful _ hm := by
-    rcases List.mem_map.mp hm with ⟨m, hmem, rfl⟩
-    exact h.lawful m hmem
+  lawful _ hm := by rcases List.mem_map.mp hm with ⟨m, hmem, rfl⟩; exact h.lawful m hmem
 
-instance instFocus {S_in S_out S_in' S_out' : Type}
+instance instFocus {S_in' S_out' : Type}
     (p : S_in → Option S_in') (u : S_in → S_out' → S_out) (inner : ApiSpec S_in' S_out')
     [h : inner.Lawful] : (ApiSpec.focus p u inner).Lawful where
-  lawful _ hm := by
-    rcases List.mem_map.mp hm with ⟨m, hmem, rfl⟩
-    exact h.lawful m hmem
+  lawful _ hm := by rcases List.mem_map.mp hm with ⟨m, hmem, rfl⟩; exact h.lawful m hmem
 
 end ApiSpec.Lawful
 
@@ -254,25 +239,13 @@ theorem wellFormedAt_prefixPath {S_in S_out : Type} (segs : List String)
   refine ⟨fun m hm ↦ ?_, hwf.2.imp fun {a b} h ↦ ?_⟩
   · have heq : (MountedEndpoint.mountPrefix segs m).parts = segs.map RoutePart.lit ++ m.parts := by
       simp [MountedEndpoint.mountPrefix, MountedEndpoint.parts, List.append_assoc]
-    have hparts : RequestSpec.partsWF (segs.map RoutePart.lit ++ m.parts) = true :=
-      heq ▸ hwf.1 m hm
     have hdrop : ∀ (pfx : List String) (rest : List RoutePart),
         RequestSpec.partsWF (pfx.map RoutePart.lit ++ rest) = true →
         RequestSpec.partsWF rest = true := by
-      intro pfx rest hp
-      induction pfx with
+      intro pfx rest hp; induction pfx with
       | nil => exact hp
-      | cons _ ss ih =>
-        simp only [List.map_cons, List.cons_append, RequestSpec.partsWF, Bool.and_eq_true,
-          List.all_cons, decide_eq_true_iff] at hp
-        rcases hp with ⟨⟨⟨hpp, hcap⟩, ⟨_, hrwf⟩⟩, hslot⟩
-        refine ih ?_
-        simp only [RequestSpec.partsWF, Bool.and_eq_true, decide_eq_true_iff]
-        refine ⟨⟨⟨?_, ?_⟩, hrwf⟩, ?_⟩
-        · simpa [RequestSpec.pathPattern, RoutePart.lit, RequestSpec.pathPatternWF] using hpp
-        · simpa [RequestSpec.pathPattern, RoutePart.lit, RequestSpec.captureNames] using hcap
-        · simpa [RequestSpec.pathPattern, RoutePart.lit] using hslot
-    exact hdrop segs m.parts hparts
+      | cons _ _ ih => exact ih (RequestSpec.partsWF_cons hp).1
+    exact hdrop segs m.parts (heq ▸ hwf.1 m hm)
   · simp only [RoutePattern.ofMounted, MountedEndpoint.routePattern, MountedEndpoint.mountPrefix,
       MountedEndpoint.parts, pathPattern_map_lit_append, RoutePattern.disjoint] at h ⊢
     have hpd : ∀ (pfx : List String) (p₁ p₂ : List PathSeg),
@@ -494,17 +467,11 @@ private theorem ApiSpec.encodeRequestAt_pattern {S_in S_out : Type} :
     simpa [ApiSpec.encodeRequestAt, RoutePattern.ofMounted, MountedEndpoint.routePattern,
       MountedEndpoint.mountPrefix, MountedEndpoint.parts, List.append_assoc,
       pathPattern_map_lit_append, matchesPath_append_lit] using h2
-  | .focusOptic p u gp inner, s, hwf, hl, req => by
+  | .focusOptic p u _ inner, s, hwf, hl, req | .focus p u inner, s, hwf, hl, req => by
     rcases req with ⟨⟨s', hs'⟩, req⟩
-    have hwfi := ApiSpec.wellFormedAt_focusOptic p u gp inner hs' hwf
-    obtain ⟨m, hm, h1, h2⟩ :=
-      encodeRequestAt_pattern inner s' hwfi (ApiSpec.Lawful.ofFocusOptic hl) req
-    exact ⟨m.mountFocus p u, mem_activeEndpoints_mountFocus hs' hm, h1, h2⟩
-  | .focus p u inner, s, hwf, hl, req => by
-    rcases req with ⟨⟨s', hs'⟩, req⟩
-    have hwfi := ApiSpec.wellFormedAt_focus p u inner hs' hwf
-    obtain ⟨m, hm, h1, h2⟩ :=
-      encodeRequestAt_pattern inner s' hwfi (ApiSpec.Lawful.ofFocus hl) req
+    obtain ⟨m, hm, h1, h2⟩ := encodeRequestAt_pattern inner s'
+      (ApiSpec.wellFormedAt_mountFocus p u inner hs' hwf) ⟨fun m hm ↦
+        hl.lawful (m.mountFocus p u) (List.mem_map.mpr ⟨m, hm, rfl⟩)⟩ req
     exact ⟨m.mountFocus p u, mem_activeEndpoints_mountFocus hs' hm, h1, h2⟩
 
 private theorem matchRequestAt_encodeRequestAt_focus {S_in S_in' S_out' : Type}
@@ -544,8 +511,7 @@ theorem ApiSpec.matchRequestAt_encodeRequestAt {S_in S_out : Type} :
     | inl a =>
       simp [ApiSpec.matchRequestAt, ApiSpec.encodeRequestAt,
         matchRequestAt_encodeRequestAt l (ApiSpec.Lawful.left hl) s hwf.1 a,
-        MatchResult.map, MatchResult.orElse]
-      rfl
+        MatchResult.map, MatchResult.orElse]; rfl
     | inr b =>
       obtain ⟨m, hm, h1, h2⟩ := encodeRequestAt_pattern r s hwf.2.1 (ApiSpec.Lawful.right hl) b
       have hnoL := (matchRequestAt_not_matched_of_disjoint l s (r.encodeRequestAt s b)
@@ -559,18 +525,13 @@ theorem ApiSpec.matchRequestAt_encodeRequestAt {S_in S_out : Type} :
   | .prefixPath segs inner, hl, s, hwf, req => by
     have hwfi := ApiSpec.wellFormedAt_prefixPath segs inner s hwf
     simp [ApiSpec.matchRequestAt, ApiSpec.encodeRequestAt,
-      matchRequestAt_encodeRequestAt inner (ApiSpec.Lawful.ofPrefixPath hl) s hwfi req]
-    rfl
-  | .focusOptic p u gp inner, hl, s, hwf, req => by
+      matchRequestAt_encodeRequestAt inner (ApiSpec.Lawful.ofPrefixPath hl) s hwfi req]; rfl
+  | .focusOptic p u _ inner, hl, s, hwf, req | .focus p u inner, hl, s, hwf, req => by
     rcases req with ⟨⟨s', hs'⟩, req⟩
     exact matchRequestAt_encodeRequestAt_focus p inner hs' req
-      (matchRequestAt_encodeRequestAt inner (ApiSpec.Lawful.ofFocusOptic hl) s'
-        (ApiSpec.wellFormedAt_focusOptic p u gp inner hs' hwf) req)
-  | .focus p u inner, hl, s, hwf, req => by
-    rcases req with ⟨⟨s', hs'⟩, req⟩
-    exact matchRequestAt_encodeRequestAt_focus p inner hs' req
-      (matchRequestAt_encodeRequestAt inner (ApiSpec.Lawful.ofFocus hl) s'
-        (ApiSpec.wellFormedAt_focus p u inner hs' hwf) req)
+      (matchRequestAt_encodeRequestAt inner ⟨fun m hm ↦
+        hl.lawful (m.mountFocus p u) (List.mem_map.mpr ⟨m, hm, rfl⟩)⟩ s'
+        (ApiSpec.wellFormedAt_mountFocus p u inner hs' hwf) req)
 
 /-- Decoding an encoded response always recovers the exact typed response. -/
 theorem ApiSpec.decodeResponseAt_encodeResponseAt {S_in S_out : Type} :
@@ -586,12 +547,10 @@ theorem ApiSpec.decodeResponseAt_encodeResponseAt {S_in S_out : Type} :
     | inr b => exact decodeResponseAt_encodeResponseAt r (ApiSpec.Lawful.right hl) s b resp
   | .prefixPath _ inner, hl, s, req, resp =>
     decodeResponseAt_encodeResponseAt inner (ApiSpec.Lawful.ofPrefixPath hl) s req resp
-  | .focusOptic _ _ _ inner, hl, _, req, resp => by
+  | .focusOptic p u _ inner, hl, _, req, resp | .focus p u inner, hl, _, req, resp => by
     rcases req with ⟨⟨s', _⟩, r⟩
-    exact decodeResponseAt_encodeResponseAt inner (ApiSpec.Lawful.ofFocusOptic hl) s' r resp
-  | .focus _ _ inner, hl, _, req, resp => by
-    rcases req with ⟨⟨s', _⟩, r⟩
-    exact decodeResponseAt_encodeResponseAt inner (ApiSpec.Lawful.ofFocus hl) s' r resp
+    exact decodeResponseAt_encodeResponseAt inner ⟨fun m hm ↦
+      hl.lawful (m.mountFocus p u) (List.mem_map.mpr ⟨m, hm, rfl⟩)⟩ s' r resp
 
 /-- Round-trip theorem for `Endpoint.decodeResponseConst` on a lawful `.const R` endpoint. -/
 theorem Endpoint.decodeResponseConst_encodeResponse {S_in S_out R : Type}

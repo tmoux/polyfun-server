@@ -45,8 +45,8 @@ private def flipByte (bs : ByteArray) (i : Nat) (mask : UInt8) : ByteArray :=
 
 private def verifyBasicAndRotation (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : BiscuitKeyRing)
     (cfg : BiscuitConfig) (tok1 : BiscuitToken) : IO Unit := do
-  let pk1 := kr1.toPublicKeyRing
-  let pk2 := kr2.toPublicKeyRing
+  let pk1 := kr1.toVerifyRing
+  let pk2 := kr2.toVerifyRing
   let codec := ByteCodec.binary TestClaims
   let claims : TestClaims := ⟨"alice", "admin", 42⟩
   checkEq "mint + verifyIO"
@@ -59,7 +59,7 @@ private def verifyBasicAndRotation (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : Bis
   expect "rotate? rejects dup active keyId" (kr2.rotate? (some 2) kp1).isNone
   expect "rotate? rejects dup retired keyId" (kr2.rotate? (some 1) kp1).isNone
   expect "ofEntries? rejects dup keyId"
-    (BiscuitPublicKeyRing.ofEntries? (some 1) pk1.activeKey [(some 1, pk2.activeKey)]).isNone
+    (GenericKeyRing.ofEntries? (some 1) pk1.activeKey [(some 1, pk2.activeKey)]).isNone
   let tok2 ← match ← mintBiscuit BiscuitExtern.suite kr2 cfg codec ⟨"bob", "user", 43⟩ with
     | .ok t => pure t
     | .error _ => throw (IO.userError "FAIL: mintBiscuit after rotate failed")
@@ -79,7 +79,7 @@ private def verifyBasicAndRotation (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : Bis
 
 private def verifyHardening (kp1 : Biscuit.Crypto.KeyPair) (kr1 : BiscuitKeyRing)
     (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig) (tok1 : BiscuitToken) : IO Unit := do
-  let pk1 := kr1.toPublicKeyRing
+  let pk1 := kr1.toVerifyRing
   let codec := ByteCodec.binary TestClaims
   let claims : TestClaims := ⟨"alice", "admin", 42⟩
   let badTail := flipByte tok1.bytes (tok1.bytes.size - 1) 0xff
@@ -229,7 +229,7 @@ private def verifyRouteFacts (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
   checkEq "scoped denies injection" rInj.status.toCode 403
 
 private def verifySinglePassSession (kr2 : BiscuitKeyRing) (cfg : BiscuitConfig) : IO Unit := do
-  let pk2 := kr2.toPublicKeyRing
+  let pk2 := kr2.toVerifyRing
   let hIssue : PFunctor.Handler IO (IssueE String Nat BiscuitSessionToken) :=
     biscuitSessionIssueHandler (S := String) (Id := Nat) (Time := Nat) kr2 cfg (pure 7)
   let hVerify : PFunctor.Handler IO
@@ -292,22 +292,22 @@ private def buildSpec (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : BiscuitKeyRing)
     ioCase "mints, verifies, rotates, and prunes Ed25519 key rings"
       (verifyBasicAndRotation kp1 kr1 kr2 cfg tok1)
     ioCase "rejects tampering, reserved keywords, and duplicate/spoofed claims"
-      (verifyHardening kp1 kr1 kr2.toPublicKeyRing cfg tok1)
+      (verifyHardening kp1 kr1 kr2.toVerifyRing cfg tok1)
     ioCase "supports date attenuation, sealing, inspection, and decode limits"
-      (verifyAttenuationAndSeal kr1.toPublicKeyRing kr2.toPublicKeyRing cfg tok1)
+      (verifyAttenuationAndSeal kr1.toVerifyRing kr2.toVerifyRing cfg tok1)
     ioCase "enforces HTTP policy middleware, segment caps, and token size limits"
-      (verifyHttpPolicy kr2.toPublicKeyRing cfg tok1)
+      (verifyHttpPolicy kr2.toVerifyRing cfg tok1)
     ioCase "emits route/resource facts and denies injection strings"
-      (verifyRouteFacts kr2.toPublicKeyRing cfg scopedTok)
+      (verifyRouteFacts kr2.toVerifyRing cfg scopedTok)
     ioCase "hands off verified claims in single-pass session middleware"
       (verifySinglePassSession kr2 cfg)
-    Property.spec kr2.toPublicKeyRing cfg (ByteCodec.binary TestClaims) scopedTok
+    Property.spec kr2.toVerifyRing cfg (ByteCodec.binary TestClaims) scopedTok
 
 /-- Run all live Biscuit backend, middleware, and property tests. -/
 def runMain (args : List String) : IO UInt32 := do
   let kp1 ← genEd25519KeyPair
   let kp2 ← genEd25519KeyPair
-  let kr1 := BiscuitKeyRing.single kp1 (some 1)
+  let kr1 := GenericKeyRing.single (some 1) kp1
   let kr2 ← match kr1.rotate? (some 2) kp2 with
     | some r => pure r
     | none => throw (IO.userError "FAIL: rotate? rejected distinct keyId")
@@ -318,7 +318,7 @@ def runMain (args : List String) : IO UInt32 := do
       (ByteCodec.binary TestClaims) ⟨"alice", "admin", 42⟩ with
     | .ok t => pure t
     | .error _ => throw (IO.userError "FAIL: mintBiscuit failed")
-  let scopedTok ← match ← attenuateBiscuit BiscuitExtern.suite kr2.toPublicKeyRing cfg tok1
+  let scopedTok ← match ← attenuateBiscuit BiscuitExtern.suite kr2.toVerifyRing cfg tok1
       "check if route_template(\"/vault/entries/:id\"); check if resource_id(\"42\");" {} with
     | .ok t => pure t
     | .error _ => throw (IO.userError "FAIL: scoped attenuation failed")

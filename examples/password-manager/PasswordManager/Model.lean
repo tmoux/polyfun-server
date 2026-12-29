@@ -7,9 +7,8 @@ public import PolyFunServer.Api
 
 Defines:
 * `SessionState`: finite-state authentication & privilege lifecycle (`unauth → mfaPending uid →
-  active uid ↔ locked uid / stepUp uid → closed`), with derived `HasSchema`, `LawfulHasSchema`,
-  and per-constructor `StateGuards`.
-* Request/response DTOs with derived kernel-verified `HasSchema` and `LawfulHasSchema` instances.
+  active uid ↔ locked uid / stepUp uid → closed`), with derived `Wire` and `StateGuards`.
+* Request/response DTOs with derived kernel-verified `Wire` (`HasSchema` + `LawfulHasSchema`).
 * Ownership-refined dependent response types (`OwnedEntry`, `OwnedEntries`, `OwnedExport`)
   enforcing tenant isolation at the type level.
 * `VaultError` with an `ErrorStatus` instance mapping domain errors to non-2xx HTTP statuses.
@@ -39,7 +38,7 @@ inductive SessionState where
   | stepUp (userId : String)
   /-- Logged-out terminal session state. -/
   | closed
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema, StateGuards
+  deriving DecidableEq, Repr, Wire, StateGuards
 
 /-- Registration payload for creating a new vault account. -/
 structure RegisterReq where
@@ -49,13 +48,13 @@ structure RegisterReq where
   masterPassword : String
   /-- Shared MFA secret used to derive 6-digit verification codes. -/
   mfaSecret : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Response returned upon successful user registration. -/
 structure RegisterResp where
   /-- Newly registered username. -/
   userId : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Login credentials submitted to `/auth/login`. -/
 structure LoginReq where
@@ -63,7 +62,7 @@ structure LoginReq where
   username : String
   /-- Master password. -/
   masterPassword : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Response returned upon successful password verification (advances to `mfaPending`). -/
 structure LoginResp where
@@ -71,25 +70,25 @@ structure LoginResp where
   userId : String
   /-- Whether an MFA verification step is required next. -/
   mfaRequired : Bool
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- MFA verification request submitted to `/auth/mfa`. -/
 structure MfaReq where
   /-- 6-digit MFA code derived from the user's shared secret. -/
   code : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Response returned upon successful MFA verification. -/
 structure MfaResp where
   /-- Authenticated username. -/
   userId : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Password re-authentication payload for `/vault/unlock` and `/vault/step-up`. -/
 structure UnlockReq where
   /-- Master password for re-verification. -/
   masterPassword : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Stored vault credential entry (client-encrypted ciphertext with optimistic concurrency
 version). -/
@@ -106,7 +105,7 @@ structure VaultEntry where
   ciphertext : String
   /-- Optimistic concurrency version incremented on each update. -/
   version : Nat
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Payload for creating a new vault entry (`POST /vault/entries`). -/
 structure CreateEntryReq where
@@ -116,7 +115,7 @@ structure CreateEntryReq where
   username : String
   /-- Client-encrypted secret ciphertext. -/
   ciphertext : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Payload for updating a vault entry with optimistic concurrency (`PUT /vault/entries/:id`). -/
 structure UpdateEntryReq where
@@ -128,7 +127,7 @@ structure UpdateEntryReq where
   ciphertext : String
   /-- Expected current version; mismatch returns `409 Conflict` (`VaultError.versionConflict`). -/
   expectedVersion : Nat
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Full vault export payload returned by the step-up `/vault/export` endpoint. -/
 structure ExportResp where
@@ -136,7 +135,7 @@ structure ExportResp where
   owner : String
   /-- All vault entries belonging to `owner`. -/
   entries : List VaultEntry
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-! ## Ownership-refined dependent response types -/
 
@@ -168,7 +167,7 @@ inductive VaultError where
   | versionConflict
   /-- Request field failed domain validation (`400 Bad Request`). -/
   | invalidInput (detail : String)
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 namespace VaultError
 

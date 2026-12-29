@@ -292,14 +292,6 @@ end TransportPool
 
 namespace HttpPool
 
-/-- Return `true` for RFC 9110 idempotent HTTP methods safe to retry on a stale socket. -/
-def isIdempotentMethod (m : Std.Http.Method) : Bool :=
-  PolyFunServer.Http.isIdempotentMethod m
-
-/-- Return `true` for transport errors indicative of a peer-closed stale pooled socket. -/
-def isRetryableStaleError (e : TransportError) : Bool :=
-  PolyFunServer.Http.isRetryableStaleError e
-
 /-- Allocate a new empty TCP `HttpPool`. -/
 def new (config : PoolConfig) : IO HttpPool :=
   TransportPool.new config (fun t ↦ connectTarget config.client t)
@@ -307,34 +299,6 @@ def new (config : PoolConfig) : IO HttpPool :=
 /-- Bracket an `IO` computation with a TCP `HttpPool`, closing all pooled sockets on exit. -/
 def withPool {α : Type} (config : PoolConfig) (f : HttpPool → IO α) : IO α :=
   TransportPool.withPool config (fun t ↦ connectTarget config.client t) f
-
-/-- Current number of callers waiting for an in-flight pool slot. -/
-def waiterCount (pool : HttpPool) : IO Nat := TransportPool.waiterCount pool
-
-/-- Close all idle sockets in `pool`, mark it closed, and wake blocked waiters. -/
-def close (pool : HttpPool) : IO Unit := TransportPool.close pool
-
-/-- Send one `HttpRequest HttpBody` asynchronously using a pooled TCP connection. -/
-def sendAsync (pool : HttpPool) (req : HttpRequest HttpBody) :
-    Async (Except TransportError (HttpResponse HttpBody)) :=
-  TransportPool.sendAsync pool req
-
-/-- Send one `HttpRequest HttpBody` using a pooled TCP connection in `IO`. -/
-def send (pool : HttpPool) (req : HttpRequest HttpBody) :
-    IO (Except TransportError (HttpResponse HttpBody)) :=
-  TransportPool.send pool req
-
-/-- Wire-level pooled TCP client handler. -/
-@[expose]
-def wireHandler (pool : HttpPool) :
-    Handler (ExceptT TransportError IO) (HttpWire HttpBody) :=
-  TransportPool.wireHandler pool
-
-/-- Derive a curried typed HTTP client for any stateless `ApiSpec PUnit PUnit`. -/
-def apiClient (pool : HttpPool) (api : ApiSpec PUnit PUnit)
-    (hff : api.isFocusFree = true := by rfl) :
-    api.ClientT (ExceptT TransportError IO) ClientError :=
-  TransportPool.apiClient pool api hff
 
 end HttpPool
 

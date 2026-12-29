@@ -264,38 +264,41 @@ private theorem checkNullifier_isChargeBound
       | .fresh => by simpa [hop op h] using hk
       | .spent => by simp [hop op h]⟩
 
-/-- Every stateless request handled by `compile` invokes the application handler at most once. -/
-theorem compile_atMostOneAppCall [LE Time] [DecidableLE Time] (cfg : AuthConfig S Time)
-    (codec : ProtocolCodec P Wire WireResp DErr) :
-    (compile (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec).WithinCharge
-      appCallCharge (fun _ ↦ 1) := by
-  intro env
-  have hApp : ∀ now claims s r,
-      (runApp (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec now claims s r).IsChargeBound
-        appCallCharge 1 0 := fun now claims s r ↦ by
-    unfold runApp; rw [FreeM.isChargeBound_liftBind_iff]
-    exact ⟨by simp [appCallCharge], fun _ ↦ by split <;> simp [appCallCharge]⟩
-  have hAfter : ∀ now claims s body,
+private theorem compile_withinCharge_of_afterVerify
+    (charge : (ServerInner P Id Time Tok TokErr).A → Nat) (bound : Nat)
+    (hNow : charge (opNow (P := P)) = 0)
+    (hVerify : ∀ tok, charge (opVerify (P := P) tok) = 0)
+    [LE Time] [DecidableLE Time] (cfg : AuthConfig S Time)
+    (codec : ProtocolCodec P Wire WireResp DErr)
+    (hAfter : ∀ now claims s body,
       (afterVerify (Id := Id) (Tok := Tok) (TokErr := TokErr)
-        cfg codec now claims s body).IsChargeBound appCallCharge 1 0 := fun now claims s body ↦ by
-    unfold afterVerify
-    cases codec.decodeReq s body with
-    | error _ => simp
-    | ok r =>
-      exact checkNullifier_isChargeBound appCallCharge 1 cfg claims s r _
-        (fun _ _ ↦ rfl) (hApp now claims s r)
-  simp only [compile_apply, FreeM.isChargeBound_liftBind_iff, appCallCharge, Nat.add_zero]
+        cfg codec now claims s body).IsChargeBound charge bound 0) :
+    (compile (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec).WithinCharge
+      charge (fun _ ↦ bound) := by
+  intro env
+  simp only [compile_apply, FreeM.isChargeBound_liftBind_iff, hNow, Nat.add_zero]
   refine ⟨Nat.zero_le _, fun now ↦ ?_⟩
   cases env.token with
   | none => exact hAfter now none P.init env.body
   | some tok =>
-    simp only [FreeM.isChargeBound_liftBind_iff, appCallCharge, Nat.add_zero]
+    simp only [FreeM.isChargeBound_liftBind_iff, hVerify, Nat.add_zero]
     exact ⟨Nat.zero_le _, fun
       | .error _ => by simp
-      | .ok c => by
-          dsimp only; split
-          · simp
-          · exact hAfter now (some c) c.state env.body⟩
+      | .ok c => by dsimp only; split <;> [simp; exact hAfter now (some c) c.state env.body]⟩
+
+/-- Every stateless request handled by `compile` invokes the application handler at most once. -/
+theorem compile_atMostOneAppCall [LE Time] [DecidableLE Time] (cfg : AuthConfig S Time)
+    (codec : ProtocolCodec P Wire WireResp DErr) :
+    (compile (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec).WithinCharge
+      appCallCharge (fun _ ↦ 1) :=
+  compile_withinCharge_of_afterVerify appCallCharge 1 rfl (fun _ ↦ rfl) cfg codec
+    fun now claims s body ↦ by
+      unfold afterVerify; cases codec.decodeReq s body with
+      | error _ => simp
+      | ok r =>
+        exact checkNullifier_isChargeBound appCallCharge 1 cfg claims s r _ (fun _ _ ↦ rfl) <| by
+          unfold runApp; rw [FreeM.isChargeBound_liftBind_iff]
+          exact ⟨by simp [appCallCharge], fun _ ↦ by split <;> simp [appCallCharge]⟩
 
 /-- On any `AllBorrow` protocol, `compile` invokes zero operations whose charge vanishes on
 `opApp`, `opNow`, `opCheck`, and `opVerify`. -/
@@ -308,39 +311,24 @@ theorem compile_charge_zero_of_allBorrow
     [LE Time] [DecidableLE Time] (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr) :
     (compile (Id := Id) (Tok := Tok) (TokErr := TokErr) cfg codec).WithinCharge
-      charge (fun _ ↦ 0) := by
-  intro env
-  have hAfter : ∀ now claims s body,
-      (afterVerify (Id := Id) (Tok := Tok) (TokErr := TokErr)
-        cfg codec now claims s body).IsChargeBound charge 0 0 := fun now claims s body ↦ by
-    unfold afterVerify
-    cases codec.decodeReq s body with
-    | error _ => simp
-    | ok r =>
-      refine checkNullifier_isChargeBound charge 0 cfg claims s r _ (fun op hop ↦ ?_) ?_
-      · simp only [nullifierOp?, hall s r, TokenUsage.consumesToken_borrow] at hop
-        cases claims with
-        | none => cases hop
-        | some c =>
-          by_cases hcb : cfg.checkRevocationOnBorrow = true
-          · simp only [hcb, ↓reduceIte, Option.some.injEq] at hop
-            cases hop; exact hCheck _
-          · simp only [hcb, Bool.false_eq_true, ↓reduceIte, reduceCtorEq] at hop
-      · unfold runApp; rw [FreeM.isChargeBound_liftBind_iff]
-        exact ⟨by simp [hApp], fun _ ↦ by
-          simp [hApp, hall s r, TokenUsage.mintsToken_borrow]⟩
-  simp only [compile_apply, FreeM.isChargeBound_liftBind_iff, hNow, Nat.add_zero]
-  refine ⟨Nat.le_refl _, fun now ↦ ?_⟩
-  cases env.token with
-  | none => exact hAfter now none P.init env.body
-  | some tok =>
-    simp only [FreeM.isChargeBound_liftBind_iff, hVerify, Nat.add_zero]
-    exact ⟨Nat.le_refl _, fun
-      | .error _ => by simp
-      | .ok c => by
-          dsimp only; split
-          · simp
-          · exact hAfter now (some c) c.state env.body⟩
+      charge (fun _ ↦ 0) :=
+  compile_withinCharge_of_afterVerify charge 0 hNow hVerify cfg codec
+    fun now claims s body ↦ by
+      unfold afterVerify; cases codec.decodeReq s body with
+      | error _ => simp
+      | ok r =>
+        refine checkNullifier_isChargeBound charge 0 cfg claims s r _ (fun op hop ↦ ?_) ?_
+        · cases claims with
+          | none =>
+            simp only [nullifierOp?, hall s r, TokenUsage.consumesToken_borrow] at hop
+            cases hop
+          | some c =>
+            simp only [nullifierOp?, hall s r, TokenUsage.consumesToken_borrow] at hop
+            split at hop
+            · cases hop; exact hCheck _
+            · cases hop
+        · unfold runApp; rw [FreeM.isChargeBound_liftBind_iff]
+          exact ⟨by simp [hApp], fun _ ↦ by simp [hApp, hall s r, TokenUsage.mintsToken_borrow]⟩
 
 /-- On an `AllBorrow` protocol, `compile` never invokes `opIssue`. -/
 theorem compile_noIssue_of_allBorrow (hall : P.AllBorrow) [LE Time] [DecidableLE Time]
@@ -457,27 +445,14 @@ def compileVerifier (hall : P.AllBorrow) [LE Time] [DecidableLE Time]
 theorem compileVerifier_atMostOneAppCall (hall : P.AllBorrow) [LE Time] [DecidableLE Time]
     (cfg : AuthConfig S Time) (codec : ProtocolCodec P Wire WireResp DErr) :
     (compileVerifier (Id := Id) (Tok := Tok) (TokErr := TokErr) hall cfg codec).WithinCharge
-      verifierAppCallCharge (fun _ ↦ 1) := by
-  intro env
-  have hd : ∀ a h,
-      verifierAppCallCharge (toVerifierOp (P := P) (Id := Id) (Time := Time)
-        (Tok := Tok) (TokErr := TokErr) a h) ≤ appCallCharge a := by
-    intro a h
-    cases a with
-    | inl _ => exact Nat.le_refl 1
-    | inr x =>
-      rcases x with _ | x
-      · exact Nat.le_refl 0
-      · rcases x with op | x
-        · cases op with
-          | check _ => exact Nat.le_refl 0
-          | burn _ _ => nomatch h
-        · rcases x with _ | _
-          · nomatch h
-          · exact Nat.le_refl 0
-  exact isChargeBound_narrowZeroCharge verifierForbiddenCharge toVerifierOp toVerifierResp
-    appCallCharge verifierAppCallCharge hd (compile cfg codec env)
-    (compile_noIssueOrBurn_of_allBorrow hall cfg codec env) 1 0
+      verifierAppCallCharge (fun _ ↦ 1) := fun env ↦
+  isChargeBound_narrowZeroCharge verifierForbiddenCharge toVerifierOp toVerifierResp
+    appCallCharge verifierAppCallCharge (fun
+      | .inl _, _ => Nat.le_refl 1
+      | .inr (.inl _), _ | .inr (.inr (.inl (.check _))), _
+      | .inr (.inr (.inr (.inr _))), _ => Nat.le_refl 0
+      | .inr (.inr (.inl (.burn _ _))), h | .inr (.inr (.inr (.inl _))), h => nomatch h)
+    (compile cfg codec env) (compile_noIssueOrBurn_of_allBorrow hall cfg codec env) 1 0
     (compile_atMostOneAppCall cfg codec env)
 
 /-- Behavioral equivalence: on any `AllBorrow` protocol, `compileVerifier` over `vInfra` matches
@@ -494,36 +469,17 @@ theorem compileVerifier_apply_eq {m : Type → Type v} [Monad m] [LawfulMonad m]
     (hVerify : ∀ tok, fullInfra.verify tok = vInfra.verify tok)
     (env : Envelope Tok Wire) :
     (compileVerifier hall cfg codec).apply (vInfra.withApp app) env =
-      (compile cfg codec).apply (fullInfra.withApp app) env := by
-  refine liftM_narrowZeroCharge verifierForbiddenCharge toVerifierOp toVerifierResp
-    (fullInfra.withApp app) (vInfra.withApp app) ?_ (compile cfg codec env)
-    (compile_noIssueOrBurn_of_allBorrow hall cfg codec env)
-  intro a h
-  cases a with
-  | inl x =>
-    dsimp only [AuthInfra.withApp, VerifierAuthInfra.withApp, Handler.sum,
-      ServerInner, VerifierServerInner, toVerifierOp, toVerifierResp]
-    exact (id_map _).symm
-  | inr x =>
-    rcases x with u | x
-    · dsimp only [AuthInfra.withApp, VerifierAuthInfra.withApp, AuthInfra.toHandler,
-        VerifierAuthInfra.toHandler, Handler.sum, ServerInner, VerifierServerInner,
-        toVerifierOp, toVerifierResp]
-      rw [hClock]; exact (id_map _).symm
-    · rcases x with op | x
-      · cases op with
-        | check id_ =>
-          dsimp only [AuthInfra.withApp, VerifierAuthInfra.withApp, AuthInfra.toHandler,
-            VerifierAuthInfra.toHandler, Handler.sum, ServerInner, VerifierServerInner,
-            toVerifierOp, toVerifierResp]
-          rw [hCheck id_]; exact (id_map _).symm
-        | burn _ _ => nomatch h
-      · rcases x with _ | tok
-        · nomatch h
-        · dsimp only [AuthInfra.withApp, VerifierAuthInfra.withApp, AuthInfra.toHandler,
-            VerifierAuthInfra.toHandler, Handler.sum, ServerInner, VerifierServerInner,
-            toVerifierOp, toVerifierResp]
-          rw [hVerify tok]; exact (id_map _).symm
+      (compile cfg codec).apply (fullInfra.withApp app) env :=
+  liftM_narrowZeroCharge verifierForbiddenCharge toVerifierOp toVerifierResp
+    (fullInfra.withApp app) (vInfra.withApp app) (fun
+      | .inl _, _ => (id_map _).symm
+      | .inr (.inl _), _ | .inr (.inr (.inl (.check _))), _ | .inr (.inr (.inr (.inr _))), _ => by
+        simp only [AuthInfra.withApp, VerifierAuthInfra.withApp, AuthInfra.toHandler,
+          VerifierAuthInfra.toHandler, Handler.sum, toVerifierOp,
+          hClock, hCheck, hVerify]
+        exact (id_map _).symm
+      | .inr (.inr (.inl (.burn _ _))), h | .inr (.inr (.inr (.inl _))), h => nomatch h)
+    (compile cfg codec env) (compile_noIssueOrBurn_of_allBorrow hall cfg codec env)
 
 end Compile
 

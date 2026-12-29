@@ -36,6 +36,10 @@ name = "polyfun-server-auth"
 path = "../polyfun-server-auth"
 
 [[require]]
+name = "polyfun-server-http"
+path = "../polyfun-server-http"
+
+[[require]]
 name = "biscuit"
 git = "https://github.com/tmoux/biscuit-lean"
 rev = "745d254fda1fb65e52b7a13f36a6338598adac2e"

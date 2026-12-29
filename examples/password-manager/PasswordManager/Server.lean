@@ -6,145 +6,85 @@ public import PolyFunServer.Throttle.Http
 public import PasswordManager.Store
 public import PasswordManager.Api
 
-/-!
-# Password manager HTTP server assembly
-
-Composes `VaultService`, `VaultStore`, `ThrottlePolicy`, and `HttpApp` with minimal glue.
--/
+/-! # Password manager HTTP server assembly -/
 
 @[expose] public section
 
 namespace PasswordManager
 
-open PFunctor PolyFunServer.Schema PolyFunServer.Seal
-open PolyFunServer.Api PolyFunServer.Auth PolyFunServer.Throttle PolyFunServer.Http
-open PolyFunServer.Crypto
+open PolyFunServer.Seal PolyFunServer.Api PolyFunServer.Auth
+open PolyFunServer.Throttle PolyFunServer.Http PolyFunServer.Crypto
 
 /-- Runtime configuration for the password manager HTTP server. -/
-structure VaultServerConfig where
-  /-- Underlying TCP/HTTP server configuration. -/
-  http : ServerConfig := {}
-  /-- Path to the persistent SQLite database file. -/
+structure VaultServerConfig extends ServiceRuntimeConfig, RateLimitConfig where
+  /-- SQLite database path. -/
   dbPath : System.FilePath := "vault.db"
-  /-- HMAC-SHA256 signing key ring supporting zero-downtime `kid` rotation. -/
+  /-- HMAC-SHA256 signing key ring supporting `kid` rotation. -/
   keyRing : KeyRing
   /-- Argon2id password-hashing cost parameters. -/
   argon2Params : Sodium.Argon2Params := .interactive
-  /-- Session token time-to-live in seconds (defaults to 1 hour). -/
-  tokenTtlSeconds : Nat := 3600
-  /-- Maximum rate-limit units per window per client IP. -/
-  rateLimitPerWindow : Nat := 120
-  /-- Cost charged for KDF/auth endpoints. -/
+  /-- Rate-limit weight charged for KDF/auth endpoints. -/
   authRequestCost : Nat := 10
-  /-- Rate-limit window duration in milliseconds (defaults to 60 seconds). -/
-  rateLimitWindowMs : Nat := 60000
-  /-- Maximum distinct client IP keys tracked concurrently by the rate limiter. -/
-  maxRateLimitKeys : Nat := defaultMaxLimiterKeys
-  /-- Wall-clock seconds provider for token expiry and TOTP time steps. -/
-  wallClockSec : IO Nat := systemSecondsClock
-  /-- Monotonic millisecond clock for rate limiting. -/
-  monoClockMs : IO Nat := monotonicMillisClock
-  /-- Bearer header transport configuration. -/
-  bearer : BearerConfig := {}
 
 /-- Per-state token time-to-live policy. -/
-def vaultAuthConfig (tokenTtlSeconds : Nat) : AuthConfig SessionState Nat :=
+def vaultAuthConfig (ttl : Nat) : AuthConfig SessionState Nat :=
   AuthConfig.ofTtl fun
-    | .mfaPending _ _ => some (min tokenTtlSeconds 300)
-    | .stepUp _ => some (min tokenTtlSeconds 120)
+    | .mfaPending _ _ => some (min ttl 300)
+    | .stepUp _ => some (min ttl 120)
     | .closed => some 60
-    | _ => some tokenTtlSeconds
+    | _ => some ttl
 
-/-- Classify per-request rate-limit cost (`authCost` for KDF/auth routes, `1` otherwise). -/
-def requestRateCost (authCost : Nat) (req : HttpRequest HttpBody) : Nat :=
-  match req.path with
-  | ["register"] | ["auth", "login"] | ["auth", "mfa"]
-  | ["vault", "unlock"] | ["vault", "step-up"] => authCost
-  | _ => 1
+/-- Typed per-endpoint rate-limit weights (`none` exempts `/health`). -/
+def vaultRatePolicies (c : Nat) : VaultService.Policies (Option Nat) :=
+  { pub := { health := none, register := some c }
+    session :=
+      { auth := { login := some c, mfa := some c, logout := some 1 }
+        entries := ApiGroup.Policies.const (some 1)
+        lifecycle := { lock := some 1, unlock := some c, stepUp := some c
+                       exportVault := some 1 } } }
 
-/-- Outer per-IP HTTP throttling policy (exempting `GET /health`). -/
-def vaultThrottlePolicy (cfg : VaultServerConfig) : ThrottlePolicy where
-  window := FixedWindowConfig.perMillis cfg.rateLimitPerWindow cfg.rateLimitWindowMs
-  http := HttpThrottleConfig.perIp (cost := requestRateCost cfg.authRequestCost)
-  toRetry := delaySecondsFromMillis
-  maxKeys := cfg.maxRateLimitKeys
+/-- Verify `r.masterPassword` for `u`. -/
+def verifyUnlock (s : VaultStore) (u : String) (r : UnlockReq) : IO (Except VaultError Unit) := do
+  if ← s.verifyUserPassword u r.masterPassword then return .ok ()
+  else return .error .invalidCredentials
 
-/-- Verify `req.masterPassword` for `uid`, returning `.error .invalidCredentials` on mismatch. -/
-def verifyUnlock (store : VaultStore) (uid : String) (req : UnlockReq) :
-    IO (Except VaultError Unit) := do
-  if ← store.verifyUserPassword uid req.masterPassword then pure (.ok ())
-  else pure (.error .invalidCredentials)
+/-- Unified public and session handlers for `VaultService`. -/
+def vaultHandlers (s : VaultStore) (clock : IO Nat) : VaultService.Server IO :=
+  { pub := { health := return "ok", register := s.registerUser }
+    session :=
+      { auth :=
+          { login := fun r ↦ do
+              if ← s.verifyUserPassword r.username r.masterPassword then
+                return .ok ⟨r.username, true⟩
+              else return .error .invalidCredentials
+            mfa := fun (u, _) r ↦ do
+              if ← s.verifyUserMfa u r.code ((← clock) / 30) then return .ok ⟨u⟩
+              else return .error .invalidMfa
+            logout := fun _ ↦ return () }
+        entries := { list := s.listEntries, create := s.createEntry, get := s.getEntry
+                     update := s.updateEntry, delete := s.deleteEntry }
+        lifecycle := { lock := fun _ ↦ return (), unlock := verifyUnlock s
+                       stepUp := verifyUnlock s, exportVault := s.exportVault } } }
 
-/-- Named public API handlers backed by `VaultStore`. -/
-def publicHandlers (store : VaultStore) : ApiGroup.Server IO PublicRoutes.routes :=
-  { health := (pure (PlainText.mk "ok") : IO PlainText)
-    register := store.registerUser }
-
-/-- Named stateful vault session handlers backed by `VaultStore`. -/
-def vaultHandlers (store : VaultStore) (wallClockSec : IO Nat) :
-    ApiGroup.Server IO VaultRoutes.routes :=
-  { auth :=
-      { login := fun req ↦ do
-          if ← store.verifyUserPassword req.username req.masterPassword then
-            pure (.ok ⟨req.username, true⟩)
-          else
-            pure (.error .invalidCredentials)
-        mfa := fun (uid, _) req ↦ do
-          if ← store.verifyUserMfa uid req.code ((← wallClockSec) / 30) then
-            pure (.ok ⟨uid⟩)
-          else
-            pure (.error .invalidMfa)
-        logout := fun _ ↦ (pure () : IO Unit) }
-    entries :=
-      { list := store.listEntries
-        create := store.createEntry
-        get := store.getEntry
-        update := store.updateEntry
-        delete := store.deleteEntry }
-    lifecycle :=
-      { lock := fun _ ↦ (pure () : IO Unit)
-        unlock := verifyUnlock store
-        stepUp := verifyUnlock store
-        exportVault := store.exportVault } }
-
-/-- Assemble the authentication effect handlers for `Auth.compile`. -/
-def vaultAuthInfra (store : VaultStore) (keyRing : KeyRing) (wallClockSec : IO Nat) :
-    AuthInfra IO SessionState Nat Nat KeyedToken (SealError DecodeError) :=
-  let sealer := vaultSealer keyRing
-  { clock := ⟨fun _ ↦ wallClockSec⟩
-    nullifier := store.nullifierHandler
-    issue := store.issueHandler sealer
-    verify := ⟨fun tok ↦ pure (sealer.verify tok)⟩ }
-
-/-- Build the composable `HttpApp` for `VaultService` with startup nullifier pruning and
-outer per-IP weighted rate limiting. -/
+/-- Build the composable `HttpApp` for `VaultService`. -/
 def vaultApp (store : VaultStore) (cfg : VaultServerConfig) : HttpApp :=
-  let pub := (httpServer VaultService.publicApi).apply
-    (ApiGroup.toPFunctorHandler (publicHandlers store))
-  let backend := (vaultAuthInfra store cfg.keyRing cfg.wallClockSec).withServer
-    (ApiGroup.toServer (vaultHandlers store cfg.wallClockSec))
-  let sess :=
-    ((bearerServerMiddleware VaultService.sessionApi cfg.bearer
-        (TokenTextCodec.keyedTokenBounded)).andThen
-      (compile (vaultAuthConfig cfg.tokenTtlSeconds) VaultService.toProtocolCodec)).apply backend
-  let mounted := mountPublicAndSession VaultService.publicApi VaultService.sessionApi
-    pub sess cfg.bearer
-  (HttpApp.ofHandler mounted)
-    |>.useIO (fun h ↦ do
-      let _ ← store.pruneExpiredNullifiers (← cfg.wallClockSec)
-      pure h)
-    |>.useIO ((vaultThrottlePolicy cfg).wrap cfg.monoClockMs)
+  let sealer := vaultSealer cfg.keyRing
+  let policy := cfg.toRateLimitConfig.toPolicy
+    (VaultService.policyMatcher (vaultRatePolicies cfg.authRequestCost))
+  HttpApp.ofService VaultService (vaultHandlers store cfg.wallClockSec)
+      (SessionAuth.hmac VaultService (vaultAuthConfig cfg.tokenTtlSeconds) cfg.wallClockSec
+        store.nullifierHandler (store.issueHandler sealer) sealer cfg.bearer)
+    |>.onStartup (do let _ ← store.pruneExpiredNullifiers (← cfg.wallClockSec))
+    |>.withThrottle policy cfg.monoClockMs
     |>.withSecurityHeaders
 
 /-- Open `cfg.dbPath`, build `vaultApp`, and serve blocking until shutdown. -/
 def serveVault (cfg : VaultServerConfig) : IO Unit := do
-  let store ← VaultStore.openDb cfg.dbPath cfg.argon2Params
-  (vaultApp store cfg).serve cfg.http
+  (vaultApp (← VaultStore.openDb cfg.dbPath cfg.argon2Params) cfg).serve cfg.http
 
 /-- Open `cfg.dbPath`, start the server, run `action`, and always shut down cleanly. -/
 def withVaultServer {α : Type} (cfg : VaultServerConfig)
     (action : Std.Http.Server → IO α) : IO α := do
-  let store ← VaultStore.openDb cfg.dbPath cfg.argon2Params
-  (vaultApp store cfg).withServer cfg.http action
+  (vaultApp (← VaultStore.openDb cfg.dbPath cfg.argon2Params) cfg).withServer cfg.http action
 
 end PasswordManager

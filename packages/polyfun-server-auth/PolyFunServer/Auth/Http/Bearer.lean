@@ -100,10 +100,6 @@ def ofAuthError {TokErr : Type} : AuthError TokErr RouteError → AuthErrorTag
 
 end AuthErrorTag
 
-/-- Wire header string tag for an `AuthError`. -/
-def authErrorTag {TokErr : Type} (err : AuthError TokErr RouteError) : String :=
-  (AuthErrorTag.ofAuthError err).toHeaderValue
-
 /-- Render an `HttpError` tagged with `cfg.authErrorHeader` and, on `401 Unauthorized`,
 a `www-authenticate` challenge header when `cfg.scheme` is non-empty. -/
 def tagAuthErrorHeader (cfg : BearerConfig) (tag : String) (err : HttpError) :
@@ -264,39 +260,45 @@ def bearerClientMiddleware {Tok : Type} (cfg : BearerConfig) (tokCodec : TokenTe
 
 /-! ## Soundness and charge-bound theorems -/
 
+section Laws
+
+variable {S Tok TokErr : Type}
+
 /-- `bearerServerMiddleware` invokes `StatelessF` at most once per HTTP request. -/
-theorem bearerServerMiddleware_withinCharge {S Tok TokErr : Type}
+theorem bearerServerMiddleware_withinCharge
     (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) :
     (bearerServerMiddleware (TokErr := TokErr) api cfg tokCodec).WithinCharge
       (fun _ ↦ 1) (fun _ ↦ 1) := by
-  intro req
-  simp only [bearerServerMiddleware_apply]
+  intro req; simp only [bearerServerMiddleware_apply]
   cases parseBearerRequest cfg tokCodec req with
   | error _ => simp
   | ok _ => exact ⟨Nat.le_refl _, fun | .error _ => Nat.le_refl _ | .ok _ => Nat.le_refl _⟩
 
 /-- `bearerClientMiddleware` issues exactly one `HttpWire` request per `Envelope`. -/
-theorem bearerClientMiddleware_withinCharge {Tok : Type}
-    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) :
+theorem bearerClientMiddleware_withinCharge (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) :
     (bearerClientMiddleware cfg tokCodec).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
   Handler.withinCharge_ofLens (bearerClientLens cfg tokCodec) (fun _ ↦ 1)
 
+/-- `tagAuthError` always places `tag.toHeaderValue` at the head of `cfg.authErrorHeader`. -/
+@[simp] theorem lookupHeader_tagAuthError (cfg : BearerConfig) (tag : AuthErrorTag)
+    (err : HttpError) :
+    lookupHeader (tagAuthError cfg tag err).headers cfg.authErrorHeader =
+      some tag.toHeaderValue := by
+  simp [tagAuthError, tagAuthErrorHeader, lookupHeader, normalizeHeaderName, asciiToLower_idem]
+
 /-- Round-trip: decoding an accepted HTTP response attached by `attachNewToken` recovers
 the exact `Accepted` payload and optional successor token when headers do not collide. -/
-theorem decodeBearerResponse_attachNewToken {Tok : Type}
-    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) [tokCodec.Lawful]
+theorem decodeBearerResponse_attachNewToken (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+    [tokCodec.Lawful]
     (hDistinct : normalizeHeaderName cfg.newTokenHeader ≠ normalizeHeaderName cfg.authErrorHeader)
     (acc : Accepted Tok (HttpResponse HttpBody))
     (hNoErr : lookupHeader acc.body.headers cfg.authErrorHeader = none)
     (hNoTok : lookupHeader acc.body.headers cfg.newTokenHeader = none) :
     decodeBearerResponse cfg tokCodec (attachNewToken cfg tokCodec acc) = .ok acc := by
-  rcases acc with ⟨body, newTok⟩
-  cases newTok with
-  | none =>
-    simp only [attachNewToken, decodeBearerResponse, hNoErr]
+  rcases acc with ⟨body, _ | tok⟩
+  · simp only [attachNewToken, decodeBearerResponse, hNoErr]
     rw [extractHeader_eq_none_of_lookupHeader_none cfg.newTokenHeader body.headers hNoTok]
-  | some tok =>
-    have hErrNone : lookupHeader
+  · have hErrNone : lookupHeader
         ((normalizeHeaderName cfg.newTokenHeader, tokCodec.toText tok) :: body.headers)
         cfg.authErrorHeader = none := by
       rw [lookupHeader_cons_of_ne _ _ (by
@@ -305,74 +307,46 @@ theorem decodeBearerResponse_attachNewToken {Tok : Type}
     simp [attachNewToken, decodeBearerResponse, hErrNone, hNoTok]
 
 /-- Round-trip: `.expired` auth errors decode back to `.error .expired`. -/
-theorem decodeBearerResponse_authError_expired {S Tok TokErr : Type}
-    (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
-    (hadToken : Bool) (req : HttpRequest HttpBody) :
+theorem decodeBearerResponse_authError_expired (api : ApiSpec S S) (cfg : BearerConfig)
+    (tokCodec : TokenTextCodec Tok) (hadToken : Bool) (req : HttpRequest HttpBody) :
     decodeBearerResponse cfg tokCodec
         (authErrorToHttpResponse (TokErr := TokErr) api cfg hadToken req .expired) =
       .error .expired := by
-  simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, tagAuthError,
-    tagAuthErrorHeader, AuthErrorTag.toHeaderValue, AuthErrorTag.ofHeaderValue?,
-    decodeBearerResponse]
+  simp [decodeBearerResponse, authErrorToHttpResponse, authErrorToHttpResponseWithHint]
 
 /-- Round-trip: `.replayed` auth errors decode back to `.error .replayed`. -/
-theorem decodeBearerResponse_authError_replayed {S Tok TokErr : Type}
-    (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
-    (hadToken : Bool) (req : HttpRequest HttpBody) :
+theorem decodeBearerResponse_authError_replayed (api : ApiSpec S S) (cfg : BearerConfig)
+    (tokCodec : TokenTextCodec Tok) (hadToken : Bool) (req : HttpRequest HttpBody) :
     decodeBearerResponse cfg tokCodec
         (authErrorToHttpResponse (TokErr := TokErr) api cfg hadToken req .replayed) =
       .error .replayed := by
-  simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, tagAuthError,
-    tagAuthErrorHeader, AuthErrorTag.toHeaderValue, AuthErrorTag.ofHeaderValue?,
-    decodeBearerResponse]
+  simp [decodeBearerResponse, authErrorToHttpResponse, authErrorToHttpResponseWithHint]
 
 /-- Round-trip: `.unauthorized` route errors decode back to `.error (.badRequest .unauthorized)`. -/
-theorem decodeBearerResponse_authError_unauthorized {S Tok TokErr : Type}
-    (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
-    (hadToken : Bool) (req : HttpRequest HttpBody) :
+theorem decodeBearerResponse_authError_unauthorized (api : ApiSpec S S) (cfg : BearerConfig)
+    (tokCodec : TokenTextCodec Tok) (hadToken : Bool) (req : HttpRequest HttpBody) :
     decodeBearerResponse cfg tokCodec
         (authErrorToHttpResponse (TokErr := TokErr) api cfg hadToken req
           (.badRequest .unauthorized)) =
       .error (.badRequest .unauthorized) := by
-  simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, classifyRouteErrorWith,
-    tagAuthError, tagAuthErrorHeader, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
-    AuthErrorTag.ofHeaderValue?, decodeBearerResponse]
+  simp [decodeBearerResponse, authErrorToHttpResponse, authErrorToHttpResponseWithHint,
+    classifyRouteErrorWith, AuthErrorTag.ofRouteError]
 
 /-- Round-trip: `.forbidden` route errors decode back to `.error (.badRequest .forbidden)`. -/
-theorem decodeBearerResponse_authError_forbidden {S Tok TokErr : Type}
-    (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
-    (hadToken : Bool) (req : HttpRequest HttpBody) :
+theorem decodeBearerResponse_authError_forbidden (api : ApiSpec S S) (cfg : BearerConfig)
+    (tokCodec : TokenTextCodec Tok) (hadToken : Bool) (req : HttpRequest HttpBody) :
     decodeBearerResponse cfg tokCodec
         (authErrorToHttpResponse (TokErr := TokErr) api cfg hadToken req
           (.badRequest .forbidden)) =
       .error (.badRequest .forbidden) := by
-  simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, classifyRouteErrorWith,
-    tagAuthError, tagAuthErrorHeader, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
-    AuthErrorTag.ofHeaderValue?, decodeBearerResponse]
-
-private theorem lookupHeader_allow_after_tag (cfg : BearerConfig)
-    (hNotAllow : normalizeHeaderName cfg.authErrorHeader ≠ "allow")
-    (allowVal : String) (extra : List (String × String))
-    (hextra : ∀ p ∈ extra, normalizeHeaderName p.1 ≠ "allow") :
-    lookupHeader ((normalizeHeaderName cfg.authErrorHeader, "method_not_allowed") ::
-      (extra ++ [("allow", allowVal)])) "allow" = some allowVal := by
-  have hall : normalizeHeaderName "allow" = "allow" := by decide
-  rw [lookupHeader_cons_of_ne _ _ (by
-    simpa [normalizeHeaderName, asciiToLower_idem, hall] using hNotAllow)]
-  induction extra with
-  | nil => simp [lookupHeader, normalizeHeaderName, asciiToLower]
-  | cons p ps ih =>
-    simp only [List.cons_append]
-    rw [lookupHeader_cons_of_ne _ _ (by
-      simpa [hall] using hextra p List.mem_cons_self)]
-    exact ih fun q hq ↦ hextra q (List.mem_cons_of_mem _ hq)
+  simp [decodeBearerResponse, authErrorToHttpResponse, authErrorToHttpResponseWithHint,
+    classifyRouteErrorWith, AuthErrorTag.ofRouteError]
 
 /-- Exact state-miss classification round-trip: a `.notFound` miss on a path existing in another
-state encodes as `401` (`!hadToken`) or `403` (`hadToken`), a disallowed method preserves `Allow`
-(expressed via `parseAllowHeader` since `Std.Http.Method.ofString?` is opaque under `module`
-visibility), and a genuinely missing path decodes as `.notFound`. -/
-theorem decodeBearerResponse_routeMiss_roundtrip {S Tok TokErr : Type}
-    (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+state encodes as `401` (`!hadToken`) or `403` (`hadToken`), a disallowed method preserves `Allow`,
+and a genuinely missing path decodes as `.notFound`. -/
+theorem decodeBearerResponse_routeMiss_roundtrip (api : ApiSpec S S) (cfg : BearerConfig)
+    (tokCodec : TokenTextCodec Tok)
     (hNotAllow : normalizeHeaderName cfg.authErrorHeader ≠ "allow")
     (hadToken : Bool) (req : HttpRequest HttpBody) :
     decodeBearerResponse cfg tokCodec
@@ -387,37 +361,35 @@ theorem decodeBearerResponse_routeMiss_roundtrip {S Tok TokErr : Type}
   cases h : api.routeHintIgnoringGuards req with
   | notFound =>
     simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, classifyRouteErrorWith,
-      tagAuthError, tagAuthErrorHeader, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
-      AuthErrorTag.ofHeaderValue?, decodeBearerResponse, h]
+      decodeBearerResponse, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
+      AuthErrorTag.ofHeaderValue?, h]
   | methodNotAllowed allowed =>
-    set allowVal := String.intercalate ", " (allowed.eraseDups.map toString)
-    set wwwAuth : List (String × String) :=
-      if Std.Http.Status.methodNotAllowed.toCode == 401 && !cfg.scheme.isEmpty then
-        [("www-authenticate", cfg.scheme)] else []
-    have hTag : lookupHeader ((normalizeHeaderName cfg.authErrorHeader, "method_not_allowed") ::
-        (wwwAuth ++ [("allow", allowVal)])) cfg.authErrorHeader = some "method_not_allowed" := by
-      simp [lookupHeader, normalizeHeaderName, asciiToLower_idem]
-    have hAllow := lookupHeader_allow_after_tag cfg hNotAllow allowVal wwwAuth (by
-      intro p hp
-      dsimp only [wwwAuth] at hp
-      split at hp <;> simp_all [normalizeHeaderName, asciiToLower])
-    simp only [authErrorToHttpResponse, authErrorToHttpResponseWithHint, classifyRouteErrorWith,
-      tagAuthError, tagAuthErrorHeader, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
-      RouteError.toHttpError, HttpError.methodNotAllowed, HttpError.toHttpResponse,
-      decodeBearerResponse, h, List.cons_append]
-    rw [hTag, hAllow]
-    simp [AuthErrorTag.ofHeaderValue?, allowVal]
+    have hall : normalizeHeaderName "allow" = "allow" := by decide
+    have hne : normalizeHeaderName cfg.authErrorHeader ≠ normalizeHeaderName "allow" := by
+      simpa [hall] using hNotAllow
+    have hAllow : lookupHeader
+        (tagAuthError cfg .methodNotAllowed
+          (RouteError.methodNotAllowed allowed).toHttpError).headers
+        "allow" = some (String.intercalate ", " (allowed.eraseDups.map toString)) := by
+      simp only [tagAuthError, tagAuthErrorHeader, RouteError.toHttpError,
+        HttpError.methodNotAllowed, HttpError.toHttpResponse, List.cons_append]
+      rw [lookupHeader_cons_of_ne _ _ (by simpa [normalizeHeaderName, asciiToLower_idem] using hne)]
+      by_cases h401 :
+          (Std.Http.Status.methodNotAllowed.toCode == 401 && !cfg.scheme.isEmpty) = true <;>
+        simp [h401, lookupHeader, normalizeHeaderName, asciiToLower]
+    simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, classifyRouteErrorWith,
+      decodeBearerResponse, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
+      AuthErrorTag.ofHeaderValue?, h, hAllow]
   | matched =>
     cases hadToken <;>
       simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, classifyRouteErrorWith,
-        tagAuthError, tagAuthErrorHeader, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
-        AuthErrorTag.ofHeaderValue?, decodeBearerResponse, h]
+        decodeBearerResponse, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
+        AuthErrorTag.ofHeaderValue?, h]
 
 /-- General one-step evaluation law for `bearerClientMiddleware` composed over
 `bearerServerMiddleware` in any lawful monad `m`. -/
 theorem bearerClient_apply_bearerServer_apply {m : Type → Type v} [Monad m] [LawfulMonad m]
-    {S Tok TokErr : Type} (api : ApiSpec S S) (cfg : BearerConfig)
-    (tokCodec : TokenTextCodec Tok) [tokCodec.Lawful]
+    (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) [tokCodec.Lawful]
     (srv : Handler m (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
       TokErr RouteError))
     (env : Envelope Tok (HttpRequest HttpBody))
@@ -450,13 +422,11 @@ theorem bearerClient_apply_bearerServer_apply {m : Type → Type v} [Monad m] [L
 
 /-- **End-to-end bearer HTTP round-trip on accepted responses.** -/
 theorem bearerClient_apply_bearerServer_ok {m : Type → Type v} [Monad m] [LawfulMonad m]
-    {S Tok TokErr : Type} (api : ApiSpec S S) (cfg : BearerConfig)
-    (tokCodec : TokenTextCodec Tok) [tokCodec.Lawful]
+    (api : ApiSpec S S) (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) [tokCodec.Lawful]
     (hDistinct : normalizeHeaderName cfg.newTokenHeader ≠ normalizeHeaderName cfg.authErrorHeader)
     (srv : Handler m (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
       TokErr RouteError))
-    (env : Envelope Tok (HttpRequest HttpBody))
-    (acc : Accepted Tok (HttpResponse HttpBody))
+    (env : Envelope Tok (HttpRequest HttpBody)) (acc : Accepted Tok (HttpResponse HttpBody))
     (hNoAuth : lookupHeader env.body.headers cfg.authHeader = none)
     (hNoLeadSp : ∀ t, env.token = some t → (tokCodec.toText t).toList.head? ≠ some ' ')
     (hNoErr : lookupHeader acc.body.headers cfg.authErrorHeader = none)
@@ -466,7 +436,8 @@ theorem bearerClient_apply_bearerServer_ok {m : Type → Type v} [Monad m] [Lawf
       (bearerServerMiddleware api cfg tokCodec)).apply srv env = pure (.ok acc) := by
   rw [bearerClient_apply_bearerServer_apply api cfg tokCodec srv env hNoAuth hNoLeadSp, hok,
     pure_bind]
-  dsimp only
-  rw [decodeBearerResponse_attachNewToken cfg tokCodec hDistinct acc hNoErr hNoTok]
+  exact congrArg pure (decodeBearerResponse_attachNewToken cfg tokCodec hDistinct acc hNoErr hNoTok)
+
+end Laws
 
 end PolyFunServer.Auth

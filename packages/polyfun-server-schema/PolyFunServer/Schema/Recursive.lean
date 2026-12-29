@@ -329,6 +329,46 @@ private theorem lookup_toJsonEntries {fs : List (String × JsonValRaw)} {k : Str
     simp only [JsonValRaw.toJsonEntries, List.lookup_cons, ih]
     cases k == kp <;> simp
 
+private theorem ofJson_toJson_obj (fields : List (String × JsonValRaw))
+    (hs : fields.Pairwise (fun a b ↦ compare a.1 b.1 = .lt))
+    (ih : ∀ p ∈ fields, JsonValRaw.ofJson p.2.toJson = .ok p.2) :
+    JsonValRaw.ofJson (.obj ((JsonValRaw.toJsonEntries fields).foldr
+      (fun p acc ↦ acc.insert p.1 p.2) .empty)) = .ok (.obj fields) := by
+  have hndF : fields.Pairwise (fun a b ↦ ¬compare a.1 b.1 = .eq) :=
+    hs.imp fun h e ↦ by simp [e] at h
+  let tree : Std.TreeMap.Raw String Json compare :=
+    (JsonValRaw.toJsonEntries fields).foldr (fun p acc ↦ acc.insert p.1 p.2) .empty
+  have hwf : tree.WF := JsonMap.foldr_insert_treeMap_wf _
+  have htreeMem : ∀ p, p ∈ tree.toList ↔ ∃ rv, (p.1, rv) ∈ fields ∧ p.2 = rv.toJson := fun p ↦ by
+    rw [Std.TreeMap.Raw.mem_toList_iff_getElem?_eq_some hwf,
+      JsonMap.foldr_insert_treeMap_getElem?, lookup_toJsonEntries, Option.map_eq_some_iff]
+    exact ⟨fun ⟨rv, hl, hp2⟩ ↦ ⟨rv, JsonMap.mem_of_lookup_eq_some hl, hp2.symm⟩,
+      fun ⟨rv, hm, hp2⟩ ↦ ⟨rv, JsonMap.lookup_eq_of_mem_distinct hndF hm, hp2.symm⟩⟩
+  obtain ⟨ys, hys, hysKeys, hysMem⟩ := mapM_ofJson_entries (xs := tree.toList) fun p hp ↦ by
+    obtain ⟨rv, hmem, hp2⟩ := (htreeMem p).mp hp
+    exact ⟨rv, hp2 ▸ ih (p.1, rv) hmem⟩
+  have hysNd : ys.Pairwise (fun a b ↦ ¬compare a.1 b.1 = .eq) := by
+    have htnd : (tree.toList.map Prod.fst).Nodup :=
+      List.pairwise_map.mpr ((Std.TreeMap.Raw.distinct_keys_toList hwf).imp fun h e ↦
+        h (by simp [e]))
+    exact (List.pairwise_map.mp (hysKeys ▸ htnd)).imp fun h e ↦
+      h (Std.LawfulEqCmp.eq_of_compare e)
+  have hmapEq : (JsonMap.ofList ys).toList = fields := by
+    refine JsonMap.eq_of_pairwise_lt_mem Std.ExtTreeMap.ordered_keys_toList hs fun ⟨k, rv⟩ ↦ ?_
+    rw [← JsonMap.get?_eq_some_iff_mem, JsonMap.get?_ofList_distinct hysNd]
+    refine ⟨fun hl ↦ ?_, fun hm ↦ JsonMap.lookup_eq_of_mem_distinct hysNd ?_⟩
+    · obtain ⟨p, hpT, hpk, hpd⟩ := (hysMem (k, rv)).mp (JsonMap.mem_of_lookup_eq_some hl)
+      obtain ⟨rv', hmem', hp2'⟩ := (htreeMem p).mp hpT
+      have hih : JsonValRaw.ofJson p.2 = .ok rv' := hp2'.symm ▸ ih (p.1, rv') hmem'
+      rw [hih] at hpd; cases hpd
+      exact (show p.1 = k from hpk.symm) ▸ hmem'
+    · exact (hysMem (k, rv)).mpr ⟨(k, rv.toJson), (htreeMem _).mpr ⟨rv, hm, rfl⟩, rfl,
+        ih (k, rv) hm⟩
+  rw [JsonValRaw.ofJson.eq_def]
+  simp only [JsonValRaw.mapListM_eq_mapM]
+  simpa only [tree, Except.map, hmapEq] using
+    congrArg (Except.map fun es ↦ JsonValRaw.obj (JsonMap.ofList es).toList) hys
+
 /-- Kernel-verified JSON round-trip for every canonical `JsonValRaw`. -/
 theorem ofJson_toJson_raw :
     ∀ (v : JsonValRaw), v.isCanonical = true → JsonValRaw.ofJson v.toJson = .ok v
@@ -339,53 +379,14 @@ theorem ofJson_toJson_raw :
     simp [JsonValRaw.toJson, JsonValRaw.ofJson, JsonValRaw.mapListM_eq_mapM, hlist, Except.map]
   | .obj fields, hcan => by
     simp only [JsonValRaw.isCanonical, Bool.and_eq_true] at hcan
-    have hs := (JsonMap.isStrictSorted_eq_true_iff fields).mp hcan.1
-    have hndF : fields.Pairwise (fun a b ↦ ¬compare a.1 b.1 = .eq) :=
-      hs.imp fun h e ↦ by simp [e] at h
-    let tree : Std.TreeMap.Raw String Json compare :=
-      (JsonValRaw.toJsonEntries fields).foldr (fun p acc ↦ acc.insert p.1 p.2) .empty
-    have hwf : tree.WF := JsonMap.foldr_insert_treeMap_wf _
-    have htreeMem : ∀ p, p ∈ tree.toList ↔ ∃ rv, (p.1, rv) ∈ fields ∧ p.2 = rv.toJson := by
-      intro p
-      rw [Std.TreeMap.Raw.mem_toList_iff_getElem?_eq_some hwf,
-        JsonMap.foldr_insert_treeMap_getElem?, lookup_toJsonEntries, Option.map_eq_some_iff]
-      refine ⟨fun ⟨rv, hl, hp2⟩ ↦ ⟨rv, JsonMap.mem_of_lookup_eq_some hl, hp2.symm⟩,
-        fun ⟨rv, hm, hp2⟩ ↦ ⟨rv, JsonMap.lookup_eq_of_mem_distinct hndF hm, hp2.symm⟩⟩
-    obtain ⟨ys, hys, hysKeys, hysMem⟩ := mapM_ofJson_entries (xs := tree.toList) fun p hp ↦ by
-      obtain ⟨rv, hmem, hp2⟩ := (htreeMem p).mp hp
-      exact ⟨rv, hp2 ▸ ofJson_toJson_raw rv (isCanonical_of_mem_entries hcan.2 hmem)⟩
-    have hysNd : ys.Pairwise (fun a b ↦ ¬compare a.1 b.1 = .eq) := by
-      have htnd : (tree.toList.map Prod.fst).Nodup :=
-        List.pairwise_map.mpr ((Std.TreeMap.Raw.distinct_keys_toList hwf).imp fun {a b} h e ↦
-          h (by simp [e]))
-      have hynd : (ys.map Prod.fst).Nodup := hysKeys ▸ htnd
-      exact List.pairwise_map.mp (hynd.imp fun {a b} h (e : compare a b = .eq) ↦
-        h (Std.LawfulEqCmp.eq_of_compare e))
-    have hmapEq : (JsonMap.ofList ys).toList = fields := by
-      refine JsonMap.eq_of_pairwise_lt_mem Std.ExtTreeMap.ordered_keys_toList hs fun ⟨k, rv⟩ ↦ ?_
-      rw [← JsonMap.get?_eq_some_iff_mem, JsonMap.get?_ofList_distinct hysNd]
-      refine ⟨fun hl ↦ ?_, fun hm ↦ JsonMap.lookup_eq_of_mem_distinct hysNd ?_⟩
-      · obtain ⟨p, hpT, hpk, hpd⟩ := (hysMem (k, rv)).mp (JsonMap.mem_of_lookup_eq_some hl)
-        obtain ⟨rv', hmem', hp2'⟩ := (htreeMem p).mp hpT
-        have hok' := hp2' ▸ ofJson_toJson_raw rv' (isCanonical_of_mem_entries hcan.2 hmem')
-        rw [hok'] at hpd; cases hpd
-        dsimp only at hpk; exact hpk ▸ hmem'
-      · exact (hysMem (k, rv)).mpr ⟨(k, rv.toJson), (htreeMem _).mpr ⟨rv, hm, rfl⟩, rfl,
-          ofJson_toJson_raw rv (isCanonical_of_mem_entries hcan.2 hm)⟩
-    rw [JsonValRaw.toJson, JsonValRaw.ofJson.eq_def]
-    simp only [JsonValRaw.mapListM_eq_mapM]
-    have hmap := congrArg (Except.map fun es ↦ JsonValRaw.obj (JsonMap.ofList es).toList) hys
-    simpa only [tree, Except.map, hmapEq] using hmap
+    exact ofJson_toJson_obj fields ((JsonMap.isStrictSorted_eq_true_iff fields).mp hcan.1)
+      fun p hp ↦ ofJson_toJson_raw p.2 (isCanonical_of_mem_entries hcan.2 hp)
 termination_by v _ => sizeOf v
 decreasing_by
   all_goals simp_wf
   · exact Nat.lt_trans (List.sizeOf_lt_of_mem ‹_›) (by omega)
-  · have := List.sizeOf_lt_of_mem ‹(_, _) ∈ fields›
-    have := Prod.mk.sizeOf_spec p.1 rv; omega
-  · have := List.sizeOf_lt_of_mem ‹(_, _) ∈ fields›
-    have := Prod.mk.sizeOf_spec p.1 rv'; omega
-  · have := List.sizeOf_lt_of_mem ‹(_, _) ∈ fields›
-    have := Prod.mk.sizeOf_spec k rv; omega
+  · have := List.sizeOf_lt_of_mem hp
+    cases p; simp_wf; simp only [Prod.mk.sizeOf_spec] at this; omega
 
 /-- Kernel-verified JSON round-trip for every canonical `JsonVal`. -/
 @[simp] theorem ofJson_toJson (v : JsonVal) : ofJson v.toJson = .ok v := by

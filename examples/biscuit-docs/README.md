@@ -63,8 +63,8 @@ Each user owns private documents stored in SQLite (`id`, `owner`, `title`, `body
 
 ### 3. Offline Attenuation, Sealing & Request-Time Datalog Facts
 
-Before passing a request to `Auth.compile`, `withBiscuitSession` runs
-`biscuitBearerServerMiddleware` using the public key ring and injects these authorizer facts:
+Before passing a request to `Auth.compile`, `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier`
+invoke `withBiscuitSession` using the public key ring and inject these authorizer facts:
 
 - Built-in HTTP & route facts: `http_method`, `http_path`, `http_segment`, `operation` (e.g.,
   `"read"` for `GET`/`HEAD`/`OPTIONS`), `route_template` (e.g., `"/docs/:id"`), `route_param`, and
@@ -140,10 +140,10 @@ Client / docshare_cli
 
 Full Server (docshare_server)                  Verifier Microservice (--verifier-only)
   └─ HttpApp.withSecurityHeaders                 └─ HttpApp.withSecurityHeaders
-       └─ ThrottlePolicy (429 Retry-After)            └─ ThrottlePolicy (429 Retry-After)
-            └─ mountPublicAndSession                       └─ mountPublicAndSession
+       └─ HttpApp.withThrottle (429)                  └─ HttpApp.withThrottle (429)
+            └─ HttpApp.ofService                           └─ HttpApp.ofService
                  ├─ DocShareService.publicApi                   ├─ GET /health (TrieRouter)
-                 └─ withBiscuitSession                          └─ withBiscuitSession
+                 └─ SessionAuth.biscuit                         └─ SessionAuth.biscuitVerifier
                       └─ Auth.compile (BiscuitKeyRing)               └─ Auth.compileVerifier
                            └─ SqliteStore + users/docs                  (VerifierAuthInfra:
                               (Argon2id PHC hashes)                      no IssueE / no burn)
@@ -152,19 +152,19 @@ Full Server (docshare_server)                  Verifier Microservice (--verifier
 Layers from innermost to outermost:
 
 1. **Trie router (`httpServer`):** Dispatches public routes before session routes.
-2. **Single-pass Biscuit session layer (`withBiscuitSession` ∘ `Auth.compile`):** Parses
-   `Authorization: Bearer`, verifies Ed25519 signature chain and Datalog policies once against
+2. **Single-pass Biscuit session layer (`SessionAuth.biscuit` / `SessionAuth.biscuitVerifier`):**
+   Parses `Authorization: Bearer`, verifies Ed25519 signature chain and Datalog policies once against
    live HTTP/route facts and `current_time`, and forwards the `VerifiedBiscuit` into
    `Auth.compile` (or `Auth.compileVerifier` in `--verifier-only` mode) so policy denials return
    `403` without burning nullifiers.
-3. **Mount layer (`mountPublicAndSession`):** Dispatches public routes first, falling through to
-   the session pipeline.
-4. **Outer guards (`HttpApp`):** Bounded, evicting per-IP fixed-window `ThrottlePolicy`
+3. **Mount layer (`HttpApp.ofService`):** Dispatches public routes first, falling through to
+   the session pipeline with merged `405 Allow` headers.
+4. **Outer guards (`HttpApp`):** Bounded, evicting per-IP fixed-window `ThrottlePolicy.ofMatcher`
    (higher cost on `/auth/register` and `/auth/login`; `/health` exempt) plus security headers.
 
 > **Security & demo notes:**
-> - `docShareAuthInfra` and `docsVerifierAuthInfra` are `private` so callers always pair
->   `biscuitSessionVerifyHandler` with `withBiscuitSession`.
+> - `SessionAuth.biscuit` and `SessionAuth.biscuitVerifier` encapsulate the single-pass verifier
+>   handler so policy checks always run before `Auth.compile`.
 > - In this single-SQLite demo, `--verifier-only` enforces read-only revocation access via
 >   `revocationCheckHandler : Handler IO (RevocationCheckE Nat)` and `VerifierAuthInfra`
 >   (no `IssueE`, no `NullifierOp.burn`) while keeping `docs` writable; production deployments can
@@ -178,38 +178,39 @@ Layers from innermost to outermost:
 ## Codebase Map
 
 - [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState` (derived
-  `StateGuards`), `DocError`, wire records, `OwnedDoc`/`OwnedDocList`, and validation delegating
-  to `PolyFunServer.Sqlite`.
+  `StateGuards`), `DocError`, wire records (`deriving Wire`), `OwnedDoc`/`OwnedDocList`, and
+  validation delegating to `PolyFunServer.Sqlite`.
 - [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): `PublicKeyRingResp` parsing/validation,
   `docShareBiscuitConfig`, and offline attenuate/seal/inspect wrappers (reusing
   `PolyFunServer.Biscuit` key helpers).
 - [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): declarative `routes` and `service` specs
   (`PublicRoutes`, `VerifierPublicRoutes`, `AuthRoutes`, `DocsRoutes`, `DocShareRoutes`,
-  `DocsVerifierRoutes`, `DocShareService`, `DocsVerifierService`) plus
-  `docsVerifierService_allBorrow`.
+  `DocsVerifierRoutes`, `DocShareService`, `DocsVerifierService`).
 - [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): `DocStore` built on shared
   `PolyFunServer.Sqlite.SqliteStore` with Argon2id PHC password hashes, exception-safe `withStmt`
   queries, delegated nullifier/counter handlers, and out-of-band `setUserRole`.
-- [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): `HttpApp` assembly (`docShareApp`,
-  `docsVerifierApp`) sharing `docsHandlers`, `ThrottlePolicy`, and `withBiscuitSession`.
-- [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` over `HttpClient`,
-  `TokenTextCodec.biscuitToken`, `ServiceClient`, and `parseHostAddr` (delegating to
+- [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): `CommonServerConfig` + `HttpApp.ofService`
+  assembly (`docShareApp`, `docsVerifierApp`) sharing `docsHandlers`, `ThrottlePolicy.ofMatcher`,
+  and `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier`.
+- [BiscuitDocs/Client.lean](BiscuitDocs/Client.lean): `DocShareClient` derived from
+  `DocShareService.client` over `TokenTextCodec.biscuitToken` and `parseHostAddr` (delegating to
   `PolyFunServer.Api.parseIpAddr`).
 - [BiscuitDocs/ServerMain.lean](BiscuitDocs/ServerMain.lean): `docshare_server` CLI on `Cli`
   (full and `--verifier-only` modes, `--print-routes`, `--print-mermaid`).
 - [BiscuitDocs/CliMain.lean](BiscuitDocs/CliMain.lean): `docshare_cli` executable on `Cli`
   (online workspace commands and offline Biscuit commands).
 - [BiscuitDocsTest/Main.lean](BiscuitDocsTest/Main.lean): live loopback TCP + SQLite + Ed25519
-  test suite (12 scenarios).
+  test suite plus zero-socket `testClient` verification.
 
 ### Formal Guarantees
 
 - **Service-level proofs (`service` macro):** `DocShareService` and `DocsVerifierService`
   automatically discharge codec lawfulness, well-formedness, borrow-safety, and public/session
   disjointness at elaboration time.
-- **Least-privilege verifier (`BiscuitDocs/Api.lean`):** `docsVerifierService_allBorrow` proves
-  every endpoint on the public-key-only verifier uses `.borrow`, feeding `compileVerifier` so
-  neither `IssueE` nor `NullifierOp.burn` exists in the verifier's effect signature.
+- **Least-privilege verifier (`DocsVerifierService.allBorrow`):** `VerifiedServiceGroup.allBorrow`
+  discharges its `allBorrow = true` obligation by default tactic at the call site, feeding
+  `SessionAuth.biscuitVerifier` / `compileVerifier` so neither `IssueE` nor `NullifierOp.burn`
+  exists in the verifier's effect signature.
 
 ## Build & Test
 
@@ -220,12 +221,13 @@ shell):
 nix develop -c bash -c 'cd examples/biscuit-docs && lake build && lake test && lake lint'
 ```
 
-The test suite exercises 12 live TCP + SQLite scenarios: public endpoints and validation, login
-and offline inspection, CRUD / optimistic locking / IDOR / concurrent creates / `SessionHandle`,
-read-only attenuation (confirming denied logout does not burn parent), chained doc-scoped
-attenuation and Datalog injection resistance, time-bounded attenuation, sealing, `.spawn`
-delegation, split-key verifier enforcement, cascading revocation, zero-downtime key rotation and
-pruning, rate limiting (`429 Retry-After`), and static route/manifest/Mermaid export.
+The test suite exercises live TCP + SQLite scenarios plus zero-socket `testClient` checks: public
+endpoints and validation, login and offline inspection, CRUD / optimistic locking / IDOR /
+concurrent creates / flat `ServiceClient`, read-only attenuation (confirming denied logout does
+not burn parent), chained doc-scoped attenuation and Datalog injection resistance, time-bounded
+attenuation, sealing, `.spawn` delegation, split-key verifier enforcement, cascading revocation,
+zero-downtime key rotation and pruning, rate limiting (`429 Retry-After`), and static
+route/manifest/Mermaid export.
 
 ## Step-by-Step Walkthrough
 

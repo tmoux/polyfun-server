@@ -1,6 +1,9 @@
 module
 
 public import PolyFunServer.Api
+public import PolyFunServer.Api.Policy
+public import PolyFunServer.Http.App
+public import PolyFunServer.Http.Clock
 public import PolyFunServer.Throttle.BoundedWindow
 
 /-!
@@ -100,7 +103,33 @@ def perIp (limit windowMs : Nat)
     toRetry := delaySecondsFromMillis
     maxKeys := maxKeys }
 
+/-- Construct a per-IP millisecond fixed-window `ThrottlePolicy` from a typed
+`PolicyMatcher (Option Nat)` (`some none` exempts, `some (some c)` charges `c`, `none` charges
+`defaultCost`). -/
+def ofMatcher (limit windowMs : Nat) (matcher : PolicyMatcher (Option Nat))
+    (defaultCost : Nat := 1) (maxKeys : Nat := defaultMaxLimiterKeys)
+    (message : String := "Rate limit exceeded") : ThrottlePolicy :=
+  perIp limit windowMs
+    (exempt := fun req ↦ matcher.lookup req matches some none)
+    (cost := fun req ↦ (matcher.lookup req).join.getD defaultCost)
+    maxKeys message
+
 end ThrottlePolicy
+
+/-- Reusable per-IP rate-limit window configuration extendable by service configs. -/
+structure RateLimitConfig where
+  /-- Rate-limit quota per window per client IP. -/
+  rateLimitPerWindow : Nat := 120
+  /-- Rate-limit window length in milliseconds. -/
+  rateLimitWindowMs : Nat := 60000
+  /-- Maximum distinct client IP keys tracked. -/
+  maxRateLimitKeys : Nat := defaultMaxLimiterKeys
+
+/-- Build a `ThrottlePolicy` from `cfg` and a typed `PolicyMatcher (Option Nat)`. -/
+def RateLimitConfig.toPolicy (cfg : RateLimitConfig) (matcher : PolicyMatcher (Option Nat))
+    (defaultCost : Nat := 1) (message : String := "Rate limit exceeded") : ThrottlePolicy :=
+  ThrottlePolicy.ofMatcher cfg.rateLimitPerWindow cfg.rateLimitWindowMs matcher
+    defaultCost cfg.maxRateLimitKeys message
 
 /-- Encode a `RateLimited Retry` error as a `429 Too Many Requests` JSON response with a
 `retry-after` header. -/
@@ -146,6 +175,12 @@ def ThrottlePolicy.wrap (policy : ThrottlePolicy) (clock : IO Nat)
     (inner : Handler IO (HttpWire HttpBody)) : IO (Handler IO (HttpWire HttpBody)) := do
   let limiter ← mkConcurrentFixedWindow policy.window clock policy.toRetry policy.maxKeys
   pure ((httpThrottle policy.http).apply (Handler.sum inner limiter))
+
+/-- Wrap an `HttpApp` with a bounded per-key fixed-window rate limiter. -/
+def _root_.PolyFunServer.Http.HttpApp.withThrottle (app : PolyFunServer.Http.HttpApp)
+    (policy : ThrottlePolicy) (clock : IO Nat := PolyFunServer.Http.monotonicMillisClock) :
+    PolyFunServer.Http.HttpApp :=
+  app.useIO (policy.wrap clock)
 
 section Laws
 

@@ -17,12 +17,7 @@ private def isValidKeyId (kid : String) : Bool :=
 
 private def optFlag? {α : Type} [ParseableType α] (p : Parsed) (name : String) :
     Except String (Option α) :=
-  match p.flag? name with
-  | none => .ok none
-  | some f =>
-    match f.as? α with
-    | some v => .ok (some v)
-    | none => .error s!"invalid value for --{name}"
+  (p.flag? name).mapM fun f ↦ (f.as? α).elim (.error s!"invalid value for --{name}") .ok
 
 private def flagOr {α : Type} [ParseableType α] (p : Parsed) (name : String) (dflt : α) :
     Except String α :=

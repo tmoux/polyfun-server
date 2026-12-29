@@ -213,16 +213,6 @@ private theorem step_window_mem (cfg : FixedWindowConfig Win Time) (st : WindowS
     exact .inr hs.1.symm
   · exact .inl hs
 
-private theorem usedIn_step_other_window (cfg : FixedWindowConfig Win Time)
-    (st : WindowState Key Win) (now : Time) (k : Key) {w : Win} (cost : Nat)
-    (hw : cfg.windowOf now ≠ w) :
-    usedIn (step cfg st now k cost).2 k w = 0 ∨
-      (step cfg st now k cost).2 = st := by
-  unfold step; dsimp only
-  split
-  · left; simp [usedIn, hw]
-  · right; rfl
-
 /-- `step` preserves `WithinLimit`. -/
 theorem step_preserves_withinLimit (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
     (now : Time) (k : Key) (cost : Nat) (hlim : WithinLimit cfg st) :
@@ -278,18 +268,28 @@ theorem runTrace_admittedCost_le (cfg : FixedWindowConfig Win Time)
   have hempty : usedIn (WindowState.empty (Key := Key) (Win := Win)) k w = 0 := rfl
   omega
 
-private theorem admittedCostInWindow_eq_zero (cfg : FixedWindowConfig Win Time)
-    (st : WindowState Key Win) (k : Key) (w : Win) (reqs : List (Time × Key × Nat))
-    (hne : ∀ r ∈ reqs, r.2.1 = k → cfg.windowOf r.1 ≠ w) :
-    admittedCostInWindow cfg k w (runTrace cfg st reqs).1 = 0 := by
-  induction reqs generalizing st with
+/-- Generic zero-cost lemma over any recorded decision trace whose requests avoid `(k, w)`. -/
+theorem admittedCostInWindow_eq_zero_of_all (cfg : FixedWindowConfig Win Time)
+    (k : Key) (w : Win) (trace : List ((Time × Key × Nat) × Decision Time))
+    (hne : ∀ e ∈ trace, e.1.2.1 = k → cfg.windowOf e.1.1 ≠ w) :
+    admittedCostInWindow cfg k w trace = 0 := by
+  induction trace with
   | nil => rfl
-  | cons r rest ih =>
-    obtain ⟨now, k', cost⟩ := r
+  | cons e rest ih =>
+    obtain ⟨⟨now, k', cost⟩, d⟩ := e
     have hhead : ¬(k' = k ∧ cfg.windowOf now = w) :=
-      fun ⟨hk, hw⟩ ↦ hne (now, k', cost) List.mem_cons_self hk hw
-    simp [runTrace, admittedCostInWindow, hhead,
-      ih _ fun r' hr' ↦ hne r' (List.mem_cons_of_mem _ hr')]
+      fun ⟨hk, hw⟩ ↦ hne ((now, k', cost), d) List.mem_cons_self hk hw
+    simp [admittedCostInWindow, hhead, ih fun e' he' ↦ hne e' (List.mem_cons_of_mem _ he')]
+
+/-- Every entry recorded by `runTrace` comes from the input request list. -/
+theorem runTrace_fst_mem (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+    (reqs : List (Time × Key × Nat)) {e : (Time × Key × Nat) × Decision Time}
+    (he : e ∈ (runTrace cfg st reqs).1) : e.1 ∈ reqs := by
+  induction reqs generalizing st with
+  | nil => simp [runTrace] at he
+  | cons r rest ih =>
+    simp only [runTrace, List.mem_cons] at he ⊢
+    exact he.elim (fun h ↦ .inl (h ▸ rfl)) (fun h ↦ .inr (ih _ h))
 
 private theorem step_preserves_keyMono [Preorder Win] (cfg : FixedWindowConfig Win Time)
     (st : WindowState Key Win) (now : Time) (k' k : Key) (cost : Nat)
@@ -333,18 +333,19 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
       · rw [usedIn_step_same cfg st now k' cost hw] at hih
         simp only [hw, and_self, ↓reduceIte]; omega
       · simp only [hw, and_false, ↓reduceIte, Nat.zero_add]
-        rcases usedIn_step_other_window cfg st now k' cost hw with hzero | hsame
-        · rw [hzero, Nat.zero_add] at hih
-          cases hs : st k' with
-          | none => simpa [usedIn, hs] using hih
-          | some p =>
-            by_cases hw0 : p.1 = w
-            · have hz := admittedCostInWindow_eq_zero cfg (step cfg st now k' cost).2
-                k' w rest fun r' hr' hk' heq ↦ hw <| le_antisymm (heq ▸ hle_now r' hr' hk')
+        cases hs : st k' with
+        | none =>
+          have h0 : usedIn st k' w = 0 := by simp [usedIn, hs]
+          omega
+        | some p =>
+          by_cases hw0 : p.1 = w
+          · have hz := admittedCostInWindow_eq_zero_of_all cfg k' w
+              (runTrace cfg (step cfg st now k' cost).2 rest).1 fun e he hk' heq ↦
+                hw <| le_antisymm (heq ▸ hle_now e.1 (runTrace_fst_mem _ _ _ he) hk')
                   (hw0 ▸ hmono (now, k', cost) List.mem_cons_self rfl p.1 p.2 hs)
-              rw [hz, Nat.add_zero]; exact usedIn_le_limit hlim k' w
-            · simpa [usedIn, hs, hw0] using hih
-        · rw [hsame] at hih ⊢; exact hih
+            rw [hz, Nat.add_zero]; exact usedIn_le_limit hlim k' w
+          · have h0 : usedIn st k' w = 0 := by simp [usedIn, hs, hw0]
+            omega
     · simp only [List.filter_cons, hk, decide_false, Bool.false_eq_true, ↓reduceIte] at hsorted
       have hmono' := step_preserves_keyMono cfg st now k' k cost rest (fun h ↦ absurd h hk)
         (fun r' hr' ↦ hmono r' (List.mem_cons_of_mem _ hr'))

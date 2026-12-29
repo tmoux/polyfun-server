@@ -47,6 +47,16 @@
   {
    "type": "path",
    "scope": "",
+   "name": "\u00abpolyfun-server-http\u00bb",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../polyfun-server-http",
+   "copy": false,
+   "configFile": "lakefile.toml"
+  },
+  {
+   "type": "path",
+   "scope": "",
    "name": "\u00abpolyfun-server-api\u00bb",
    "manifestFile": "lake-manifest.json",
    "inherited": true,

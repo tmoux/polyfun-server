@@ -162,72 +162,52 @@ def corsPreflightError (cfg : CorsConfig) (msg : String) : HttpResponse HttpBody
   let hdrs := appendVaryHeader resp.headers "Access-Control-Request-Method"
   { resp with headers := appendVaryHeader hdrs "Access-Control-Request-Headers" }
 
+/-- Pure CORS decision for a request: `.error resp` short-circuits preflight requests, while
+`.ok f` transforms the downstream response. -/
+def corsDispatch (cfg : CorsConfig) (req : HttpRequest HttpBody) :
+    Except (HttpResponse HttpBody) (HttpResponse HttpBody → HttpResponse HttpBody) :=
+  let reqMethods :=
+    if req.method == .options then lookupHeaderAll req.headers "access-control-request-method"
+    else []
+  match reqMethods with
+  | _ :: _ :: _ =>
+    .error (corsPreflightError cfg "duplicate Access-Control-Request-Method header")
+  | _ =>
+    let rm? := reqMethods.head?
+    let pass := .ok (corsAddOriginVary cfg)
+    match lookupHeaderAll req.headers "origin" with
+    | [] => pass
+    | _ :: _ :: _ =>
+      if rm?.isSome then .error (corsPreflightError cfg "duplicate Origin header") else pass
+    | [origin] =>
+      match cfg.resolveOrigin origin with
+      | none =>
+        if rm?.isSome then .error (corsPreflightError cfg "CORS origin not allowed") else pass
+      | some allowOrigin =>
+        match rm? with
+        | some m =>
+          .error (if cfg.isMethodAllowed m then cfg.preflightResponse allowOrigin
+            else corsPreflightError cfg "CORS method not allowed")
+        | none =>
+          .ok fun resp ↦
+            let merged := cfg.normalHeaders allowOrigin ++ stripCorsResponseHeaders resp.headers
+            corsAddOriginVary cfg { resp with headers := merged }
+
 /-- Pure CORS middleware. Short-circuits matching `OPTIONS` preflight requests with `204`
 (or `403` for disallowed origins, disallowed or duplicate `Access-Control-Request-Method`, or
 duplicate `Origin` headers), and attaches deduplicated CORS and cache-safe `Vary` headers. -/
 @[simps]
 def corsMiddleware (cfg : CorsConfig) : Middleware (HttpWire HttpBody) (HttpWire HttpBody) where
   toFun req :=
-    let reqMethods :=
-      if req.method == .options then lookupHeaderAll req.headers "access-control-request-method"
-      else []
-    match reqMethods with
-    | _ :: _ :: _ =>
-      FreeM.pure (corsPreflightError cfg "duplicate Access-Control-Request-Method header")
-    | _ =>
-      let reqMethod? := reqMethods.head?
-      match lookupHeaderAll req.headers "origin" with
-      | [] => FreeM.liftBind req (fun resp ↦ FreeM.pure (corsAddOriginVary cfg resp))
-      | _ :: _ :: _ =>
-        if reqMethod?.isSome then
-          FreeM.pure (corsPreflightError cfg "duplicate Origin header")
-        else FreeM.liftBind req (fun resp ↦ FreeM.pure (corsAddOriginVary cfg resp))
-      | [origin] =>
-        match cfg.resolveOrigin origin with
-        | none =>
-          if reqMethod?.isSome then
-            FreeM.pure (corsPreflightError cfg "CORS origin not allowed")
-          else FreeM.liftBind req (fun resp ↦ FreeM.pure (corsAddOriginVary cfg resp))
-        | some allowOrigin =>
-          match reqMethod? with
-          | some m =>
-            if cfg.isMethodAllowed m then FreeM.pure (cfg.preflightResponse allowOrigin)
-            else FreeM.pure (corsPreflightError cfg "CORS method not allowed")
-          | none =>
-            FreeM.liftBind req fun resp ↦
-              let merged := cfg.normalHeaders allowOrigin ++ stripCorsResponseHeaders resp.headers
-              FreeM.pure (corsAddOriginVary cfg { resp with headers := merged })
+    match corsDispatch cfg req with
+    | .error resp => FreeM.pure resp
+    | .ok f => FreeM.liftBind req (fun resp ↦ FreeM.pure (f resp))
 
 /-- `corsMiddleware` invokes the downstream handler at most once per request. -/
 theorem corsMiddleware_withinCharge (cfg : CorsConfig) :
     (corsMiddleware cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
-  intro req
-  simp only [corsMiddleware_apply]
-  cases (if req.method == .options then
-      lookupHeaderAll req.headers "access-control-request-method" else []) with
-  | cons _ rest =>
-    cases rest with
-    | cons _ _ => exact Nat.zero_le _
-    | nil =>
-      cases lookupHeaderAll req.headers "origin" with
-      | nil => exact ⟨Nat.le_refl _, fun _ ↦ Nat.le_refl _⟩
-      | cons origin more =>
-        cases more with
-        | cons _ _ => simp
-        | nil =>
-          cases hres : cfg.resolveOrigin origin with
-          | none => simp only [hres]; simp
-          | some _ => simp only [hres]; split <;> simp
-  | nil =>
-    cases lookupHeaderAll req.headers "origin" with
-    | nil => exact ⟨Nat.le_refl _, fun _ ↦ Nat.le_refl _⟩
-    | cons origin more =>
-      cases more with
-      | cons _ _ => simp
-      | nil =>
-        cases hres : cfg.resolveOrigin origin with
-        | none => simp only [hres]; simp
-        | some _ => simp only [hres]; exact ⟨Nat.le_refl _, fun _ ↦ Nat.le_refl _⟩
+  intro req; simp only [corsMiddleware_apply]
+  cases corsDispatch cfg req <;> [exact Nat.zero_le _; exact ⟨Nat.le_refl _, fun _ ↦ Nat.le_refl _⟩]
 
 /-! ## Security headers middleware -/
 
@@ -248,16 +228,12 @@ structure SecurityHeadersConfig where
 /-- Apply defensive HTTP security headers without overwriting existing handler headers. -/
 def applySecurityHeaders (cfg : SecurityHeadersConfig) (headers : List (String × String)) :
     List (String × String) :=
-  let h := match cfg.contentTypeOptions with
-    | some v => addHeaderIfAbsent headers "x-content-type-options" v | none => headers
-  let h := match cfg.frameOptions with
-    | some v => addHeaderIfAbsent h "x-frame-options" v | none => h
-  let h := match cfg.referrerPolicy with
-    | some v => addHeaderIfAbsent h "referrer-policy" v | none => h
-  let h := match cfg.hsts with
-    | some v => addHeaderIfAbsent h "strict-transport-security" v | none => h
-  match cfg.contentSecurityPolicy with
-    | some v => addHeaderIfAbsent h "content-security-policy" v | none => h
+  [ ("x-content-type-options", cfg.contentTypeOptions)
+  , ("x-frame-options", cfg.frameOptions)
+  , ("referrer-policy", cfg.referrerPolicy)
+  , ("strict-transport-security", cfg.hsts)
+  , ("content-security-policy", cfg.contentSecurityPolicy)
+  ].foldl (fun h (k, v?) ↦ match v? with | some v => addHeaderIfAbsent h k v | none => h) headers
 
 /-- Lens underlying `securityHeadersMiddleware`. -/
 @[simps]

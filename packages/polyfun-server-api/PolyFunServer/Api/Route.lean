@@ -244,11 +244,7 @@ def matchRequestAt {S_in S_out : Type} :
     match stripPathPrefix? segs req.path with
     | none => .notFound
     | some tail => inner.matchRequestAt s { req with path := tail }
-  | .focusOptic p _ _ inner, s, req =>
-    match hp : p s with
-    | none => .notFound
-    | some s' => (inner.matchRequestAt s' req).map fun r ↦ ⟨⟨s', hp⟩, r⟩
-  | .focus p _ inner, s, req =>
+  | .focusOptic p _ _ inner, s, req | .focus p _ inner, s, req =>
     match hp : p s with
     | none => .notFound
     | some s' => (inner.matchRequestAt s' req).map fun r ↦ ⟨⟨s', hp⟩, r⟩
@@ -265,10 +261,7 @@ def encodeRequestAt {S_in S_out : Type} :
   | .prefixPath segs inner, s, req =>
     let r := inner.encodeRequestAt s req
     { r with path := segs ++ r.path }
-  | .focusOptic _ _ _ inner, _, req =>
-    match req with
-    | ⟨⟨s', _⟩, r⟩ => inner.encodeRequestAt s' r
-  | .focus _ _ inner, _, req =>
+  | .focusOptic _ _ _ inner, _, req | .focus _ _ inner, _, req =>
     match req with
     | ⟨⟨s', _⟩, r⟩ => inner.encodeRequestAt s' r
 
@@ -283,10 +276,7 @@ def encodeResponseAt {S_in S_out : Type} :
     | .inl a, resp => l.encodeResponseAt s a resp
     | .inr b, resp => r.encodeResponseAt s b resp
   | .prefixPath _ inner, s, req, resp => inner.encodeResponseAt s req resp
-  | .focusOptic _ _ _ inner, _, req, resp =>
-    match req, resp with
-    | ⟨⟨s', _⟩, r⟩, resp => inner.encodeResponseAt s' r resp
-  | .focus _ _ inner, _, req, resp =>
+  | .focusOptic _ _ _ inner, _, req, resp | .focus _ _ inner, _, req, resp =>
     match req, resp with
     | ⟨⟨s', _⟩, r⟩, resp => inner.encodeResponseAt s' r resp
 
@@ -301,10 +291,7 @@ def decodeResponseAt {S_in S_out : Type} :
     | .inl a => l.decodeResponseAt s a resp
     | .inr b => r.decodeResponseAt s b resp
   | .prefixPath _ inner, s, req, resp => inner.decodeResponseAt s req resp
-  | .focusOptic _ _ _ inner, _, req, resp =>
-    match req with
-    | ⟨⟨s', _⟩, r⟩ => inner.decodeResponseAt s' r resp
-  | .focus _ _ inner, _, req, resp =>
+  | .focusOptic _ _ _ inner, _, req, resp | .focus _ _ inner, _, req, resp =>
     match req with
     | ⟨⟨s', _⟩, r⟩ => inner.decodeResponseAt s' r resp
 

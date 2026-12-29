@@ -150,15 +150,27 @@ private def methodToVerb : TSyntax `apiMethod → CommandElabM Term
   | `(apiMethod| DELETE) => `(PolyFunServer.Api.Delete)
   | stx => throwErrorAt stx "unknown HTTP method"
 
-/-- Convert an `apiPathSeg` syntax node into a `RoutePart` / literal prefix term. -/
-private def pathSegToTerm : TSyntax `apiPathSeg → CommandElabM Term
-  | `(apiPathSeg| $s:str) => `($s)
+/-- Split a slash-delimited path literal (e.g. `"/auth/public-keys"`, `"/"`) into static segments,
+rejecting interior or trailing empty segments (`"a//b"`, `"/auth/"`, `"//"`). -/
+private def splitPathLiteral (stx : TSyntax `str) : CommandElabM (Array (TSyntax `str)) := do
+  let raw := stx.getString
+  if raw.isEmpty || raw == "/" then
+    return #[]
+  let body := if raw.startsWith "/" then (raw.drop 1).toString else raw
+  let parts := body.splitOn "/"
+  if parts.any String.isEmpty then
+    throwErrorAt stx s!"invalid path literal \"{raw}\": empty path segment"
+  return parts.toArray.map Syntax.mkStrLit
+
+/-- Convert an `apiPathSeg` syntax node into zero or more `RoutePart` / literal prefix terms. -/
+private def pathSegToTerms : TSyntax `apiPathSeg → CommandElabM (Array Term)
+  | `(apiPathSeg| $s:str) => return (← splitPathLiteral s).map (⟨·.raw⟩)
   | `(apiPathSeg| : $name:ident : $ty:term) =>
     let nm := Syntax.mkStrLit name.getId.toString
-    `(PolyFunServer.Api.Capture $nm $ty)
+    return #[← `(PolyFunServer.Api.Capture $nm $ty)]
   | `(apiPathSeg| * $name:ident : $ty:term) =>
     let nm := Syntax.mkStrLit name.getId.toString
-    `(PolyFunServer.Api.CaptureAll $nm $ty)
+    return #[← `(PolyFunServer.Api.CaptureAll $nm $ty)]
   | stx => throwErrorAt stx "invalid path segment"
 
 /-- Record a transition modifier, rejecting duplicates. -/
@@ -229,7 +241,8 @@ private def buildEndpointField (sIn sOut : Term) (isEndo : Bool) (name : Ident)
   for ext in exts.reverse do
     expr ← `(PolyFunServer.Api.ApiPrefix.prepend $ext $expr)
   for seg in segs.reverse do
-    expr ← `(PolyFunServer.Api.ApiPrefix.prepend $(← pathSegToTerm seg) $expr)
+    for part in (← pathSegToTerms seg).reverse do
+      expr ← `(PolyFunServer.Api.ApiPrefix.prepend $part $expr)
   if let some p := mods.refine? then
     expr ← `(PolyFunServer.Api.Endpoint.refine $expr $p)
   if let some s := mods.summary? then
@@ -289,7 +302,13 @@ private def buildMountField (sIn sOut : Term) (isEndo : Bool) (name : Ident)
   let (fldTy, fldVal) ← match atSegs? with
     | none => pure (innerTy, innerVal)
     | some segs =>
-      pure (← `(PolyFunServer.Api.PrefixedPath $innerTy), ← `(⟨[$segs,*], $innerVal⟩))
+      let mut flat : Array (TSyntax `str) := #[]
+      for seg in segs do
+        flat := flat ++ (← splitPathLiteral seg)
+      if flat.isEmpty then
+        pure (innerTy, innerVal)
+      else
+        pure (← `(PolyFunServer.Api.PrefixedPath $innerTy), ← `(⟨[$flat,*], $innerVal⟩))
   let binder ← `(Lean.Parser.Command.structSimpleBinder| $name:ident : $fldTy := $fldVal)
   return (binder, name.getId, docText doc? s!"Mounted route group `{name.getId}`.")
 
@@ -446,18 +465,17 @@ def elabServiceCmd : CommandElab := fun stx => do
         if sess?.isSome then throwErrorAt item "duplicate `| session` clause in `service`"
         sess? := some t
       | stx => throwErrorAt stx "invalid `service` item"
-    let pubExpr ← match pub? with
-      | some t => `(PolyFunServer.Api.HasApiSpec.toApiSpec $t)
-      | none => `(PolyFunServer.Api.ApiSpec.empty)
-    let sessExpr ← match sess? with
-      | some t => `(PolyFunServer.Api.HasApiSpec.toApiSpec $t)
-      | none => `(PolyFunServer.Api.ApiSpec.empty)
+    let pubTerm ← match pub? with
+      | some t => pure t
+      | none => `((PolyFunServer.Api.EmptyRoutes.mk : PolyFunServer.Api.EmptyRoutes PUnit))
+    let sessTerm ← match sess? with
+      | some t => pure t
+      | none => `((PolyFunServer.Api.EmptyRoutes.mk : PolyFunServer.Api.EmptyRoutes $sTy))
     let isPriv ← isPrivateVis vis?
     let fullName ← resolveDeclName name
-    let defCmd ← `($[$vis?:visibility]? def $name : PolyFunServer.Api.VerifiedService $sTy where
-      init := $initTerm
-      publicApi := $pubExpr
-      sessionApi := $sessExpr)
+    let defCmd ← `($[$vis?:visibility]? def $name :
+      PolyFunServer.Api.VerifiedServiceGroup $sTy $pubTerm $sessTerm where
+      init := $initTerm)
     elabCommand defCmd
     attachDoc isPriv fullName (docText doc? s!"Verified service `{name.getId}`.")
   | _ => throwUnsupportedSyntax

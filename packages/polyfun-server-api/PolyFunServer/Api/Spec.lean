@@ -129,9 +129,7 @@ namespace ApiSpec
   | .ep e => F StateOptic.id e
   | .alt l r => HandlerAlt (l.MapAlt F) (r.MapAlt F)
   | .prefixPath _ inner => inner.MapAlt F
-  | .focusOptic p u _ inner =>
-    inner.MapAlt fun o e ↦ F (StateOptic.comp (StateOptic.ofPair p u) o) e
-  | .focus p u inner =>
+  | .focusOptic p u _ inner | .focus p u inner =>
     inner.MapAlt fun o e ↦ F (StateOptic.comp (StateOptic.ofPair p u) o) e
 
 /-- Prepend a single literal path segment to an API. -/
@@ -186,8 +184,7 @@ def hasBorrow {S_in S_out : Type} : ApiSpec S_in S_out → Bool
   | .ep e => e.transition.isBorrow
   | .alt l r => l.hasBorrow || r.hasBorrow
   | .prefixPath _ inner => inner.hasBorrow
-  | .focusOptic _ _ _ inner => inner.hasBorrow
-  | .focus _ _ inner => inner.hasBorrow
+  | .focusOptic _ _ _ inner | .focus _ _ inner => inner.hasBorrow
 
 /-- Whether every endpoint in `api` uses `.borrow` (e.g. a public-key-only verifier API). -/
 def allBorrow {S_in S_out : Type} : ApiSpec S_in S_out → Bool
@@ -195,8 +192,7 @@ def allBorrow {S_in S_out : Type} : ApiSpec S_in S_out → Bool
   | .ep e => e.transition.isBorrow
   | .alt l r => l.allBorrow && r.allBorrow
   | .prefixPath _ inner => inner.allBorrow
-  | .focusOptic _ _ _ inner => inner.allBorrow
-  | .focus _ _ inner => inner.allBorrow
+  | .focusOptic _ _ _ inner | .focus _ _ inner => inner.allBorrow
 
 /-- Decidable condition guaranteeing every `.borrow` endpoint in `api` preserves outer state:
 unlawful `ApiSpec.focus` nodes may contain only non-`.borrow` transitions. -/
@@ -213,8 +209,8 @@ def endpoints {S_in S_out : Type} : ApiSpec S_in S_out → List (MountedEndpoint
   | .ep e => [⟨S_in, S_out, StateOptic.id, [], e⟩]
   | .alt l r => l.endpoints ++ r.endpoints
   | .prefixPath segs inner => inner.endpoints.map (MountedEndpoint.mountPrefix segs)
-  | .focusOptic p u _ inner => inner.endpoints.map (MountedEndpoint.mountFocus p u)
-  | .focus p u inner => inner.endpoints.map (MountedEndpoint.mountFocus p u)
+  | .focusOptic p u _ inner | .focus p u inner =>
+    inner.endpoints.map (MountedEndpoint.mountFocus p u)
 
 /-- Flatten only mounted endpoints active in state `s`. -/
 def activeEndpoints {S_in S_out : Type} (api : ApiSpec S_in S_out) (s : S_in) :

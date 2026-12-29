@@ -236,27 +236,25 @@ using `(s, r)`. -/
     (nextState : (s : S_in) → R s → S_out') : Endpoint S_in S_out' :=
   ep.consumeWithParams fun s _ r ↦ nextState s (inst.toCtxResp r)
 
+/-- Build a next-state transition callback branching on `ExceptResp.toExcept`. -/
+@[reducible] def onOkNext {S_in S_out' P E : Type} {R : S_in → P → Type} {Ok : S_in → Type}
+    [inst : ExceptResp R E Ok] (onErr : S_in → S_out') (onOk : (s : S_in) → Ok s → S_out')
+    (s : S_in) (p : P) (r : R s p) : S_out' :=
+  match inst.toExcept r with | .ok a => onOk s a | .error _ => onErr s
+
 /-- Convert a fallible (`Except E Ok`) endomorphic endpoint into a `.consume` transition that
 advances to `onOk s a` on `.ok a` and stays in `s` on `.error _`. -/
 @[reducible] def consumeOnOk {S : Type} (ep : Endpoint S S)
-    {E : Type} {Ok : S → Type} [inst : ExceptResp ep.Resp E Ok]
-    (onOk : (s : S) → Ok s → S) : Endpoint S S :=
-  { ep with
-    transition := .consume fun s _ r ↦
-      match inst.toExcept r with
-      | .ok a => onOk s a
-      | .error _ => s }
+    {E : Type} {Ok : S → Type} [ExceptResp ep.Resp E Ok] (onOk : (s : S) → Ok s → S) :
+    Endpoint S S :=
+  { ep with transition := .consume (onOkNext _root_.id onOk) }
 
 /-- Convert a fallible (`Except E Ok`) endpoint into a `.consume` transition returning
 `some (onOk s a)` on `.ok a` and `none` on `.error _` (for `ApiSpec.guardStay` / `whenStay`). -/
 @[reducible] def consumeOnOk? {S_in S_out S_out' : Type} (ep : Endpoint S_in S_out)
-    {E : Type} {Ok : S_in → Type} [inst : ExceptResp ep.Resp E Ok]
+    {E : Type} {Ok : S_in → Type} [ExceptResp ep.Resp E Ok]
     (onOk : (s : S_in) → Ok s → S_out') : Endpoint S_in (Option S_out') :=
-  { ep with
-    transition := .consume fun s _ r ↦
-      match inst.toExcept r with
-      | .ok a => some (onOk s a)
-      | .error _ => none }
+  { ep with transition := .consume (onOkNext (fun _ ↦ none) fun s a ↦ some (onOk s a)) }
 
 /-- Convert an endpoint into a `.spawn` transition using `(s, p, r)`. -/
 @[reducible] def spawnWithParams {S_in S_out S_out' : Type} (ep : Endpoint S_in S_out)
@@ -274,24 +272,16 @@ using `(s, r)`. -/
 /-- Convert a fallible (`Except E Ok`) endomorphic endpoint into a `.spawn` transition that
 mints `onOk s a` on `.ok a` and stays in `s` on `.error _`. -/
 @[reducible] def spawnOnOk {S : Type} (ep : Endpoint S S)
-    {E : Type} {Ok : S → Type} [inst : ExceptResp ep.Resp E Ok]
-    (onOk : (s : S) → Ok s → S) : Endpoint S S :=
-  { ep with
-    transition := .spawn fun s _ r ↦
-      match inst.toExcept r with
-      | .ok a => onOk s a
-      | .error _ => s }
+    {E : Type} {Ok : S → Type} [ExceptResp ep.Resp E Ok] (onOk : (s : S) → Ok s → S) :
+    Endpoint S S :=
+  { ep with transition := .spawn (onOkNext _root_.id onOk) }
 
 /-- Convert a fallible (`Except E Ok`) endpoint into a `.spawn` transition returning
 `some (onOk s a)` on `.ok a` and `none` on `.error _`. -/
 @[reducible] def spawnOnOk? {S_in S_out S_out' : Type} (ep : Endpoint S_in S_out)
-    {E : Type} {Ok : S_in → Type} [inst : ExceptResp ep.Resp E Ok]
+    {E : Type} {Ok : S_in → Type} [ExceptResp ep.Resp E Ok]
     (onOk : (s : S_in) → Ok s → S_out') : Endpoint S_in (Option S_out') :=
-  { ep with
-    transition := .spawn fun s _ r ↦
-      match inst.toExcept r with
-      | .ok a => some (onOk s a)
-      | .error _ => none }
+  { ep with transition := .spawn (onOkNext (fun _ ↦ none) fun s a ↦ some (onOk s a)) }
 
 end Endpoint
 

@@ -62,6 +62,10 @@ def useIO (f : Handler IO (HttpWire HttpBody) → IO (Handler IO (HttpWire HttpB
     (app : HttpApp) : HttpApp where
   build := do f (← app.build)
 
+/-- Run a startup `IO` action immediately after `app.build` constructs the handler. -/
+def onStartup (app : HttpApp) (act : IO Unit) : HttpApp :=
+  app.useIO fun h ↦ do act; pure h
+
 /-- Attach defensive security headers (`securityHeadersMiddleware`). -/
 def withSecurityHeaders (app : HttpApp) (cfg : SecurityHeadersConfig := {}) : HttpApp :=
   app.use (securityHeadersMiddleware cfg)

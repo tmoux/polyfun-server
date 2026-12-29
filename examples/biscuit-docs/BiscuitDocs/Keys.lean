@@ -24,29 +24,24 @@ def natToUInt32? (n : Nat) : Option UInt32 :=
   if n < UInt32.size then some (UInt32.ofNat n) else none
 
 /-- Parse an optional `UInt32` key ID from text (empty or `"none"` maps to `none`). -/
-def parseKeyIdOpt (s : String) : Except String (Option UInt32) :=
-  if s.isEmpty || s == "none" then
-    .ok none
-  else
-    match s.toNat? with
-    | some n =>
-      match natToUInt32? n with
-      | some id => .ok (some id)
-      | none => .error s!"keyId out of UInt32 range: {s}"
-    | none => .error s!"invalid keyId: {s}"
+def parseKeyIdOpt (s : String) : Except String (Option UInt32) := do
+  if s.isEmpty || s == "none" then return none
+  let some n := s.toNat? | throw s!"invalid keyId: {s}"
+  let some id := natToUInt32? n | throw s!"keyId out of UInt32 range: {s}"
+  return some id
 
 /-- Split `"<keyId>:<b64url>"` (or bare `"<b64url>"`) into `(Option UInt32, String)`. -/
 private def splitKeySpec (spec : String) (redact : Bool := false) :
     Except String (Option UInt32 × String) :=
   match spec.splitOn ":" with
   | [b64] => .ok (none, b64)
-  | [idStr, b64] =>
+  | [idStr, b64] => do
     if idStr.isEmpty then
-      .error "empty keyId before ':' (use '<id>:<b64url>', 'none:<b64url>', or '<b64url>')"
-    else
-      match parseKeyIdOpt idStr with
-      | .ok kid => .ok (kid, b64)
-      | .error err => .error err
+      throw "empty keyId before ':' (use '<id>:<b64url>', 'none:<b64url>', or '<b64url>')"
+    match parseKeyIdOpt idStr with
+    | .ok kid => return (kid, b64)
+    | .error err =>
+      throw (if redact then "invalid keyId in secret key spec (redacted)" else err)
   | _ =>
     if redact then .error "expected '<keyId>:<b64url>' or '<b64url>' (secret key redacted)"
     else .error s!"expected '<keyId>:<b64url>' or '<b64url>', got '{spec}'"
@@ -54,14 +49,12 @@ private def splitKeySpec (spec : String) (redact : Bool := false) :
 /-- Parse a public key spec (`"<keyId>:<b64url>"` or `"<b64url>"`). -/
 def parsePublicKeySpec (spec : String) : Except String (Option UInt32 × PublicKey) := do
   let (kid, b64) ← splitKeySpec spec (redact := false)
-  let pk ← decodePublicKeyB64 b64
-  pure (kid, pk)
+  return (kid, ← decodePublicKeyB64 b64)
 
 /-- Parse a secret key spec (`"<keyId>:<b64url>"` or `"<b64url>"`). -/
 def parseSecretKeySpec (spec : String) : Except String (Option UInt32 × KeyPair) := do
   let (kid, b64) ← splitKeySpec spec (redact := true)
-  let kp ← decodeSecretKeyB64 b64
-  pure (kid, kp)
+  return (kid, ← decodeSecretKeyB64 b64)
 
 /-- Format a `(Option UInt32, PublicKey)` pair as `"<keyId>:<b64url>"` or `"<b64url>"`. -/
 def formatPublicKeySpec (kid : Option UInt32) (pk : PublicKey) : String :=
@@ -87,17 +80,15 @@ def ofPublicKeyRingResp (resp : PublicKeyRingResp) : Except String BiscuitPublic
   let parseEntry (e : PublicKeyEntry) : Except String (Option UInt32 × PublicKey) := do
     let kid ← match e.keyId with
       | none => pure none
-      | some n =>
-        match natToUInt32? n with
+      | some n => match natToUInt32? n with
         | some id => pure (some id)
         | none => throw s!"keyId out of UInt32 range: {n}"
-    let pk ← decodePublicKeyB64 e.publicKeyB64
-    pure (kid, pk)
+    return (kid, ← decodePublicKeyB64 e.publicKeyB64)
   let (actKid, actPk) ← parseEntry resp.active
   let retired ← resp.retired.mapM parseEntry
-  match BiscuitPublicKeyRing.ofEntries? actKid actPk retired with
-  | some kr => pure kr
-  | none => throw "duplicate rootKeyId in key ring"
+  let some kr := GenericKeyRing.ofEntries? actKid actPk retired
+    | throw "duplicate rootKeyId in key ring"
+  return kr
 
 /-- Default Biscuit configuration for BiscuitDocs: tags every minted authority block with
 `app("docshare");` and requires `app("docshare")` in the authorizer. -/
@@ -114,17 +105,14 @@ private def formatBiscuitErr {E : Type} [Repr E] (err : BiscuitError E) : String
 /-- Attenuate a token offline with arbitrary Datalog check code using only `pkRing`. -/
 def attenuateDatalog (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
     (blockCode : String) (params : Params := {})
-    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) := do
-  match ← attenuateBiscuit BiscuitExtern.suite pkRing cfg tok blockCode params with
-  | .ok tok' => pure (.ok tok')
-  | .error err => pure (.error (formatBiscuitErr err))
+    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) :=
+  (·.mapError formatBiscuitErr) <$>
+    attenuateBiscuit BiscuitExtern.suite pkRing cfg tok blockCode params
 
 /-- Offline read-only attenuation: permits only safe read methods (`GET`, `HEAD`, `OPTIONS`). -/
 def attenuateReadOnly (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
-    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) := do
-  match ← PolyFunServer.Biscuit.attenuateReadOnly pkRing tok cfg with
-  | .ok tok' => pure (.ok tok')
-  | .error err => pure (.error (formatBiscuitErr err))
+    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) :=
+  (·.mapError formatBiscuitErr) <$> PolyFunServer.Biscuit.attenuateReadOnly pkRing tok cfg
 
 /-- Offline single-document attenuation: permits only `/docs/:id` for the specified `docId`. -/
 def attenuateDocId (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (docId : Nat)
@@ -135,17 +123,14 @@ def attenuateDocId (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (docId :
 
 /-- Offline time-bounded attenuation: rejects requests once `current_time > deadlineSec`. -/
 def attenuateExpiresAt (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (deadlineSec : Nat)
-    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) := do
-  match ← PolyFunServer.Biscuit.attenuateExpiresAt pkRing tok deadlineSec cfg with
-  | .ok tok' => pure (.ok tok')
-  | .error err => pure (.error (formatBiscuitErr err))
+    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) :=
+  (·.mapError formatBiscuitErr) <$>
+    PolyFunServer.Biscuit.attenuateExpiresAt pkRing tok deadlineSec cfg
 
 /-- Seal an unsealed `BiscuitToken` offline so no further attenuation blocks can be appended. -/
 def sealBiscuitToken (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
-    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) := do
-  match ← sealBiscuit BiscuitExtern.suite pkRing cfg tok with
-  | .ok sealed => pure (.ok sealed)
-  | .error err => pure (.error (formatBiscuitErr err))
+    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) :=
+  (·.mapError formatBiscuitErr) <$> sealBiscuit BiscuitExtern.suite pkRing cfg tok
 
 /-- Summary returned by offline `inspectBiscuitToken`. -/
 structure TokenInspection where

@@ -38,17 +38,27 @@ theorem ApiSpec.flattenPolicies_length {S_in S_out P : Type} :
   | .alt l r, ps => by
     simp [ApiSpec.flattenPolicies, ApiSpec.endpoints,
       flattenPolicies_length l ps.left, flattenPolicies_length r ps.right]
-  | .prefixPath _ inner, ps => by
+  | .prefixPath _ inner, ps | .focusOptic _ _ _ inner, ps | .focus _ _ inner, ps => by
     simp [ApiSpec.flattenPolicies, ApiSpec.endpoints, flattenPolicies_length inner ps]
-  | .focusOptic _ _ _ inner, ps => by
-    simp [ApiSpec.flattenPolicies, ApiSpec.endpoints, flattenPolicies_length inner ps]
-  | .focus _ _ inner, ps => by
-    simp [ApiSpec.flattenPolicies, ApiSpec.endpoints, flattenPolicies_length inner ps]
+
+/-- Build a constant `api.PolicyTable P` assigning `val` to every endpoint in `api`. -/
+def ApiSpec.constPolicies {S_in S_out P : Type} :
+    (api : ApiSpec S_in S_out) → P → api.PolicyTable P
+  | .empty, _ => PUnit.unit
+  | .ep _, val => val
+  | .alt l r, val => ⟨l.constPolicies val, r.constPolicies val⟩
+  | .prefixPath _ inner, val | .focusOptic _ _ _ inner, val | .focus _ _ inner, val =>
+    inner.constPolicies val
 
 /-- Named per-endpoint policy record mirroring an `ApiGroup` structure. -/
 abbrev ApiGroup.Policies {G : Type 1} {S_in S_out : Type}
     [inst : ApiGroup.{0} G S_in S_out] (P : Type) (g : G) : Type :=
   inst.Record g fun _ _ ↦ P
+
+/-- Build a constant `ApiGroup.Policies P g` assigning `val` to every endpoint in `g`. -/
+def ApiGroup.Policies.const {G : Type 1} {S_in S_out P : Type}
+    [inst : ApiGroup.{0} G S_in S_out] {g : G} (val : P) : ApiGroup.Policies P g :=
+  inst.ofAlt ((HasApiSpec.toApiSpec g).constPolicies val)
 
 /-- Trie-backed matcher mapping `(method, path)` pairs to typed endpoint policies `P`. -/
 structure PolicyMatcher (P : Type) : Type where

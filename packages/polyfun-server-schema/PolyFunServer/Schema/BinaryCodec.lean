@@ -193,10 +193,6 @@ def Scalar.decodeBinaryBytesWith (lim : Option BinaryLimits) :
 /-- Unbounded scalar binary decoder. -/
 abbrev Scalar.decodeBinaryBytes := Scalar.decodeBinaryBytesWith none
 
-/-- Bounded scalar binary decoder. -/
-abbrev Scalar.decodeBinaryBytesBounded (limits : BinaryLimits) :=
-  Scalar.decodeBinaryBytesWith (some limits)
-
 private theorem decodeRawBytes_none_encode (cap : BinaryLimits → Nat) (tag msg : String)
     (bs : ByteArray) (rest : List UInt8) :
     decodeRawBytes none cap tag msg (encodeVarNat bs.size ++ bs.data.toList ++ rest) =
@@ -388,6 +384,25 @@ private theorem len_le_encodeList_of_mem {α : Type} (f : α → List UInt8)
     exact (List.mem_cons.mp hm).elim (fun h ↦ h ▸ Nat.le_add_right _ _)
       (fun h ↦ Nat.le_trans (ih h) (Nat.le_add_left _ _))
 
+private theorem decodeJsonValBinaryObj_encode (fields : List (String × JsonValRaw))
+    (fuel budget : Nat) (rest : List UInt8)
+    (ih : ∀ p ∈ fields, ∀ b suf,
+      decodeJsonValBinaryWith none fuel b (encodeJsonValBinaryBytes p.2 ++ suf) =
+        .ok (p.2, b, suf)) :
+    decodeJsonValBinaryWith none (fuel + 1) budget
+        (encodeJsonValBinaryBytes (.obj fields) ++ rest) = .ok (.obj fields, budget, rest) := by
+  have hent : ∀ p ∈ fields, ∀ b suf,
+      decodeEntryWith none (decodeJsonValBinaryWith none fuel) b
+        ((Scalar.encodeBinaryBytes .string p.1 ++ encodeJsonValBinaryBytes p.2) ++ suf) =
+        .ok (p, b, suf) := fun p hp b suf ↦ by
+    simp [decodeEntryWith, List.append_assoc,
+      Scalar.decodeBinaryBytes_encodeBinaryBytes .string p.1, ih p hp b suf,
+      bind, Except.bind, pure, Except.pure]
+  simp only [encodeJsonValBinaryBytes, encodeJsonValEntries_eq, List.cons_append,
+    List.append_assoc, decodeJsonValBinaryWith, chargeNode, decodeVarNatOpt_none,
+    decodeVarNat_encodeVarNat, checkLimit, bind, Except.bind, pure, Except.pure]
+  rw [decodeListBudget_encode _ _ fields budget rest hent]
+
 private theorem decodeJsonValBinaryWith_none_encode :
     ∀ (v : JsonValRaw) (fuel budget : Nat) (rest : List UInt8),
       (encodeJsonValBinaryBytes v).length ≤ fuel →
@@ -403,8 +418,7 @@ private theorem decodeJsonValBinaryWith_none_encode :
       bind, Except.bind, pure, Except.pure]
   | .str _, _ + 1, _, _, _ => by
     simp [encodeJsonValBinaryBytes, decodeJsonValBinaryWith, chargeNode,
-      Scalar.decodeBinaryBytes_encodeBinaryBytes .string,
-      bind, Except.bind, pure, Except.pure]
+      Scalar.decodeBinaryBytes_encodeBinaryBytes .string, bind, Except.bind, pure, Except.pure]
   | .arr items, fuel + 1, budget, rest, h => by
     have hitem : ∀ x ∈ items, ∀ b suf,
         decodeJsonValBinaryWith none fuel b (encodeJsonValBinaryBytes x ++ suf) =
@@ -417,26 +431,15 @@ private theorem decodeJsonValBinaryWith_none_encode :
       decodeJsonValBinaryWith, chargeNode, decodeVarNatOpt_none, decodeVarNat_encodeVarNat,
       checkLimit, bind, Except.bind, pure, Except.pure]
     rw [decodeListBudget_encode _ _ items budget rest hitem]
-  | .obj fields, fuel + 1, budget, rest, h => by
-    have hent : ∀ p ∈ fields, ∀ b suf,
-        decodeEntryWith none (decodeJsonValBinaryWith none fuel) b
-          ((Scalar.encodeBinaryBytes .string p.1 ++ encodeJsonValBinaryBytes p.2) ++ suf) =
-          .ok (p, b, suf) := fun p hp b suf ↦ by
-      have hlen : (encodeJsonValBinaryBytes p.2).length ≤ fuel := by
+  | .obj fields, fuel + 1, budget, rest, h =>
+    decodeJsonValBinaryObj_encode fields fuel budget rest fun p hp b suf ↦
+      decodeJsonValBinaryWith_none_encode p.2 fuel b suf (by
         have h1 := len_le_encodeList_of_mem
           (fun q : String × JsonValRaw ↦
             Scalar.encodeBinaryBytes .string q.1 ++ encodeJsonValBinaryBytes q.2) hp
         rw [← encodeJsonValEntries_eq] at h1
         simp only [List.length_append] at h1
-        simp only [encodeJsonValBinaryBytes, List.length_cons, List.length_append] at h; omega
-      simp [decodeEntryWith, List.append_assoc,
-        Scalar.decodeBinaryBytes_encodeBinaryBytes .string p.1,
-        decodeJsonValBinaryWith_none_encode p.2 fuel b suf hlen,
-        bind, Except.bind, pure, Except.pure]
-    simp only [encodeJsonValBinaryBytes, encodeJsonValEntries_eq, List.cons_append,
-      List.append_assoc, decodeJsonValBinaryWith, chargeNode, decodeVarNatOpt_none,
-      decodeVarNat_encodeVarNat, checkLimit, bind, Except.bind, pure, Except.pure]
-    rw [decodeListBudget_encode _ _ fields budget rest hent]
+        simp only [encodeJsonValBinaryBytes, List.length_cons, List.length_append] at h; omega)
 termination_by v _ _ _ _ => sizeOf v
 decreasing_by
   · have := List.sizeOf_lt_of_mem hx; simp_wf; omega

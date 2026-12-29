@@ -22,7 +22,7 @@ inductive Role where
   | member
   /-- Workspace administrator. -/
   | admin
-  deriving DecidableEq, Repr, Inhabited, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Inhabited, Wire
 
 /-- Server session states encoded inside authority block 0 of every Biscuit token. -/
 inductive DocSessionState where
@@ -32,7 +32,7 @@ inductive DocSessionState where
   | active (userId : String) (role : Role)
   /-- Terminated session (no further endpoints are reachable). -/
   | closed
-  deriving DecidableEq, Repr, Inhabited, HasSchema, LawfulHasSchema, StateGuards
+  deriving DecidableEq, Repr, Inhabited, Wire, StateGuards
 
 /-! ## Input bounds and validation helpers -/
 
@@ -78,7 +78,7 @@ inductive DocError where
   | notFound
   /-- Optimistic concurrency mismatch during document update. -/
   | versionConflict (currentVersion : Nat)
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 instance : ErrorStatus DocError where
   toStatus
@@ -96,7 +96,7 @@ structure PublicKeyEntry where
   keyId : Option Nat
   /-- Base64url-encoded 32-byte Ed25519 public key. -/
   publicKeyB64 : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Response body for `GET /auth/public-keys` containing the active and retired public keys. -/
 structure PublicKeyRingResp where
@@ -104,7 +104,7 @@ structure PublicKeyRingResp where
   active : PublicKeyEntry
   /-- Retired public keys still accepted during verification. -/
   retired : List PublicKeyEntry
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Request body for `POST /auth/register`. Accounts always receive `.member` role. -/
 structure RegisterReq where
@@ -112,7 +112,7 @@ structure RegisterReq where
   username : String
   /-- Account password. -/
   password : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Response body for `POST /auth/register`. -/
 structure RegisterResp where
@@ -120,7 +120,7 @@ structure RegisterResp where
   userId : String
   /-- Assigned role. -/
   role : Role
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Request body for `POST /auth/login`. -/
 structure LoginReq where
@@ -128,7 +128,7 @@ structure LoginReq where
   username : String
   /-- Account password. -/
   password : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Response body for `POST /auth/login`. -/
 structure LoginResp where
@@ -136,7 +136,7 @@ structure LoginResp where
   userId : String
   /-- Authenticated role. -/
   role : Role
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Response body for `POST /auth/delegate` (`.spawn` minting a revocable child token). -/
 structure DelegateResp where
@@ -144,7 +144,7 @@ structure DelegateResp where
   userId : String
   /-- Role carried by the delegated child token. -/
   role : Role
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Summary metadata returned by `GET /docs`. -/
 structure DocSummary where
@@ -156,7 +156,7 @@ structure DocSummary where
   title : String
   /-- Optimistic concurrency version number. -/
   version : Nat
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Full workspace document record. -/
 structure DocRecord where
@@ -170,7 +170,7 @@ structure DocRecord where
   body : String
   /-- Optimistic concurrency version number (starts at `1`). -/
   version : Nat
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Request body for `POST /docs`. -/
 structure CreateDocReq where
@@ -178,7 +178,7 @@ structure CreateDocReq where
   title : String
   /-- Initial document text body. -/
   body : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Request body for `PUT /docs/:id`. -/
 structure UpdateDocReq where
@@ -188,7 +188,7 @@ structure UpdateDocReq where
   body : String
   /-- Expected current version for optimistic concurrency control. -/
   expectedVersion : Nat
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-! ## Ownership-refined dependent response subtypes -/
 
