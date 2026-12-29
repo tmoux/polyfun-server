@@ -504,10 +504,47 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
     checkEq "testClient security header"
       (lookupHeader r.headers "x-content-type-options") (some "nosniff")
   | .error e => throw (IO.userError s!"testClient static route error: {e}")
-  match ← ExceptT.run (tc.apiClient testApi).left with
-  | .ok (.ok body) => checkEq "testClient typed apiClient" body.text "alive"
-  | other => throw (IO.userError s!"testClient typed error: {repr other}")
+  match ← (tc.apiStatelessClient testApi).left with
+  | .ok body => checkEq "testClient typed apiStatelessClient" body.text "alive"
+  | .error e => throw (IO.userError s!"testClient typed error: {repr e}")
+  checkEq "parseHostAddr localhost" (ClientConfig.parseHostAddr "localhost").isOk true
+  checkEq "parseHostAddr IPv4" (ClientConfig.parseHostAddr "127.0.0.1").isOk true
+  checkEq "parseHostAddr IPv6" (ClientConfig.parseHostAddr "::1").isOk true
+  checkEq "parseHostAddr bracketed IPv6" (ClientConfig.parseHostAddr "[::1]").isOk true
+  checkEq "parseHostAddr rejects bracketed IPv4"
+    (ClientConfig.parseHostAddr "[127.0.0.1]").isOk false
+  checkEq "parseHostAddr bad" (ClientConfig.parseHostAddr "not-an-ip").isOk false
+  checkEq "parseRetryAfterSeconds? valid" (parseRetryAfterSeconds? " 12 ") (some 12)
+  checkEq "parseRetryAfterSeconds? non-digit" (parseRetryAfterSeconds? "12s") none
+  checkEq "parseRetryAfterSeconds? empty" (parseRetryAfterSeconds? "") none
+  checkEq "parseRetryAfterSeconds? underscore" (parseRetryAfterSeconds? "1_0") none
+  checkEq "parseRetryAfterSeconds? http-date"
+    (parseRetryAfterSeconds? "Wed, 21 Oct 2015 07:28:00 GMT") none
+  let stub429 (hdrs : List (String × String)) : HttpClient :=
+    HttpClient.ofHandler ⟨fun _ ↦ pure ⟨.tooManyRequests, hdrs, .empty⟩⟩
+  let h429Date := (stub429 [("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")]).toTypedWireHandler
+    (AuthErr := PEmpty)
+  let req0 : HttpRequest HttpBody := ⟨.get, [], [], [], .empty, none⟩
+  match ← (h429Date req0).run with
+  | .error (.rateLimited (some v)) =>
+    checkEq "toTypedWireHandler keeps HTTP-date" v "Wed, 21 Oct 2015 07:28:00 GMT"
+  | other => throw (IO.userError s!"expected rateLimited HTTP-date, got {repr other}")
+  let h429None := (stub429 []).toTypedWireHandler (AuthErr := PEmpty)
+  match ← (h429None req0).run with
+  | .error (.rateLimited none) => pure ()
+  | other => throw (IO.userError s!"expected rateLimited none, got {repr other}")
+  let hErr := ({ send := fun _ ↦ pure (.error (.ioError "down")) } : HttpClient).toTypedWireHandler
+    (AuthErr := PEmpty)
+  match ← (hErr req0).run with
+  | .error (.transport (.ioError msg)) => checkEq "toTypedWireHandler transport" msg "down"
+  | other => throw (IO.userError s!"expected transport error, got {repr other}")
   let pingApi : ApiSpec PUnit PUnit := .ep ("ping" :> Get PlainText)
+  let pingVerified : VerifiedApi PUnit PUnit := { api := pingApi }
+  let pingApp := (HttpApp.ofApi pingApi (return ⟨"pong"⟩)).withMaxBodySize 16
+  let pingCli ← pingVerified.testClient pingApp
+  match ← pingCli with
+  | .ok body => checkEq "VerifiedApi.testClient pong" body.text "pong"
+  | .error e => throw (IO.userError s!"VerifiedApi.testClient error: {repr e}")
   let openApiSvc : VerifiedService := { init := PUnit.unit, publicApi := pingApi }
   let openApiApp := (HttpApp.ofApi testApi testHandlers)
     |>.withOpenApi "test" "1.0" pingApi ["openapi.json"]
@@ -527,29 +564,38 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
     | .error e => throw (IO.userError s!"OpenAPI {path} error: {e}")
 
 private def verifyTypedClientRoutes (clientCfg : ClientConfig) : IO Unit := do
-  let client := apiClient testApi clientCfg
-  checkEq "GET /" (← client.left.run) (.ok (.ok ⟨"alive"⟩))
-  match ← (client.right.left 1 (some "hello world") true (some "trace-7")).run with
-  | .ok (.ok ⟨hdrVal, body⟩) =>
+  let client := (HttpClient.ofConfig clientCfg).apiStatelessClient testApi
+  match ← client.left with
+  | .ok body => checkEq "GET /" body.text "alive"
+  | .error e => throw (IO.userError s!"[GET /] unexpected error: {repr e}")
+  match ← client.right.left 1 (some "hello world") true (some "trace-7") with
+  | .ok ⟨hdrVal, body⟩ =>
     checkEq "GET /notes/1 header" hdrVal "trace-7"
     checkEq "GET /notes/1 body" body (.ok ⟨1, "note-hello world:full"⟩)
-  | other => throw (IO.userError s!"[GET /notes/1] unexpected result: {repr other}")
-  match ← (client.right.left 99 none false none).run with
-  | .ok (.ok ⟨hdrVal, body⟩) =>
+  | .error e => throw (IO.userError s!"[GET /notes/1] unexpected error: {repr e}")
+  match ← client.right.left 99 none false none with
+  | .ok ⟨hdrVal, body⟩ =>
     checkEq "GET /notes/99 header" hdrVal "missing"
     checkEq "GET /notes/99 body" body (.error .notFound)
-  | other => throw (IO.userError s!"[GET /notes/99] unexpected result: {repr other}")
-  checkEq "POST /notes" (← (client.right.right.left ⟨5, "created!"⟩).run)
-    (.ok (.ok ⟨105, "created!"⟩))
-  checkEq "POST /raw" (← (client.right.right.right.left (ByteArray.mk #[1, 2, 3, 4, 5])).run)
-    (.ok (.ok ⟨"bytes:5"⟩))
-  checkEq "POST /raw empty" (← (client.right.right.right.left ByteArray.empty).run)
-    (.ok (.ok ⟨"bytes:0"⟩))
-  checkEq "GET /echo percent-encoded"
-    (← (client.right.right.right.right.left "hello world/v1").run) (.ok (.ok ⟨"hello world/v1"⟩))
-  checkEq "GET /echo empty PlainText"
-    (← (client.right.right.right.right.left "empty").run) (.ok (.ok ⟨""⟩))
-  checkEq "DELETE /notes/1" (← (client.right.right.right.right.right 1).run) (.ok (.ok ()))
+  | .error e => throw (IO.userError s!"[GET /notes/99] unexpected error: {repr e}")
+  match ← client.right.right.left ⟨5, "created!"⟩ with
+  | .ok n => checkEq "POST /notes" n ⟨105, "created!"⟩
+  | .error e => throw (IO.userError s!"[POST /notes] unexpected error: {repr e}")
+  match ← client.right.right.right.left (ByteArray.mk #[1, 2, 3, 4, 5]) with
+  | .ok t => checkEq "POST /raw" t.text "bytes:5"
+  | .error e => throw (IO.userError s!"[POST /raw] unexpected error: {repr e}")
+  match ← client.right.right.right.left ByteArray.empty with
+  | .ok t => checkEq "POST /raw empty" t.text "bytes:0"
+  | .error e => throw (IO.userError s!"[POST /raw empty] unexpected error: {repr e}")
+  match ← client.right.right.right.right.left "hello world/v1" with
+  | .ok t => checkEq "GET /echo percent-encoded" t.text "hello world/v1"
+  | .error e => throw (IO.userError s!"[GET /echo] unexpected error: {repr e}")
+  match ← client.right.right.right.right.left "empty" with
+  | .ok t => checkEq "GET /echo empty PlainText" t.text ""
+  | .error e => throw (IO.userError s!"[GET /echo empty] unexpected error: {repr e}")
+  match ← client.right.right.right.right.right 1 with
+  | .ok () => pure ()
+  | .error e => throw (IO.userError s!"[DELETE /notes/1] unexpected error: {repr e}")
 
 private def verifyRawWireCases (clientCfg : ClientConfig)
     (handlerErrors : IO.Ref Nat) : IO Unit := do
@@ -607,16 +653,16 @@ private def verifyTransportLimitsAndPool (localPort : UInt16) (clientCfg : Clien
   | other => throw (IO.userError s!"expected invalidRequest for duplicate Host, got {repr other}")
   if (← remoteSeen.get).isNone then
     throw (IO.userError "expected RemoteAddr to be populated by Std.Http.Server")
-  HttpPool.withPool { client := clientCfg, maxIdle := 4 } fun pool ↦ do
-    let poolCli := pool.apiClient testApi
+  HttpClient.withLoopbackPool localPort fun poolHttp ↦ do
+    let poolCli := poolHttp.apiStatelessClient testApi
     for _ in [0:5] do
-      match ← ExceptT.run poolCli.left with
-      | .ok (.ok body) => checkEq "pool keep-alive body" body.text "alive"
-      | other => throw (IO.userError s!"expected alive from pool, got {repr other}")
-    match ← pool.send ⟨.get, ["close-me"], [], [], .empty, none⟩ with
+      match ← poolCli.left with
+      | .ok body => checkEq "pool keep-alive body" body.text "alive"
+      | .error e => throw (IO.userError s!"expected alive from pool, got {repr e}")
+    match ← poolHttp.send ⟨.get, ["close-me"], [], [], .empty, none⟩ with
     | .ok r => checkEq "pool Connection: close status" r.status.toCode 200
     | .error e => throw (IO.userError s!"pool close-me error: {e}")
-    match ← pool.send ⟨.get, [], [], [], .empty, none⟩ with
+    match ← poolHttp.send ⟨.get, [], [], [], .empty, none⟩ with
     | .ok r => checkEq "pool post-close status" r.status.toCode 200
     | .error e => throw (IO.userError s!"pool post-close error: {e}")
   for (label, path, gate, cfg) in

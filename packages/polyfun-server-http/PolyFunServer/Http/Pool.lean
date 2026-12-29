@@ -282,12 +282,6 @@ def wireHandler {t : Type} [Std.Http.Transport t] (pool : TransportPool t) :
     Handler (ExceptT TransportError IO) (HttpWire HttpBody) where
   toFun req := ExceptT.mk (pool.send req)
 
-/-- Derive a curried typed HTTP client for any stateless `ApiSpec PUnit PUnit` backed by `pool`. -/
-def apiClient {t : Type} [Std.Http.Transport t] (pool : TransportPool t)
-    (api : ApiSpec PUnit PUnit) (hff : api.isFocusFree = true := by rfl) :
-    api.ClientT (ExceptT TransportError IO) ClientError :=
-  api.toClient ((httpClient api).apply pool.wireHandler) hff
-
 end TransportPool
 
 namespace HttpPool

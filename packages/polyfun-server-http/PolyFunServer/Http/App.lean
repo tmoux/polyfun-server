@@ -1,24 +1,28 @@
 module
 
 public import PolyFunServer.Api.Group
+public import PolyFunServer.Api.Verify
 public import PolyFunServer.Http.Server
 public import PolyFunServer.Http.Observability
 public import PolyFunServer.Http.Pool
 
 /-!
-# Ergonomic `HttpApp` builder and unified `HttpClient`
+# Ergonomic `HttpApp` builder, `HttpClientError`, and unified clients
 
-Provides a fluent server builder (`HttpApp`) wrapping a `PFunctor.Handler IO (HttpWire HttpBody)`
-with composable pure middleware, observability, static JSON routes, live TCP serving, and a
-zero-socket `testClient`, alongside a unified `HttpClient` facade over TCP, `HttpPool`, or
-in-memory handlers.
+Provides a composable server builder (`HttpApp`) wrapping a
+`PFunctor.Handler IO (HttpWire HttpBody)` with pure middleware, observability, static JSON routes,
+`testClient`, alongside a unified `HttpClientError`, `HttpClient` (TCP, `HttpPool`, or in-memory),
+and flat single-`Except` stateless clients (`StatelessClient`, `HttpClient.client`,
+`VerifiedApi.client`, `VerifiedApi.loopbackClient`, `VerifiedApi.testClient`).
 -/
 
 public section
 
 namespace PolyFunServer.Http
 
-open PFunctor PolyFunServer.Core PolyFunServer.Api
+universe v
+
+open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
 
 /-- Declarative bundle of runtime observability guards applied by `HttpApp.withObservability`. -/
 structure ObservabilityConfig where
@@ -53,6 +57,11 @@ def ofGroup {G : Type 1} [ApiGroup.{0} G PUnit PUnit] {g : G}
     (srv : ApiGroup.Server IO g) : HttpApp :=
   ofHandler ((httpServer (HasApiSpec.toApiSpec g)).apply (ApiGroup.toPFunctorHandler srv))
 
+/-- Build an `HttpApp` from an explicit stateless route group `g` and its `ApiGroup.Server`. -/
+def ofRoutes {G : Type 1} [ApiGroup.{0} G PUnit PUnit] (g : G)
+    (srv : ApiGroup.Server IO g) : HttpApp :=
+  ofGroup (g := g) srv
+
 /-- Wrap `app` with a pure `Middleware (HttpWire HttpBody) (HttpWire HttpBody)`. -/
 def use (mw : Middleware (HttpWire HttpBody) (HttpWire HttpBody)) (app : HttpApp) : HttpApp where
   build := do return mw.apply (← app.build)
@@ -77,6 +86,10 @@ def withCors (app : HttpApp) (cfg : CorsConfig) : HttpApp :=
 /-- Rewrite `req.remoteAddr` using trusted-proxy `X-Forwarded-For` validation. -/
 def withTrustedProxies (app : HttpApp) (cfg : TrustedProxyConfig) : HttpApp :=
   app.use (trustedProxyMiddleware cfg)
+
+/-- Reject buffered requests whose encoded body exceeds `maxBytes` with `413`. -/
+def withMaxBodySize (app : HttpApp) (maxBytes : Nat) : HttpApp :=
+  app.use (maxBodySizeMiddleware maxBytes)
 
 /-- Attach pluggable response compression (`compressionMiddleware`). -/
 def withCompression (app : HttpApp) (compressor : ResponseCompressor) : HttpApp :=
@@ -140,6 +153,67 @@ def withServer {α : Type} (app : HttpApp) (config : ServerConfig := ServerConfi
 
 end HttpApp
 
+/-- Unified typed HTTP client error parameterized by an optional authentication error type. -/
+inductive HttpClientError (AuthErr : Type := PEmpty) : Type where
+  /-- Low-level TCP or HTTP/1.1 transport failure. -/
+  | transport (err : TransportError)
+  /-- Protocol-level authentication or routing rejection. -/
+  | auth (err : AuthErr)
+  /-- Server returned `429 Too Many Requests` with optional raw `Retry-After` header value. -/
+  | rateLimited (retryAfter : Option String)
+  /-- Response payload failed typed decoding (or unexpected HTTP status). -/
+  | decode (status : Std.Http.Status) (err : DecodeError)
+  deriving Repr
+
+/-- Error type returned by flat stateless HTTP client calls. -/
+abbrev StatelessClientError : Type := HttpClientError PEmpty
+
+instance : Repr StatelessClientError where
+  reprPrec
+    | .transport err, p => Repr.addAppParen f!"HttpClientError.transport {reprArg err}" p
+    | .auth e, _ => e.elim
+    | .rateLimited s, p => Repr.addAppParen f!"HttpClientError.rateLimited {reprArg s}" p
+    | .decode st err, p =>
+      Repr.addAppParen f!"HttpClientError.decode {reprArg st} {reprArg err}" p
+
+/-- Parse an integer RFC 9110 `Retry-After` delay-seconds value when strictly numeric. -/
+def parseRetryAfterSeconds? (raw : String) : Option Nat :=
+  (parseStrictNat raw.trimAscii.toString).toOption
+
+/-- Derive a flat public client for a stateless endpoint. -/
+def _root_.PolyFunServer.Api.Endpoint.toFlatPublicClient {err : Type} {m : Type → Type v}
+    [Monad m] (ep : Endpoint PUnit PUnit) (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler (ExceptT err m) (HttpWire HttpBody)) (pfx : List String := []) :
+    ep.HandlerT (fun β ↦ m (Except err β)) :=
+  let call (s : PUnit) := Endpoint.mkParam (m := fun β ↦ m (Except err β)) fun p ↦ ExceptT.run do
+    let resp ← wire (ep.encodeRequestWithPrefix pfx p)
+    ExceptT.mk (pure ((ep.decodeResponse s p resp).mapError (onDecode resp.status)))
+  match hcp : ep.ctxPass with
+  | .elide heq => by
+    simpa [Endpoint.HandlerT, Endpoint.HandlerT.aux, hcp] using call (heq ▸ PUnit.unit)
+  | .pass => by
+    simpa [Endpoint.HandlerT, Endpoint.HandlerT.aux, hcp] using call
+
+/-- Derive a flat public client tree over a focus-free `ApiSpec PUnit PUnit`. -/
+def _root_.PolyFunServer.Api.ApiSpec.toFlatPublicClientAux {err : Type} {m : Type → Type v}
+    [Monad m] (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler (ExceptT err m) (HttpWire HttpBody)) :
+    (api : ApiSpec PUnit PUnit) → (pfx : List String) →
+    (hff : api.isFocusFree = true := by rfl) → api.ServerT (fun β ↦ m (Except err β))
+  | .empty, _, _ => PUnit.unit
+  | .ep e, pfx, _ => e.toFlatPublicClient onDecode wire pfx
+  | .alt l r, pfx, hff => by
+    simp only [ApiSpec.isFocusFree, Bool.and_eq_true] at hff
+    exact ⟨l.toFlatPublicClientAux onDecode wire pfx hff.1,
+           r.toFlatPublicClientAux onDecode wire pfx hff.2⟩
+  | .prefixPath segs inner, pfx, hff =>
+    inner.toFlatPublicClientAux onDecode wire (pfx ++ segs) hff
+  | .focusOptic _ _ _ _, _, hff | .focus _ _ _, _, hff => by simp [ApiSpec.isFocusFree] at hff
+
+/-- Flat single-`Except` named record client for a stateless `ApiGroup`. -/
+abbrev StatelessClient {G : Type 1} [inst : ApiGroup.{0} G PUnit PUnit] (g : G) : Type :=
+  inst.Record g fun _ ep ↦ ep.HandlerT (fun β ↦ IO (Except StatelessClientError β))
+
 /-- Unified HTTP client facade over one-shot TCP, pooled keep-alive, or in-memory handlers. -/
 structure HttpClient where
   /-- Send a single wire-level HTTP request. -/
@@ -151,9 +225,18 @@ namespace HttpClient
 def ofConfig (config : ClientConfig) : HttpClient where
   send := sendHttpRequest config
 
+/-- Construct an `HttpClient` targeting `127.0.0.1:port`. -/
+def loopback (port : UInt16) (maxResponseBytes : Nat := 8 * 1024 * 1024) : HttpClient :=
+  ofConfig (ClientConfig.loopback port maxResponseBytes)
+
 /-- Construct an `HttpClient` backed by an existing keep-alive `HttpPool`. -/
 def ofPool (pool : HttpPool) : HttpClient where
   send := pool.send
+
+/-- Bracket an `IO` action with a pooled loopback `HttpClient`. -/
+def withLoopbackPool {α : Type} (port : UInt16) (f : HttpClient → IO α)
+    (maxIdle : Nat := 8) : IO α :=
+  HttpPool.withPool { client := ClientConfig.loopback port, maxIdle } (f ∘ ofPool)
 
 /-- Construct a zero-socket in-memory `HttpClient` dispatching directly to `handler`. -/
 def ofHandler (handler : Handler IO (HttpWire HttpBody)) : HttpClient where
@@ -172,22 +255,52 @@ def wireHandler (c : HttpClient) :
     Handler (ExceptT TransportError IO) (HttpWire HttpBody) where
   toFun req := ExceptT.mk (c.send req)
 
-/-- Derive a curried typed client for any stateless `ApiSpec PUnit PUnit`. -/
-def apiClient (c : HttpClient) (api : ApiSpec PUnit PUnit)
-    (hff : api.isFocusFree = true := by rfl) :
-    api.ClientT (ExceptT TransportError IO) ClientError :=
-  api.toClient ((httpClient api).apply c.wireHandler) hff
+/-- Lift `c` to a wire handler surfacing transport failures and `429 Retry-After` header values. -/
+@[expose, simps]
+def toTypedWireHandler {AuthErr : Type} (c : HttpClient) :
+    Handler (ExceptT (HttpClientError AuthErr) IO) (HttpWire HttpBody) where
+  toFun req := ExceptT.mk do
+    match ← c.send req with
+    | .error err => pure (.error (.transport err))
+    | .ok resp =>
+      if resp.status.toCode == 429 then
+        pure (.error (.rateLimited (lookupHeader resp.headers "retry-after")))
+      else pure (.ok resp)
 
-/-- Derive a named record client for any stateless `ApiGroup`. -/
-def groupClient {G : Type 1} [ApiGroup.{0} G PUnit PUnit] (c : HttpClient) (g : G)
-    (hff : (HasApiSpec.toApiSpec g).isFocusFree = true := by rfl) :
-    ApiGroup.Client (ExceptT TransportError IO) ClientError g :=
-  ApiGroup.toClient g ((httpClient (HasApiSpec.toApiSpec g)).apply c.wireHandler) hff
+/-- Derive a flat single-`Except` typed client for a stateless `ApiSpec PUnit PUnit`. -/
+def apiStatelessClient (c : HttpClient) (api : ApiSpec PUnit PUnit)
+    (hff : api.isFocusFree = true := by rfl) :
+    api.ServerT (fun β ↦ IO (Except StatelessClientError β)) :=
+  api.toFlatPublicClientAux HttpClientError.decode c.toTypedWireHandler [] hff
+
+/-- Derive a flat single-`Except` named record client for a stateless `ApiGroup`. -/
+def client {G : Type 1} [inst : ApiGroup.{0} G PUnit PUnit] (c : HttpClient) (g : G)
+    (hff : (HasApiSpec.toApiSpec g).isFocusFree = true := by rfl) : StatelessClient g :=
+  inst.ofAlt ((HasApiSpec.toApiSpec g).toFlatPublicClientAux
+    HttpClientError.decode c.toTypedWireHandler [] hff)
 
 end HttpClient
 
 /-- Construct a zero-socket in-memory `HttpClient` directly from an `HttpApp`. -/
 def testClient (app : HttpApp) : IO HttpClient :=
   HttpClient.ofApp app
+
+/-- Derive a flat stateless client over `http` for a `VerifiedApi PUnit PUnit`. -/
+def _root_.PolyFunServer.Api.VerifiedApi.client (v : VerifiedApi PUnit PUnit)
+    (http : HttpClient) (hff : v.api.isFocusFree = true := by decide) :
+    v.api.ServerT (fun β ↦ IO (Except StatelessClientError β)) :=
+  http.apiStatelessClient v.api hff
+
+/-- Derive a flat stateless loopback client targeting `127.0.0.1:port`. -/
+def _root_.PolyFunServer.Api.VerifiedApi.loopbackClient (v : VerifiedApi PUnit PUnit)
+    (port : UInt16) (hff : v.api.isFocusFree = true := by decide) :
+    v.api.ServerT (fun β ↦ IO (Except StatelessClientError β)) :=
+  v.client (HttpClient.loopback port) hff
+
+/-- Build `app` and return a zero-socket in-memory flat client for `v`. -/
+def _root_.PolyFunServer.Api.VerifiedApi.testClient (v : VerifiedApi PUnit PUnit)
+    (app : HttpApp) (hff : v.api.isFocusFree = true := by decide) :
+    IO (v.api.ServerT (fun β ↦ IO (Except StatelessClientError β))) := do
+  pure (v.client (← HttpClient.ofApp app) hff)
 
 end PolyFunServer.Http

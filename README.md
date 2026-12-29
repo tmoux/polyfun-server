@@ -107,7 +107,8 @@ polyfun-server-core
 - `packages/polyfun-server-http` (`PolyFunServer.Http`, `PolyFunServer.Http.OpenApi`):
   - Real async HTTP/1.1 TCP server and client built on Lean 4.37's `Std.Http`
     (`startServer`, `serveBlocking`, `withServer`, `sendHttpRequest`,
-    `tcpHttpClient`, `apiClient`, `HttpClient.ofApp`), composable `HttpApp`,
+    `tcpHttpClient`, `apiStatelessClient`, `HttpClient.client`, `HttpClient.ofApp`,
+    `VerifiedApi.{client,loopbackClient,testClient}`), composable `HttpApp`,
     `ServerConfig` and `ClientConfig`, thread-safe keep-alive `HttpPool`
     (`PoolConfig`, `maxInFlight`, `acquireTimeoutMs`, stale-socket retry, idle
     eviction, `HttpPool.withPool`), streaming bodies and SSE (`Http.Stream`),

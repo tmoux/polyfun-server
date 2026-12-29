@@ -1,6 +1,6 @@
 module
 
-public import PolyFun.PFunctor.Handler.Instrumentation
+public import PolyFun.PFunctor.Handler.Instrumentation.Free
 public import Std.Async.Timer
 public import Std.Sync.Mutex
 public import PolyFunServer.Http.Middleware
@@ -227,6 +227,14 @@ theorem withRequestLogTrace_noninterference {m : Type → Type} [Monad m] [Lawfu
   simp [withRequestLogTrace, Handler.withTraceAppend_apply, WriterT.run_bind, WriterT.run_tell,
     WriterT.run_pure]
 
+/-- Erasing the request-log trace from any `FreeM` HTTP program recovers the uninstrumented run. -/
+theorem withRequestLogTrace_freeM_noninterference {m : Type → Type} [Monad m] [LawfulMonad m]
+    {α : Type} (handler : Handler m (HttpWire HttpBody)) (reqId : HttpRequest HttpBody → String)
+    (program : FreeM (HttpWire HttpBody) α) :
+    Prod.fst <$> (FreeM.liftM (withRequestLogTrace handler reqId) program).run =
+      FreeM.liftM handler program :=
+  Handler.fst_map_run_liftM_withTraceAppend handler _ program
+
 /-- `metricsMiddleware` preserves the exact response of any inner handler over `Id`. -/
 theorem metricsMiddleware_noninterference
     (clock : Handler Id MonoClockE) (metrics : Handler Id MetricsE)
@@ -365,6 +373,12 @@ def withServerConcurrencyCap (maxConcurrent : Nat) (retryAfterSecs : Nat := 1)
     else
       try handler req
       finally inFlightRef.atomically (modify fun c ↦ c - 1)⟩
+
+/-- Short alias for `withServerConcurrencyCap`. -/
+abbrev withConcurrencyCap (maxConcurrent : Nat) (retryAfterSecs : Nat := 1)
+    (handler : Handler IO (HttpWire HttpBody)) :
+    IO (Handler IO (HttpWire HttpBody)) :=
+  withServerConcurrencyCap maxConcurrent retryAfterSecs handler
 
 /-- Start a cancellable one-shot libuv timer covering the full `UInt64` millisecond range without
 spawning a dedicated OS sleep thread. Returns an idempotent cancel action. -/

@@ -287,6 +287,49 @@ private def verifyLiveMiddleware : IO Unit := do
         (some "nosniff")
     | .error e => throw (IO.userError s!"live middleware error: {e}")
 
+private def verifyMaxBodyAndStreamingMiddleware : IO Unit := do
+  let calls ← IO.mkRef (0 : Nat)
+  let inner : Handler IO (HttpWire HttpBody) := ⟨fun _ ↦ do
+    calls.modify (· + 1)
+    pure ⟨.ok, [], .empty⟩⟩
+  let guarded := (maxBodySizeMiddleware 4).apply inner
+  let okResp ← guarded ⟨.post, [], [], [], .raw "text/plain" "1234".toUTF8, none⟩
+  checkEq "maxBodySizeMiddleware accepts exact limit" okResp.status.toCode 200
+  checkEq "maxBodySizeMiddleware called inner once" (← calls.get) 1
+  let bigResp ← guarded ⟨.post, [], [], [], .raw "text/plain" "12345".toUTF8, none⟩
+  checkEq "maxBodySizeMiddleware rejects oversize 413" bigResp.status.toCode 413
+  checkEq "maxBodySizeMiddleware short-circuits" (← calls.get) 1
+  let jsonResp ← guarded ⟨.post, [], [], [], .json (.str "abcd"), none⟩
+  checkEq "maxBodySizeMiddleware rejects oversize json" jsonResp.status.toCode 413
+  let zeroGuarded := (maxBodySizeMiddleware 0).apply inner
+  checkEq "maxBodySizeMiddleware limit 0 allows empty"
+    (← zeroGuarded ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
+  checkEq "maxBodySizeMiddleware limit 0 rejects 1 byte"
+    (← zeroGuarded ⟨.post, [], [], [], .raw "text/plain" "x".toUTF8, none⟩).status.toCode 413
+  let capH ← withConcurrencyCap 1 2 inner
+  checkEq "withConcurrencyCap allows single call"
+    (← capH ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
+  let streamEcho : Handler IO (HttpWire BodyStream) := ⟨fun req ↦
+    pure ⟨.ok, [("x-seen-ip", req.remoteAddr.getD "none")], req.body⟩⟩
+  let streamMw :=
+    (securityHeadersMiddleware (Body := BodyStream) {}).andThen
+      ((trustedProxyMiddleware (Body := BodyStream) { trustedProxies := ["10.0.0.1"] }).andThen
+        (corsMiddleware (Body := BodyStream) { allowedOrigins := ["https://app.example"] }))
+  let streamH := streamMw.apply streamEcho
+  let sReq : HttpRequest BodyStream :=
+    ⟨.get, [], [], [("origin", "https://app.example"), ("x-forwarded-for", "203.0.113.7")],
+      BodyStream.empty, some "10.0.0.1:8080"⟩
+  let sResp ← streamH sReq
+  checkEq "stream security header"
+    (lookupHeader sResp.headers "x-content-type-options") (some "nosniff")
+  checkEq "stream trusted proxy ip" (lookupHeader sResp.headers "x-seen-ip") (some "203.0.113.7")
+  checkEq "stream CORS header"
+    (lookupHeader sResp.headers "access-control-allow-origin") (some "https://app.example")
+  let pfReq : HttpRequest BodyStream :=
+    ⟨.options, [], [], [("origin", "https://evil.example"),
+      ("access-control-request-method", "POST")], BodyStream.empty, none⟩
+  checkEq "stream CORS preflight reject" (← streamH pfReq).status.toCode 403
+
 /-- `LSpec` test suite for HTTP middleware and observability. -/
 def middlewareSpec : Spec :=
   describe "Middleware and Observability" do
@@ -297,5 +340,7 @@ def middlewareSpec : Spec :=
     ioCase "enforces server concurrency cap with 503 and Retry-After" verifyAdmissionCap
     ioCase "enforces request timeouts and releases bounded slots cleanly" verifyTimeouts
     ioCase "composes CORS and security headers over live TCP" verifyLiveMiddleware
+    ioCase "enforces maxBodySizeMiddleware and polymorphic BodyStream stack"
+      verifyMaxBodyAndStreamingMiddleware
 
 end PolyFunServer.HttpTest

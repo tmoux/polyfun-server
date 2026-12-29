@@ -4,19 +4,24 @@ public import PolyFun.PFunctor.Handler.Charge
 public import PolyFunServer.Core
 public import PolyFunServer.Api.Middleware
 public import PolyFunServer.Api.Negotiation
+public import PolyFunServer.Http.Codec
 
 /-!
 # Pure HTTP server middleware
 
-Polynomial-functor middleware over `HttpWire HttpBody` with kernel-verified charge bounds:
+Polynomial-functor middleware over `HttpWire` with kernel-verified charge bounds:
 
-* `CorsConfig` / `corsMiddleware`: CORS handling including `OPTIONS` preflight short-circuiting
-  (`204 No Content`), explicit origin allowlists, method validation against `allowedMethods`,
-  duplicate-`Origin` rejection, strict `allowCredentials` safety, and cache-safe `Vary` updates.
-* `SecurityHeadersConfig` / `securityHeadersMiddleware`: defensive response headers built via
-  `Middleware.ofLens` without overwriting handler-supplied headers.
-* `TrustedProxyConfig` / `extractTrustedClientIp` / `trustedProxyMiddleware`: right-to-left
-  `X-Forwarded-For` extraction canonicalized with `Std.Net.IPAddr`, restricted to trusted peers.
+* `FromWireError`: adapts structured `HttpError` values into wire body types.
+* `CorsConfig` / `corsMiddleware`: body-polymorphic CORS handling including `OPTIONS` preflight
+  short-circuiting (`204 No Content`), explicit origin allowlists, method validation against
+  `allowedMethods`, duplicate-`Origin` rejection, strict `allowCredentials` safety, and
+  cache-safe `Vary` updates.
+* `SecurityHeadersConfig` / `securityHeadersMiddleware`: body-polymorphic defensive response
+  headers built via `Middleware.ofLens` without overwriting handler-supplied headers.
+* `TrustedProxyConfig` / `extractTrustedClientIp` / `trustedProxyMiddleware`: body-polymorphic
+  right-to-left `X-Forwarded-For` extraction canonicalized with `Std.Net.IPAddr`.
+* `maxBodySizeMiddleware`: pure `HttpWire HttpBody` guard returning `413 Payload Too Large`
+  when encoded payload bytes exceed `maxBytes`.
 * `ResponseCompressor` / `compressionMiddleware`: pluggable pure response compression skipping
   `HEAD` responses, weakening strong `ETag`s when shrinking payloads, honoring `Accept-Encoding`
   quality weights, `Cache-Control: no-transform`, and stripping stale `Content-Length`.
@@ -27,6 +32,13 @@ Polynomial-functor middleware over `HttpWire HttpBody` with kernel-verified char
 namespace PolyFunServer.Http
 
 open PFunctor PolyFunServer.Core PolyFunServer.Api
+
+/-- Convert an `HttpError` into the body representation used by a middleware stack. -/
+class FromWireError (Body : Type) where
+  /-- Render `err` as a wire body payload (e.g. JSON for `HttpBody`, empty for streams). -/
+  errorBody : HttpError → Body
+
+instance : FromWireError HttpBody := ⟨fun err ↦ err.toHttpResponse.body⟩
 
 /-! ## Shared header helpers -/
 
@@ -131,8 +143,8 @@ def stripCorsResponseHeaders (headers : List (String × String)) : List (String 
       lk != "access-control-expose-headers"
 
 /-- Build the `204 No Content` response for a valid CORS preflight `OPTIONS` request. -/
-def CorsConfig.preflightResponse (cfg : CorsConfig) (allowOrigin : String) :
-    HttpResponse HttpBody :=
+def CorsConfig.preflightResponse {Body : Type} [EmptyCollection Body]
+    (cfg : CorsConfig) (allowOrigin : String) : HttpResponse Body :=
   let methods := String.intercalate ", " (cfg.allowedMethods.map toString)
   let base := [("access-control-allow-origin", allowOrigin),
                ("access-control-allow-methods", methods)]
@@ -148,24 +160,31 @@ def CorsConfig.preflightResponse (cfg : CorsConfig) (allowOrigin : String) :
   let hdrs := if cfg.variesByOrigin then appendVaryHeader hdrs "Origin" else hdrs
   let hdrs := appendVaryHeader hdrs "Access-Control-Request-Method"
   let hdrs := appendVaryHeader hdrs "Access-Control-Request-Headers"
-  { status := .noContent, headers := hdrs, body := .empty }
+  { status := .noContent, headers := hdrs, body := ∅ }
 
 /-- Append `Vary: Origin` when `cfg.variesByOrigin` is true. -/
-def corsAddOriginVary (cfg : CorsConfig) (resp : HttpResponse HttpBody) :
-    HttpResponse HttpBody :=
+def corsAddOriginVary {Body : Type} (cfg : CorsConfig) (resp : HttpResponse Body) :
+    HttpResponse Body :=
   if cfg.variesByOrigin then { resp with headers := appendVaryHeader resp.headers "Origin" }
   else resp
 
 /-- Build a `403 Forbidden` CORS preflight response with full cache-safe `Vary` headers. -/
-def corsPreflightError (cfg : CorsConfig) (msg : String) : HttpResponse HttpBody :=
-  let resp := corsAddOriginVary cfg (HttpError.forbidden msg).toHttpResponse
+def corsPreflightError {Body : Type} [FromWireError Body]
+    (cfg : CorsConfig) (msg : String) : HttpResponse Body :=
+  let err := HttpError.forbidden msg
+  let base : HttpResponse Body :=
+    { status := err.status
+      headers := err.headers
+      body := FromWireError.errorBody err }
+  let resp := corsAddOriginVary cfg base
   let hdrs := appendVaryHeader resp.headers "Access-Control-Request-Method"
   { resp with headers := appendVaryHeader hdrs "Access-Control-Request-Headers" }
 
 /-- Pure CORS decision for a request: `.error resp` short-circuits preflight requests, while
 `.ok f` transforms the downstream response. -/
-def corsDispatch (cfg : CorsConfig) (req : HttpRequest HttpBody) :
-    Except (HttpResponse HttpBody) (HttpResponse HttpBody → HttpResponse HttpBody) :=
+def corsDispatch {Body : Type} [EmptyCollection Body] [FromWireError Body]
+    (cfg : CorsConfig) (req : HttpRequest Body) :
+    Except (HttpResponse Body) (HttpResponse Body → HttpResponse Body) :=
   let reqMethods :=
     if req.method == .options then lookupHeaderAll req.headers "access-control-request-method"
     else []
@@ -193,19 +212,22 @@ def corsDispatch (cfg : CorsConfig) (req : HttpRequest HttpBody) :
             let merged := cfg.normalHeaders allowOrigin ++ stripCorsResponseHeaders resp.headers
             corsAddOriginVary cfg { resp with headers := merged }
 
-/-- Pure CORS middleware. Short-circuits matching `OPTIONS` preflight requests with `204`
-(or `403` for disallowed origins, disallowed or duplicate `Access-Control-Request-Method`, or
-duplicate `Origin` headers), and attaches deduplicated CORS and cache-safe `Vary` headers. -/
+/-- Pure body-polymorphic CORS middleware. Short-circuits matching `OPTIONS` preflight requests
+with `204` (or `403` for disallowed origins, disallowed or duplicate
+`Access-Control-Request-Method`, or duplicate `Origin` headers), and attaches deduplicated CORS
+and cache-safe `Vary` headers. -/
 @[simps]
-def corsMiddleware (cfg : CorsConfig) : Middleware (HttpWire HttpBody) (HttpWire HttpBody) where
+def corsMiddleware {Body : Type} [EmptyCollection Body] [FromWireError Body]
+    (cfg : CorsConfig) : Middleware (HttpWire Body) (HttpWire Body) where
   toFun req :=
     match corsDispatch cfg req with
     | .error resp => FreeM.pure resp
     | .ok f => FreeM.liftBind req (fun resp ↦ FreeM.pure (f resp))
 
 /-- `corsMiddleware` invokes the downstream handler at most once per request. -/
-theorem corsMiddleware_withinCharge (cfg : CorsConfig) :
-    (corsMiddleware cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
+theorem corsMiddleware_withinCharge {Body : Type} [EmptyCollection Body]
+    [FromWireError Body] (cfg : CorsConfig) :
+    (corsMiddleware (Body := Body) cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
   intro req; simp only [corsMiddleware_apply]
   cases corsDispatch cfg req <;> [exact Nat.zero_le _; exact ⟨Nat.le_refl _, fun _ ↦ Nat.le_refl _⟩]
 
@@ -235,20 +257,21 @@ def applySecurityHeaders (cfg : SecurityHeadersConfig) (headers : List (String �
   , ("content-security-policy", cfg.contentSecurityPolicy)
   ].foldl (fun h (k, v?) ↦ match v? with | some v => addHeaderIfAbsent h k v | none => h) headers
 
-/-- Lens underlying `securityHeadersMiddleware`. -/
+/-- Body-polymorphic lens underlying `securityHeadersMiddleware`. -/
 @[simps]
-def securityHeadersLens (cfg : SecurityHeadersConfig := {}) :
-    Lens (HttpWire HttpBody) (HttpWire HttpBody) :=
+def securityHeadersLens {Body : Type} (cfg : SecurityHeadersConfig := {}) :
+    Lens (HttpWire Body) (HttpWire Body) :=
   Lens.mk id fun _ resp ↦ { resp with headers := applySecurityHeaders cfg resp.headers }
 
 /-- Defensive HTTP security-headers middleware embedded via `Middleware.ofLens`. -/
-abbrev securityHeadersMiddleware (cfg : SecurityHeadersConfig := {}) :
-    Middleware (HttpWire HttpBody) (HttpWire HttpBody) :=
+abbrev securityHeadersMiddleware {Body : Type} (cfg : SecurityHeadersConfig := {}) :
+    Middleware (HttpWire Body) (HttpWire Body) :=
   Middleware.ofLens (securityHeadersLens cfg)
 
 /-- `securityHeadersMiddleware` invokes the downstream handler at most once per request. -/
-theorem securityHeadersMiddleware_withinCharge (cfg : SecurityHeadersConfig := {}) :
-    (securityHeadersMiddleware cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
+theorem securityHeadersMiddleware_withinCharge {Body : Type}
+    (cfg : SecurityHeadersConfig := {}) :
+    (securityHeadersMiddleware (Body := Body) cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
   Handler.withinCharge_ofLens (securityHeadersLens cfg) (fun _ ↦ 1)
 
 /-! ## Trusted-proxy IP extraction middleware -/
@@ -272,8 +295,8 @@ structure TrustedProxyConfig where
 
 /-- Extract the effective client IP from `req`, walking `X-Forwarded-For` right-to-left only
 when the direct peer IP matches `cfg.trustedProxies` under canonical `Std.Net.IPAddr` equality. -/
-def extractTrustedClientIp (cfg : TrustedProxyConfig) (req : HttpRequest HttpBody) :
-    Option String :=
+def extractTrustedClientIp {Body : Type} (cfg : TrustedProxyConfig)
+    (req : HttpRequest Body) : Option String :=
   let trusted := cfg.trustedProxies.map normalizeIp
   match req.remoteAddr.bind stripAddressPort with
   | none => none
@@ -286,28 +309,28 @@ def extractTrustedClientIp (cfg : TrustedProxyConfig) (req : HttpRequest HttpBod
       | some clientIp => some clientIp
       | none => some peerIp
 
-/-- Lens underlying `trustedProxyMiddleware`. -/
+/-- Body-polymorphic lens underlying `trustedProxyMiddleware`. -/
 @[simps]
-def trustedProxyLens (cfg : TrustedProxyConfig) :
-    Lens (HttpWire HttpBody) (HttpWire HttpBody) :=
+def trustedProxyLens {Body : Type} (cfg : TrustedProxyConfig) :
+    Lens (HttpWire Body) (HttpWire Body) :=
   Lens.mk (fun req ↦
     match extractTrustedClientIp cfg req with
     | some ip => { req with remoteAddr := some ip }
     | none => req) fun _ resp ↦ resp
 
 /-- Rewrite `req.remoteAddr` using `extractTrustedClientIp` via `Middleware.ofLens`. -/
-abbrev trustedProxyMiddleware (cfg : TrustedProxyConfig) :
-    Middleware (HttpWire HttpBody) (HttpWire HttpBody) :=
+abbrev trustedProxyMiddleware {Body : Type} (cfg : TrustedProxyConfig) :
+    Middleware (HttpWire Body) (HttpWire Body) :=
   Middleware.ofLens (trustedProxyLens cfg)
 
 /-- `trustedProxyMiddleware` invokes the downstream handler at most once per request. -/
-theorem trustedProxyMiddleware_withinCharge (cfg : TrustedProxyConfig) :
-    (trustedProxyMiddleware cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
+theorem trustedProxyMiddleware_withinCharge {Body : Type} (cfg : TrustedProxyConfig) :
+    (trustedProxyMiddleware (Body := Body) cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
   Handler.withinCharge_ofLens (trustedProxyLens cfg) (fun _ ↦ 1)
 
 /-- Direct peers outside `cfg.trustedProxies` always ignore `X-Forwarded-For`. -/
-theorem extractTrustedClientIp_untrusted (cfg : TrustedProxyConfig)
-    (req : HttpRequest HttpBody) (peerIp : String)
+theorem extractTrustedClientIp_untrusted {Body : Type} (cfg : TrustedProxyConfig)
+    (req : HttpRequest Body) (peerIp : String)
     (hPeer : req.remoteAddr.bind stripAddressPort = some peerIp)
     (hUntrusted : (cfg.trustedProxies.map normalizeIp).contains peerIp = false) :
     extractTrustedClientIp cfg req = some peerIp := by
@@ -316,6 +339,26 @@ theorem extractTrustedClientIp_untrusted (cfg : TrustedProxyConfig)
   dsimp only
   rw [hUntrusted]
   rfl
+
+/-! ## Request body-size guard middleware -/
+
+/-- Pure middleware rejecting buffered requests whose encoded body exceeds `maxBytes` with
+`413 Payload Too Large` without invoking the downstream handler. -/
+@[simps]
+def maxBodySizeMiddleware (maxBytes : Nat) :
+    Middleware (HttpWire HttpBody) (HttpWire HttpBody) where
+  toFun req :=
+    if (encodeWireBody req.body).1.size > maxBytes then
+      FreeM.pure (HttpError.payloadTooLarge
+        s!"request body exceeds maximum size of {maxBytes} bytes").toHttpResponse
+    else
+      FreeM.lift req
+
+/-- `maxBodySizeMiddleware` invokes the downstream handler at most once per request. -/
+theorem maxBodySizeMiddleware_withinCharge (maxBytes : Nat) :
+    (maxBodySizeMiddleware maxBytes).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
+  intro req; simp only [maxBodySizeMiddleware_apply]
+  split <;> simp
 
 /-! ## Pluggable response compression middleware -/
 

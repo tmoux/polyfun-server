@@ -279,36 +279,6 @@ def _root_.PolyFunServer.Api.ApiSpec.toFlatSessionClientAux {P Q Tok err : Type}
     inner.toFlatSessionClientAux onAuth onDecode sessClient
       (fun o ↦ tr (StateOptic.comp (StateOptic.ofPair p u) o)) pfx
 
-/-- Derive a flat public client for a stateless endpoint. -/
-def _root_.PolyFunServer.Api.Endpoint.toFlatPublicClient {err : Type} {m : Type → Type v}
-    [Monad m] (ep : Endpoint PUnit PUnit) (onDecode : Std.Http.Status → DecodeError → err)
-    (wire : Handler (ExceptT err m) (HttpWire HttpBody)) (pfx : List String := []) :
-    ep.HandlerT (fun β ↦ m (Except err β)) :=
-  let call (s : PUnit) := Endpoint.mkParam (m := fun β ↦ m (Except err β)) fun p ↦ ExceptT.run do
-    let resp ← wire (ep.encodeRequestWithPrefix pfx p)
-    ExceptT.mk (pure ((ep.decodeResponse s p resp).mapError (onDecode resp.status)))
-  match hcp : ep.ctxPass with
-  | .elide heq => by
-    simpa [Endpoint.HandlerT, Endpoint.HandlerT.aux, hcp] using call (heq ▸ PUnit.unit)
-  | .pass => by
-    simpa [Endpoint.HandlerT, Endpoint.HandlerT.aux, hcp] using call
-
-/-- Derive a flat public client tree over a focus-free `ApiSpec PUnit PUnit`. -/
-def _root_.PolyFunServer.Api.ApiSpec.toFlatPublicClientAux {err : Type} {m : Type → Type v}
-    [Monad m] (onDecode : Std.Http.Status → DecodeError → err)
-    (wire : Handler (ExceptT err m) (HttpWire HttpBody)) :
-    (api : ApiSpec PUnit PUnit) → (pfx : List String) →
-    (hff : api.isFocusFree = true := by rfl) → api.ServerT (fun β ↦ m (Except err β))
-  | .empty, _, _ => PUnit.unit
-  | .ep e, pfx, _ => e.toFlatPublicClient onDecode wire pfx
-  | .alt l r, pfx, hff => by
-    simp only [ApiSpec.isFocusFree, Bool.and_eq_true] at hff
-    exact ⟨l.toFlatPublicClientAux onDecode wire pfx hff.1,
-           r.toFlatPublicClientAux onDecode wire pfx hff.2⟩
-  | .prefixPath segs inner, pfx, hff =>
-    inner.toFlatPublicClientAux onDecode wire (pfx ++ segs) hff
-  | .focusOptic _ _ _ _, _, hff | .focus _ _ _, _, hff => by simp [ApiSpec.isFocusFree] at hff
-
 /-- Unified typed HTTP client joining public and session route records via `ServiceJoin`.
 Use `Endpoint.callHandleRecover` if you must retain rotated tokens on decode failure. -/
 abbrev ServiceClient (m : Type → Type v) (Tok err : Type)

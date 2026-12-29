@@ -42,6 +42,9 @@ namespace BodyStream
 def empty : BodyStream where
   nextChunk := pure none
 
+instance : EmptyCollection BodyStream := ⟨empty⟩
+instance : FromWireError BodyStream := ⟨fun _ ↦ empty⟩
+
 /-- Construct a `BodyStream` yielding each non-empty chunk in `chunks` sequentially. -/
 def ofList (chunks : List ByteArray) : IO BodyStream := do
   let ref ← IO.mkRef (chunks.filter fun bs ↦ !bs.isEmpty)

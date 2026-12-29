@@ -55,6 +55,8 @@ instance : Repr HttpBody where
     | .raw ct bytes, p =>
       Repr.addAppParen ("HttpBody.raw " ++ repr ct ++ " " ++ repr bytes.data) p
 
+instance : EmptyCollection HttpBody := ⟨.empty⟩
+
 /-- Pure HTTP request message parameterized by its body representation. -/
 structure HttpRequest (Body : Type := HttpBody) where
   /-- HTTP verb. -/

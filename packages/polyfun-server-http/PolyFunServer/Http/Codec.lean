@@ -206,4 +206,42 @@ def joinReversedChunks (pieces : List ByteArray) (totalSize : Nat) : ByteArray :
   | [single] => single
   | _ => pieces.reverse.foldl (fun acc piece ↦ acc ++ piece) (.emptyWithCapacity totalSize)
 
+/-- Encoding and decoding an empty HTTP body always recovers `.empty`. -/
+@[simp] theorem decodeWireBody_encodeWireBody_empty (allowEmptyRaw : Bool := true) :
+    decodeWireBody (encodeWireBody .empty).2 (encodeWireBody .empty).1 allowEmptyRaw =
+      .ok .empty := by
+  cases allowEmptyRaw <;> simp [encodeWireBody, decodeWireBody, ByteArray.isEmpty]
+
+/-- Encoding and decoding a non-JSON raw body round-trips cleanly (for empty payloads when
+`allowEmptyRaw = true`, and for all non-empty payloads). -/
+theorem decodeWireBody_encodeWireBody_raw (ct : String) (bs : ByteArray)
+    (hNonJson : isJsonContentType ct = false) (allowEmptyRaw : Bool := true)
+    (hNonEmpty : allowEmptyRaw = false → bs.isEmpty = false) :
+    let (bytes, ct?) := encodeWireBody (.raw ct bs)
+    decodeWireBody ct? bytes allowEmptyRaw = .ok (.raw ct bs) := by
+  dsimp only [encodeWireBody, decodeWireBody]
+  cases hEmp : bs.isEmpty with
+  | false => simp [hNonJson]
+  | true =>
+    have hAllow : allowEmptyRaw = true := by
+      cases allowEmptyRaw with
+      | true => rfl
+      | false => exact absurd (hNonEmpty rfl) (by simp [hEmp])
+    have hEq : ByteArray.empty = bs := by
+      rcases bs with ⟨⟨l⟩⟩
+      cases l with
+      | nil => rfl
+      | cons _ _ => simp [ByteArray.isEmpty, ByteArray.size] at hEmp
+    simp [hAllow, hNonJson, hEq]
+
+/-- `fromStdRequestHead` preserves the HTTP method verbatim. -/
+@[simp] theorem fromStdRequestHead_method (head : Std.Http.Request.Head)
+    (body : HttpBody) (remoteAddr : Option String) :
+    (fromStdRequestHead head body remoteAddr).method = head.method := rfl
+
+/-- `fromStdRequestHead` preserves the translated header pairs verbatim. -/
+@[simp] theorem fromStdRequestHead_headers (head : Std.Http.Request.Head)
+    (body : HttpBody) (remoteAddr : Option String) :
+    (fromStdRequestHead head body remoteAddr).headers = headersToPairs head.headers := rfl
+
 end PolyFunServer.Http

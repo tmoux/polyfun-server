@@ -2,6 +2,7 @@ module
 
 public import Std.Http.Server.Config
 public import Std.Net.Addr
+public import PolyFunServer.Api.Wire
 
 /-!
 # HTTP runtime configuration
@@ -119,6 +120,18 @@ def effectiveHostHeader (cfg : ClientConfig) : String :=
     match cfg.hostName? with
     | some h => formatHostHeader h cfg.port
     | none => toString cfg.socketAddress
+
+/-- Parse an IPv4/IPv6 literal (optionally bracketed) or `"localhost"` into `Std.Net.IPAddr`. -/
+def parseHostAddr (s : String) : Except String Std.Net.IPAddr :=
+  let t := s.trimAscii.toString
+  if t == "localhost" then .ok (.v4 (.ofParts 127 0 0 1))
+  else if t.startsWith "[" && t.endsWith "]" then
+    match PolyFunServer.Api.parseIpAddr ((t.drop 1).dropEnd 1).toString with
+    | some (.v6 v6) => .ok (.v6 v6)
+    | _ => .error s!"expected IP address or 'localhost', got '{s}'"
+  else match PolyFunServer.Api.parseIpAddr t with
+    | some ip => .ok ip
+    | none => .error s!"expected IP address or 'localhost', got '{s}'"
 
 end ClientConfig
 
