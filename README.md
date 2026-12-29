@@ -58,7 +58,7 @@ polyfun-server-core
     HMAC-SHA256, and verified constant-time comparison (`constantTimeEq`,
     `constantTimeEq_eq_true_iff`), `Sealer.hmac` (`hmac_verify_eq_ok_iff`),
     zero-downtime key rotation (`KeyRing`, `KeyedToken`, `Sealer.hmacKeyRing`,
-    `KeyRing.rotate?` / `prune` with rotation-preservation theorems), and
+    `GenericKeyRing.rotate?` / `prune` with rotation-preservation theorems), and
     test-only `Sealer.unsigned`.
 - `packages/polyfun-server-crypto` (`PolyFunServer.Crypto`):
   - Optional native `libsodium` cryptography backend providing constant-time
@@ -75,9 +75,10 @@ polyfun-server-core
   - Optional Ed25519 Biscuit token backend for `Sealer` backed by
     `biscuit-lean` (with `libsodium` and `libcrypto`), providing `BiscuitToken`,
     `TokenTextCodec.biscuitToken`, least-privilege `BiscuitPublicKeyRing`,
-    collision-safe `BiscuitKeyRing` (`containsKeyId` / `rotate?` / `prune`),
-    strict block-0 unique claims extraction (`extractAuthorityClaims_eq_ok_iff`),
-    extra-authority validation, and bounded decode limits.
+    collision-safe `BiscuitKeyRing` (using `GenericKeyRing.containsKid` /
+    `rotate?` / `prune`), strict block-0 unique claims extraction
+    (`extractAuthorityClaims_eq_ok_iff`), extra-authority validation, and
+    bounded decode limits.
   - Opt-in `PolyFunServer.Biscuit.Http`: single-pass Datalog HTTP-fact
     authorization (`biscuitPolicyMiddleware`) plus `SessionAuth.biscuit`
     and `SessionAuth.biscuitVerifier` for direct `HttpApp.ofService` assembly.
