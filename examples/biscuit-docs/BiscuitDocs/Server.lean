@@ -83,10 +83,8 @@ def docShareApp (store : DocStore) (cfg : DocShareServerConfig) : HttpApp :=
   let policy := cfg.toRateLimitConfig.toPolicy
     (DocShareService.policyMatcher (docShareRatePolicies cfg.authRequestCost))
   HttpApp.ofService DocShareService (docShareHandlers store cfg.keyRing.toVerifyRing)
-      (SessionAuth.biscuit DocShareService (docShareAuthConfig cfg.tokenTtlSeconds) cfg.keyRing
-        cfg.biscuit store.nullifierHandler store.nextTokenId cfg.wallClockSec
-        (bearer := cfg.bearer))
-    |>.onStartup (do let _ ← store.pruneExpiredNullifiers (← cfg.wallClockSec))
+      (SessionAuth.biscuit (docShareAuthConfig cfg.tokenTtlSeconds) cfg.keyRing
+        store.sql.tokenStore cfg.biscuit cfg.wallClockSec (bearer := cfg.bearer))
     |>.withThrottle policy cfg.monoClockMs
     |>.withSecurityHeaders
 
@@ -95,9 +93,9 @@ def docsVerifierApp (store : DocStore) (cfg : DocsVerifierConfig) : HttpApp :=
   let policy := cfg.toRateLimitConfig.toPolicy
     (DocsVerifierService.policyMatcher docsVerifierRatePolicies)
   HttpApp.ofService DocsVerifierService (docsVerifierHandlers store)
-      (SessionAuth.biscuitVerifier DocsVerifierService DocsVerifierService.allBorrow
-        (docShareAuthConfig cfg.tokenTtlSeconds) cfg.publicKeyRing cfg.biscuit
-        store.revocationCheckHandler cfg.wallClockSec (bearer := cfg.bearer))
+      (SessionAuth.biscuitVerifier (docShareAuthConfig cfg.tokenTtlSeconds) cfg.publicKeyRing
+        store.revocationCheckHandler cfg.biscuit (clock := cfg.wallClockSec)
+        (bearer := cfg.bearer))
     |>.withThrottle policy cfg.monoClockMs
     |>.withSecurityHeaders
 

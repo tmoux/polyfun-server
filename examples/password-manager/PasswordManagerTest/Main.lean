@@ -77,7 +77,7 @@ private def verifyHealthAndRegister (port : UInt16) (client : VaultClient)
      lookupHeader unauthRaw.headers "www-authenticate" == some "Bearer")
   let sessWire :=
     (bearerClientMiddleware {} TokenTextCodec.keyedToken).apply
-      (HttpClient.ofConfig (ClientConfig.loopback port)).toServiceWireHandler
+      (HttpClient.ofConfig (ClientConfig.loopback port)).toTypedWireHandler
   let unauthTyped ← ExceptT.run (sessWire ⟨none, ⟨.get, ["vault", "entries"], [], [],
     .empty, none⟩⟩)
   expect "unauth /vault/entries -> AuthError.badRequest .unauthorized"

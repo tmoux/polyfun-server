@@ -182,6 +182,40 @@ def _root_.PolyFunServer.Http.HttpApp.withThrottle (app : PolyFunServer.Http.Htt
     PolyFunServer.Http.HttpApp :=
   app.useIO (policy.wrap clock)
 
+/-- Compile any API, route group, verified service, or prebuilt `PolicyMatcher` into a
+per-endpoint rate-limit matcher using inline `EndpointMeta` annotations. -/
+class HasRateMatcher.{u} (α : Type u) where
+  /-- Compile `spec` with optional tag defaults and fallback cost. -/
+  toRateMatcher : α → List (String × Option Nat) → Option Nat → PolicyMatcher (Option Nat)
+
+instance : HasRateMatcher.{0} (PolicyMatcher (Option Nat)) where
+  toRateMatcher m _ _ := m
+
+instance {S_in S_out : Type} : HasRateMatcher.{1} (VerifiedApi S_in S_out) where
+  toRateMatcher v tags dflt := v.api.metaRateMatcher tags dflt
+
+instance {S : Type} : HasRateMatcher.{1} (VerifiedService S) where
+  toRateMatcher svc tags dflt := svc.metaRateMatcher tags dflt
+
+instance {S : Type} {G₁ G₂ : Type 1} [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S]
+    {pubRoutes : G₁} {sessRoutes : G₂} :
+    HasRateMatcher.{1} (VerifiedServiceGroup S pubRoutes sessRoutes) where
+  toRateMatcher svc tags dflt := svc.metaRateMatcher tags dflt
+
+instance (priority := low) {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] :
+    HasRateMatcher.{1} G where
+  toRateMatcher g tags dflt := (HasApiSpec.toApiSpec g).metaRateMatcher tags dflt
+
+/-- Attach zero-table per-IP fixed-window rate limiting driven by inline route metadata (`| tag`,
+`| rateCost`, `| noRateLimit`). -/
+def _root_.PolyFunServer.Http.HttpApp.withRateLimit.{u} {α : Type u} [HasRateMatcher α]
+    (app : PolyFunServer.Http.HttpApp) (spec : α) (cfg : RateLimitConfig := {})
+    (tagCosts : List (String × Option Nat) := []) (defaultCost : Option Nat := some 1)
+    (unmatchedCost : Nat := 1) (clock : IO Nat := PolyFunServer.Http.monotonicMillisClock) :
+    PolyFunServer.Http.HttpApp :=
+  app.withThrottle (cfg.toPolicy (HasRateMatcher.toRateMatcher spec tagCosts defaultCost)
+    unmatchedCost) clock
+
 section Laws
 
 variable {Key Retry : Type} {m : Type → Type v} [Monad m]

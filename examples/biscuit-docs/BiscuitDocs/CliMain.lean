@@ -171,7 +171,8 @@ private def runPublicKeys (p : Parsed) : IO UInt32 :=
           return 0
 
 private def handleDocResp {α : Type} (errLabel : String)
-    (res : Except HttpClientError (Except DocError α)) (onOk : α → IO Unit) : IO UInt32 :=
+    (res : Except PolyFunServer.Auth.AuthClientError (Except DocError α))
+    (onOk : α → IO Unit) : IO UInt32 :=
   match res with
   | .ok (.ok v) => do onOk v; return 0
   | .ok (.error e) => do IO.eprintln s!"{errLabel}: {reprStr e}"; return 1

@@ -144,12 +144,42 @@ private def policySpec : Spec :=
         cfg.retryAfterHeader 0 == "1" && cfg.retryAfterHeader 5 == "5" &&
         cfg.message == "throttled" && pol.window.limit == 10 && pol.window.windowEnd 0 == 60000)
 
+open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
+
+private def rateTestApi : ApiSpec PUnit PUnit :=
+  .alt (.ep (("health" :> Get PlainText).withMeta fun m ↦ { m with rateCost? := some none }))
+    (.alt (.ep (("login" :> Post PlainText).withMeta fun m ↦ { m with tags := ["auth"] }))
+      (.ep (("heavy" :> Post PlainText).withMeta fun m ↦ { m with rateCost? := some (some 3) })))
+
+private def withRateLimitSpec : Spec :=
+  describe "HttpApp.withRateLimit (HasRateMatcher)" do
+    it "honors inline noRateLimit, tag costs, and explicit rateCost" do
+      let app :=
+        (PolyFunServer.Http.HttpApp.ofApi rateTestApi
+          ⟨pure "ok", ⟨pure "auth-ok", pure "heavy-ok"⟩⟩)
+          |>.withRateLimit rateTestApi { rateLimitPerWindow := 4, rateLimitWindowMs := 10000 }
+            (tagCosts := [("auth", some 2)]) (clock := pure 100)
+      let tc ← PolyFunServer.Http.testClient app
+      let mk (m : Std.Http.Method) (p : List String) : HttpRequest HttpBody :=
+        ⟨m, p, [], [], .empty, some "127.0.0.1:9000"⟩
+      let sendCode (m : Std.Http.Method) (p : List String) : IO UInt16 := do
+        match ← tc.send (mk m p) with
+        | .ok r => pure r.status.toCode
+        | .error e => throw (IO.userError s!"send failed: {e}")
+      for _ in [0:6] do
+        shouldBe (← sendCode .get ["health"]) 200
+      shouldBe (← sendCode .post ["login"]) 200 -- used 2 / 4
+      shouldBe (← sendCode .post ["heavy"]) 429 -- 2 + 3 > 4
+      shouldBe (← sendCode .post ["login"]) 200 -- used 4 / 4
+      shouldBe (← sendCode .post ["login"]) 429 -- 4 + 2 > 4
+
 /-- `LSpec` suite for `PolyFunServer.Throttle.Http`. -/
 def spec : Spec :=
   describe "Throttle.Http" do
     httpThrottleSpec
     clientIpSpec
     policySpec
+    withRateLimitSpec
 
 /-- Typecheck `ThrottlePolicy.wrap` instantiation in `IO` with millisecond clock. -/
 def wrapWithPolicy (clockMs : IO Nat) (inner : Handler IO (HttpWire HttpBody)) :

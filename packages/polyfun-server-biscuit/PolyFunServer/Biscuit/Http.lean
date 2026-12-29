@@ -114,16 +114,23 @@ def biscuitVerifyEffectHandler {S : Type} (api : ApiSpec S S)
     let facts := httpRequestFacts p.1 ++ apiRouteFacts api p.1 ++ (← extraFacts p.1)
     verifyBiscuitToVerifiedIO suite kr cfg p.2 facts
 
+/-- Combine an optional caller-configured bearer token cap with `maxTokenBytes` via `min`. -/
+private def effectiveMaxTokenBytes (bearerCfg : BearerConfig) (maxTokenBytes : Nat) : Nat :=
+  match bearerCfg.maxTokenBytes? with
+  | some b => min b maxTokenBytes
+  | none => maxTokenBytes
+
 /-- Enforce segment count limit and parse/strip the Bearer Biscuit token header. -/
 private def parseBiscuitBearerReq (bearerCfg : BearerConfig)
     (maxSegments maxTokenBytes : Nat) (req : HttpRequest HttpBody) :
     Except (HttpResponse HttpBody) (Envelope BiscuitToken (HttpRequest HttpBody)) :=
+  let effMax := effectiveMaxTokenBytes bearerCfg maxTokenBytes
   if req.path.length > maxSegments then
     .error (tagAuthErrorHeader bearerCfg "bad_request"
       (HttpError.badRequest "request path exceeds maximum segment count"))
   else
-    (parseBearerRequest { bearerCfg with maxTokenBytes? := some maxTokenBytes }
-      (TokenTextCodec.biscuitTokenBounded maxTokenBytes) req).mapError
+    (parseBearerRequest { bearerCfg with maxTokenBytes? := some effMax }
+      (TokenTextCodec.biscuitTokenBounded effMax) req).mapError
       fun msg ↦ tagAuthErrorHeader bearerCfg "bad_token" (HttpError.unauthorized msg)
 
 /-- Pure middleware enforcing Biscuit Datalog policies before delegating to `inner`. Rejects
@@ -236,19 +243,23 @@ private def mkBiscuitSessionAuth {S : Type} (svc : VerifiedService S)
     (publicKeyRing : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
     (extraFacts : HttpRequest HttpBody → IO (List DatalogFact)) (bearer : BearerConfig)
     (maxSegments maxTokenBytes : Nat) (suite : SignatureSuite IO)
-    (compileSrv : svc.protocol.Server IO → Handler IO BiscuitStatelessF) : SessionAuth svc where
-  bearer := { bearer with maxTokenBytes? := some maxTokenBytes }
-  buildSession srv :=
-    pure <| withBiscuitSession svc.sessionApi publicKeyRing cfg bearer
-      extraFacts maxSegments maxTokenBytes suite (compileSrv srv)
+    (onStartup : IO Unit)
+    (compileSrv : svc.protocol.Server IO → Handler IO BiscuitStatelessF) : SessionAuth svc :=
+  let effMax := effectiveMaxTokenBytes bearer maxTokenBytes
+  { bearer := { bearer with maxTokenBytes? := some effMax }
+    onStartup := onStartup
+    buildSession := fun srv ↦
+      pure <| withBiscuitSession svc.sessionApi publicKeyRing cfg bearer
+        extraFacts maxSegments effMax suite (compileSrv srv) }
 
-/-- Single-pass Biscuit session backend wiring `AuthInfra`, `Auth.compile`, and
-`withBiscuitSession`. Custom `extraFacts` replaces the default `[currentTimeFact (← clock)]`. -/
+/-- Single-pass Biscuit session backend wiring `AuthInfra`, `Auth.compile`, `TokenStore` startup
+pruning, and `withBiscuitSession`. Custom `extraFacts` replaces `[currentTimeFact (← clock)]`.
+`bearer.maxTokenBytes?` (default `some 16384`) and `maxTokenBytes` (default `8192`) combine via
+`min`; raise or clear `bearer.maxTokenBytes?` to allow tokens above `16384` bytes. -/
 def _root_.PolyFunServer.Auth.SessionAuth.biscuit {S Id : Type}
     [HasSchema (TokenClaims S Id Nat)]
-    (svc : VerifiedService S) (authCfg : AuthConfig S Nat)
-    (keyRing : BiscuitKeyRing) (cfg : BiscuitConfig := {})
-    (nullifier : Handler IO (NullifierE Id Nat)) (nextId : IO Id)
+    {svc : VerifiedService S} (authCfg : AuthConfig S Nat)
+    (keyRing : BiscuitKeyRing) (store : TokenStore IO Id Nat) (cfg : BiscuitConfig := {})
     (clock : IO Nat := PolyFunServer.Http.systemSecondsClock)
     (extraFacts : HttpRequest HttpBody → IO (List DatalogFact) :=
       fun _ ↦ do return [currentTimeFact (← clock)])
@@ -256,20 +267,24 @@ def _root_.PolyFunServer.Auth.SessionAuth.biscuit {S Id : Type}
     (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes)
     (suite : SignatureSuite IO := BiscuitExtern.suite) : SessionAuth svc :=
   mkBiscuitSessionAuth svc keyRing.toVerifyRing cfg extraFacts bearer maxSegments maxTokenBytes
-    suite fun srv ↦
+    suite (do let _ ← store.pruneExpired (← clock)) fun srv ↦
       let infra : AuthInfra IO S Id Nat BiscuitSessionToken (BiscuitError DecodeError) :=
-        { clock := ⟨fun _ ↦ clock⟩, nullifier
-          issue := biscuitSessionIssueHandler keyRing cfg nextId suite
+        { clock := ⟨fun _ ↦ clock⟩, nullifier := store.nullifier
+          issue := biscuitSessionIssueHandler keyRing cfg store.nextId suite
           verify := biscuitSessionVerifyHandler cfg }
       (compile authCfg svc.toProtocolCodec).apply (infra.withServer srv)
 
 /-- Public-key-only Biscuit verifier backend statically eliminating `IssueE` and
-`NullifierOp.burn`. Custom `extraFacts` replaces the default `[currentTimeFact (← clock)]`. -/
+`NullifierOp.burn`. Custom `extraFacts` replaces `[currentTimeFact (← clock)]`. -/
 def _root_.PolyFunServer.Auth.SessionAuth.biscuitVerifier {S Id : Type}
     [HasSchema (TokenClaims S Id Nat)]
-    (svc : VerifiedService S) (hall : svc.protocol.AllBorrow)
-    (authCfg : AuthConfig S Nat) (publicKeyRing : BiscuitPublicKeyRing)
-    (cfg : BiscuitConfig := {}) (checkNullifier : Handler IO (RevocationCheckE Id))
+    {svc : VerifiedService S} (authCfg : AuthConfig S Nat) (publicKeyRing : BiscuitPublicKeyRing)
+    (checkNullifier : Handler IO (RevocationCheckE Id)) (cfg : BiscuitConfig := {})
+    (hall : svc.protocol.AllBorrow := by
+      apply ApiSpec.allBorrow_toTransitionSpec
+      try dsimp only [VerifiedService.protocol, VerifiedServiceGroup.toVerifiedService,
+        api_spec_simp]
+      decide)
     (clock : IO Nat := PolyFunServer.Http.systemSecondsClock)
     (extraFacts : HttpRequest HttpBody → IO (List DatalogFact) :=
       fun _ ↦ do return [currentTimeFact (← clock)])
@@ -277,7 +292,7 @@ def _root_.PolyFunServer.Auth.SessionAuth.biscuitVerifier {S Id : Type}
     (maxTokenBytes : Nat := defaultMaxBiscuitTextBytes)
     (suite : SignatureSuite IO := BiscuitExtern.suite) : SessionAuth svc :=
   mkBiscuitSessionAuth svc publicKeyRing cfg extraFacts bearer maxSegments maxTokenBytes
-    suite fun srv ↦
+    suite (pure ()) fun srv ↦
       let infra : VerifierAuthInfra IO S Id Nat BiscuitSessionToken (BiscuitError DecodeError) :=
         { clock := ⟨fun _ ↦ clock⟩, checkNullifier, verify := biscuitSessionVerifyHandler cfg }
       (compileVerifier hall authCfg svc.toProtocolCodec).apply (infra.withServer srv)

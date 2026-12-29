@@ -73,6 +73,16 @@ private def persistenceSpec (dbPath : System.FilePath) : Spec :=
       shouldBe (← store2.revocationCheckHandler 42) .fresh
       shouldBe (← store2.revocationCheckHandler 7) .spent
       shouldBe (← store2.nextTokenId) 9
+      let ts := store2.tokenStore
+      shouldBe (← ts.nextId) 10
+      shouldBe (← ts.nullifier (.burn 99 (some 200))) .fresh
+      shouldBe (← ts.revocationCheck 99) .spent
+      shouldBe (← ts.pruneExpired 200) 1
+      shouldBe (← ts.revocationCheck 99) .fresh
+      let tok2 ← ts.issueHandler sealer (fun _ ↦ pure ()) ("bob", some 600)
+      shouldBe (match sealer.verify tok2 with
+        | .ok c => c.state == "bob" && c.id == 11 && c.exp == some 600
+        | .error _ => false) true
 
 /-- `LSpec` test suite for `PolyFunServer.Sqlite`. -/
 def spec (dbPath : System.FilePath) : Spec :=

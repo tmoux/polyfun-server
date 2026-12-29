@@ -456,6 +456,105 @@ private def flatInlineSpec : Spec :=
       | .error e, _ => fail s!"ping failed: {reprStr e}"
       | _, .error e => fail s!"enter failed: {reprStr e}"
 
+/-- Custom 3-state error for testing `.consume` rotation recovery on domain `Except.error`. -/
+private inductive CustomErr : Type
+  | rejected
+  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+private instance : ErrorStatus CustomErr where toStatus | .rejected => .unprocessableEntity
+
+/-- Custom 3-state user-defined inductive verifying zero prescriptive session shape. -/
+private inductive CustomPhase : Type
+  | start | ready (user : String) | finished (user : String)
+  deriving DecidableEq, Repr, HasSchema
+
+service CustomThreeStateService (CustomPhase, .start) where
+  public where
+    ping : GET "ping" => PlainText
+  session where
+    begin : POST "begin" [Query "u" String] => String
+      | when .start | consume fun _ u ↦ .ready u
+    check : POST "check" [Query "ok" Bool] => Except CustomErr String
+      | when .ready u => u
+      | consume fun u r ↦ match r with | .ok _ => .ready u | .error _ => .ready u
+    mintChild : POST "child" => String
+      | when .ready u => u | spawn fun _ _ ↦ .finished "child"
+    status : GET "status" => String
+      | when .ready u => u
+    finish : POST "finish" => String
+      | when .ready u => u | consume fun u _ ↦ .finished u
+
+private def verifyAtomicSessionStore : IO (Option String) := do
+  let tag := PolyFunServer.Schema.base64UrlEncode (← IO.getRandomBytes 8)
+  let path : System.FilePath := s!"/tmp/polyfun-auth-tok-{tag}"
+  let store := SessionStore.atomicFile path TokenTextCodec.keyedTokenBounded
+  try
+    if (← store.load).isSome then return some "expected none for missing token file"
+    store.clear -- idempotent on missing file
+    let t : KeyedToken := ⟨"k1", "hi".toUTF8, "sig".toUTF8⟩
+    store.save t
+    let loaded ← store.load
+    if loaded != some t then return some "atomicFile round-trip mismatch"
+    IO.FS.writeFile path "   \n"
+    let emptyThrew ← try let _ ← store.load; pure false catch _ => pure true
+    if !emptyThrew then return some "expected empty file to throw"
+    IO.FS.writeFile path "not-a-valid-token!!!"
+    let corruptThrew ← try let _ ← store.load; pure false catch _ => pure true
+    if !corruptThrew then return some "expected corrupt file to throw"
+    store.clear
+    if (← store.load).isSome then return some "expected none after clear"
+    pure none
+  finally
+    try store.clear catch _ => pure ()
+
+private def storedSessionSpec : Spec :=
+  describe "Custom 3-state inductive with hmacKeyRing and SessionStore" do
+    it "persists rotated .consume tokens on domain/decode errors and leaves .spawn parent" do
+      let pruned ← IO.mkRef (0 : Nat)
+      let baseTs ← TokenStore.mkConcurrentRef (Time := Nat)
+      let ts : TokenStore IO Nat Nat :=
+        { baseTs with pruneExpired := fun _ ↦ do pruned.modify (· + 1); pure 0 }
+      let kr := KeyRing.single "k1" "custom-three-state-test-key-32b!".toUTF8
+      let srv : CustomThreeStateService.Server IO :=
+        { ping := pure "pong", begin := fun u ↦ pure u
+          check := fun u ok ↦ pure (if ok then .ok u else .error .rejected)
+          mintChild := fun u ↦ pure s!"child:{u}", status := fun u ↦ pure s!"ok:{u}"
+          finish := fun u ↦ pure s!"done:{u}" }
+      let app := PolyFunServer.Http.HttpApp.ofService CustomThreeStateService srv
+        (SessionAuth.hmacKeyRing (AuthConfig.constTtl 60) kr ts (pure 10) bearerCfg)
+      let store ← SessionStore.memory (Tok := KeyedToken)
+      let client ← CustomThreeStateService.testSessionClient TokenTextCodec.keyedTokenBounded
+        store app bearerCfg
+      shouldBe (← pruned.get) 1
+      match ← client.begin "alice" with
+      | .error e => fail s!"begin failed: {reprStr e}"
+      | .ok u => shouldBe u "alice"
+      -- Domain Except.error on .consume MUST save rotated token.
+      match ← client.check false with
+      | .ok (.error .rejected) => pure ()
+      | other => fail s!"expected domain rejected, got {reprStr other}"
+      let parentAfterErr ← store.load
+      match ← client.mintChild with
+      | .ok (childMsg, _) =>
+        shouldBe childMsg "child:alice"
+        -- .spawn MUST NOT overwrite parent token in store.
+        expect ((← store.load) == parentAfterErr)
+      | .error e => fail s!"mintChild failed: {reprStr e}"
+      -- Corrupt response body on .consume MUST still save rotated token before decoding fails.
+      let rawApp ← app.build
+      let corruptHandler : Handler IO (HttpWire HttpBody) := ⟨fun req ↦ do
+        let resp ← rawApp req
+        pure (if req.path == ["finish"] then { resp with body := .raw "text/plain" "bad".toUTF8 }
+              else resp)⟩
+      let corruptCli := CustomThreeStateService.sessionClient TokenTextCodec.keyedTokenBounded
+        store (PolyFunServer.Http.HttpClient.ofHandler corruptHandler) bearerCfg
+      let tokBeforeFinish ← store.load
+      match ← corruptCli.finish with
+      | .error (.decode _ _) => expect ((← store.load) != tokBeforeFinish)
+      | other => fail s!"expected decode error on corrupted finish, got {reprStr other}"
+      match ← verifyAtomicSessionStore with
+      | none => pure ()
+      | some msg => fail msg
+
 /-- `LSpec` suite for `PolyFunServer.Auth.Http`. -/
 def spec : Spec :=
   describe "Auth.Http" do
@@ -467,6 +566,7 @@ def spec : Spec :=
     recoverySpec
     errorPropagationSpec
     flatInlineSpec
+    storedSessionSpec
 
 -- 13. Typecheck `mkConcurrentRefBackend` instantiation in `IO`.
 def makeConcurrentServer : IO (Handler IO (HttpWire HttpBody)) := do

@@ -102,13 +102,19 @@ def ofAuthError {TokErr : Type} : AuthError TokErr RouteError → AuthErrorTag
 
 end AuthErrorTag
 
+/-- Exposed kernel-reducible `401 Unauthorized` check on `Std.Http.Status`. -/
+def isUnauthorizedStatus : Std.Http.Status → Bool
+  | .unauthorized => true
+  | .other c => c.code == 401
+  | _ => false
+
 /-- Render an `HttpError` tagged with `cfg.authErrorHeader` and, on `401 Unauthorized`,
 a `www-authenticate` challenge header when `cfg.scheme` is non-empty. -/
 def tagAuthErrorHeader (cfg : BearerConfig) (tag : String) (err : HttpError) :
     HttpResponse HttpBody :=
   let resp := err.toHttpResponse
   let wwwAuth :=
-    if err.status.toCode == 401 && !cfg.scheme.isEmpty then
+    if isUnauthorizedStatus err.status && !cfg.scheme.isEmpty then
       [("www-authenticate", cfg.scheme)]
     else
       []
@@ -383,9 +389,7 @@ theorem decodeBearerResponse_routeMiss_roundtrip (api : ApiSpec S S) (cfg : Bear
       simp only [tagAuthError, tagAuthErrorHeader, RouteError.toHttpError,
         HttpError.methodNotAllowed, HttpError.toHttpResponse, List.cons_append]
       rw [lookupHeader_cons_of_ne _ _ (by simpa [normalizeHeaderName, asciiToLower_idem] using hne)]
-      by_cases h401 :
-          (Std.Http.Status.methodNotAllowed.toCode == 401 && !cfg.scheme.isEmpty) = true <;>
-        simp [h401, lookupHeader, normalizeHeaderName, asciiToLower]
+      simp [isUnauthorizedStatus, lookupHeader, normalizeHeaderName, asciiToLower]
     simp [authErrorToHttpResponse, authErrorToHttpResponseWithHint, classifyRouteErrorWith,
       decodeBearerResponse, AuthErrorTag.ofRouteError, AuthErrorTag.toHeaderValue,
       AuthErrorTag.ofHeaderValue?, h, hAllow]

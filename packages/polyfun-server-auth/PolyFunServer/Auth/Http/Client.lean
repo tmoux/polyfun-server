@@ -1,13 +1,15 @@
 module
 
+public import Std.Sync.Mutex
 public import PolyFunServer.Auth.Http.Bearer
 public import PolyFunServer.Http.App
 
 /-!
-# Flat, `RespFamily`-driven session clients and `ServiceClient`
+# Flat, `RespFamily`-driven session clients, `SessionStore`, and `ServiceClient`
 
-Provides `SessionClientError`, `HttpClientError`, `toServiceWireHandler`, `SessionHandle`,
-`Endpoint.callSession`/`callHandleRecover`, `FlatSessionClientT`, and `ServiceClient`.
+Provides `SessionClientError`, `AuthClientError` (aliased to `PolyFunServer.Http.HttpClientError`),
+`SessionHandle`, `SessionStore` (`memory`, `atomicFile`), `Endpoint.callSessionDecode`,
+`Endpoint.callSession`/`callHandleRecover`, `ServiceClient`, and `StoredServiceClient`.
 -/
 
 @[expose] public section
@@ -28,28 +30,8 @@ inductive SessionClientError : Type where
   deriving BEq, Repr
 
 /-- Error type returned by `IO` `HttpClient`-backed `ServiceClient` calls. -/
-inductive HttpClientError : Type where
-  /-- Low-level TCP or HTTP/1.1 transport failure. -/
-  | transport (err : TransportError)
-  /-- Protocol-level authentication or routing error (`401`/`403`/`404`/`405`/`409`). -/
-  | auth (err : AuthError String RouteError)
-  /-- Server returned `429 Too Many Requests` with optional `retry-after`. -/
-  | rateLimited (retryAfter : Option String)
-  /-- Response payload failed typed decoding (or unexpected HTTP status). -/
-  | decode (status : Std.Http.Status) (err : DecodeError)
-  deriving Repr
-
-/-- Lift an `HttpClient` to a wire handler surfacing transport failures and `429 Retry-After`. -/
-@[simps]
-def _root_.PolyFunServer.Http.HttpClient.toServiceWireHandler (c : HttpClient) :
-    Handler (ExceptT HttpClientError IO) (HttpWire HttpBody) where
-  toFun req := ExceptT.mk do
-    match ← c.send req with
-    | .error err => pure (.error (.transport err))
-    | .ok resp =>
-      if resp.status.toCode == 429 then
-        pure (.error (.rateLimited (lookupHeader resp.headers "retry-after")))
-      else pure (.ok resp)
+abbrev AuthClientError : Type :=
+  PolyFunServer.Http.HttpClientError (AuthError String RouteError)
 
 /-- Client-side session handle indexing an opaque wire token by statically known state `state`. -/
 structure SessionHandle {S : Type} (Tok : Type) (state : S) where
@@ -77,21 +59,32 @@ variable (onDecode : Std.Http.Status → DecodeError → err)
 variable (sessClient : Handler m
   (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
 
-/-- Invoke a stateful endpoint, retaining rotated tokens on decode failure and rejecting missing
-successor tokens on `.consume`/`.spawn`. -/
-def _root_.PolyFunServer.Api.Endpoint.callSession (tok? : Option Tok) (s : S_in)
-    (p : RequestSpec.Params ep.parts) (pfx : List String := []) :
-    m (Except err (ep.Resp s p) × Option Tok) := do
+/-- Invoke a stateful endpoint using an arbitrary response decoder `dec`, firing `onNewTok` as
+soon as a successor token is received (even if `dec` subsequently fails), retaining rotated tokens,
+and rejecting missing successor tokens on `.consume`/`.spawn`. -/
+def _root_.PolyFunServer.Api.Endpoint.callSessionDecode {R : Type}
+    (dec : HttpResponse HttpBody → Except DecodeError R)
+    (tok? : Option Tok) (p : RequestSpec.Params ep.parts) (pfx : List String := [])
+    (onNewTok : Tok → m Unit := fun _ ↦ pure ()) :
+    m (Except err R × Option Tok) := do
   match ← sessClient ⟨tok?, ep.encodeRequestWithPrefix pfx p⟩ with
   | .error authErr => pure (.error (onAuth authErr), tok?)
   | .ok ⟨bodyResp, newTok?⟩ =>
     if ep.transition.usage.mintsToken && newTok?.isNone then
       pure (.error (onAuth (.badToken "missing successor session token")), tok?)
     else
+      if let some t := newTok? then onNewTok t
       let nextTok? := newTok?.or tok?
-      match ep.decodeResponse s p bodyResp with
+      match dec bodyResp with
       | .ok typedResp => pure (.ok typedResp, nextTok?)
       | .error decErr => pure (.error (onDecode bodyResp.status decErr), nextTok?)
+
+/-- Invoke a stateful endpoint, retaining rotated tokens on decode failure and rejecting missing
+successor tokens on `.consume`/`.spawn`. -/
+def _root_.PolyFunServer.Api.Endpoint.callSession (tok? : Option Tok) (s : S_in)
+    (p : RequestSpec.Params ep.parts) (pfx : List String := []) :
+    m (Except err (ep.Resp s p) × Option Tok) :=
+  ep.callSessionDecode onAuth onDecode sessClient (ep.decodeResponse s p) tok? p pfx
 
 /-- Effectful response recovery law for `.borrow` endpoints under `Endpoint.callSession`. -/
 theorem _root_.PolyFunServer.Api.Endpoint.callSession_map_ok [LawfulMonad m] [hl : ep.Lawful]
@@ -102,10 +95,12 @@ theorem _root_.PolyFunServer.Api.Endpoint.callSession_map_ok [LawfulMonad m] [hl
       (fun x ↦ .ok ⟨ep.encodeResponse x.1, x.2⟩) <$> k) :
     ep.callSession onAuth onDecode sessClient tok? s p pfx =
       (fun x ↦ (.ok x.1, x.2.or tok?)) <$> k := by
-  simp only [Endpoint.callSession, hok, hmint, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
-    map_eq_pure_bind, bind_assoc, pure_bind]
+  simp only [Endpoint.callSession, Endpoint.callSessionDecode, hok, hmint, Bool.false_and,
+    Bool.false_eq_true, ↓reduceIte, map_eq_pure_bind, bind_assoc, pure_bind]
   congr 1; funext ⟨resp, newTok?⟩
-  simp [Endpoint.decodeResponse, Endpoint.encodeResponse, (hl.respCodecLawful.at s p).decode_encode]
+  cases newTok? <;>
+    simp [Endpoint.decodeResponse, Endpoint.encodeResponse,
+      (hl.respCodecLawful.at s p).decode_encode]
 
 /-- Pure-step response recovery law for `Endpoint.callSession`. -/
 theorem _root_.PolyFunServer.Api.Endpoint.callSession_ok [LawfulMonad m] [hl : ep.Lawful]
@@ -118,12 +113,12 @@ theorem _root_.PolyFunServer.Api.Endpoint.callSession_ok [LawfulMonad m] [hl : e
   cases newTok? with
   | none =>
     cases hm : ep.transition.usage.mintsToken
-    · simp [Endpoint.callSession, hok, hm, Endpoint.decodeResponse, Endpoint.encodeResponse,
-        (hl.respCodecLawful.at s p).decode_encode]
+    · simp [Endpoint.callSession, Endpoint.callSessionDecode, hok, hm, Endpoint.decodeResponse,
+        Endpoint.encodeResponse, (hl.respCodecLawful.at s p).decode_encode]
     · simp [hm] at hnew
   | some t =>
-    simp [Endpoint.callSession, hok, Endpoint.decodeResponse, Endpoint.encodeResponse,
-      (hl.respCodecLawful.at s p).decode_encode]
+    simp [Endpoint.callSession, Endpoint.callSessionDecode, hok, Endpoint.decodeResponse,
+      Endpoint.encodeResponse, (hl.respCodecLawful.at s p).decode_encode]
 
 /-- Auth-error propagation law for `Endpoint.callSession`. -/
 theorem _root_.PolyFunServer.Api.Endpoint.callSession_error [LawfulMonad m]
@@ -132,7 +127,7 @@ theorem _root_.PolyFunServer.Api.Endpoint.callSession_error [LawfulMonad m]
     (herr : sessClient ⟨tok?, ep.encodeRequestWithPrefix pfx p⟩ = pure (.error authErr)) :
     ep.callSession onAuth onDecode sessClient tok? s p pfx =
       pure (.error (onAuth authErr), tok?) := by
-  simp [Endpoint.callSession, herr]
+  simp [Endpoint.callSession, Endpoint.callSessionDecode, herr]
 
 /-- Invoke an endpoint on a `SessionHandle Tok s`, retaining rotated tokens on decode failure. -/
 def _root_.PolyFunServer.Api.Endpoint.callHandleRecover
@@ -195,20 +190,18 @@ end LowLevel
 def tokInToOption {Tok : Type} : (u : TokenUsage) → Endpoint.ClientTokIn Tok u → Option Tok
   | .borrow, t => some t | .consume, t? | .spawn, t? => t?
 
-/-- Finish a flat client call, requiring a successor token on minting transitions (`.borrow`
-ignores `newTok?`). -/
-def finishFlatClient {Tok err R : Type}
-    (onAuth : AuthError String RouteError → err) (val : R) (newTok? : Option Tok) :
+/-- Finish a flat client call, pairing the minted token on `.consume`/`.spawn`. -/
+def pairFlatResult {Tok err R : Type}
+    (onAuth : AuthError String RouteError → err) (val : R) (nextTok? : Option Tok) :
     (u : TokenUsage) → Except err (Endpoint.ClientResp Tok R u)
   | .borrow => .ok val
   | .consume | .spawn =>
-    match newTok? with
+    match nextTok? with
     | some t => .ok (val, t)
     | none => .error (onAuth (.badToken "missing successor session token"))
 
-/-- Execute one flat session request. On decode failure after `.consume`/`.spawn`, any rotated
-successor token is discarded; use `Endpoint.callHandleRecover` when recovery is required. -/
-def callFlatCore {A B Tok err R : Type} {m : Type → Type v} [Monad m]
+/-- Execute one flat session request via `Endpoint.callSessionDecode`. -/
+def callFlatSession {A B Tok err R : Type} {m : Type → Type v} [Monad m]
     (ep : Endpoint A B) (dec : HttpResponse HttpBody → Except DecodeError R)
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
@@ -216,13 +209,11 @@ def callFlatCore {A B Tok err R : Type} {m : Type → Type v} [Monad m]
       (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
     (tokIn : Endpoint.ClientTokIn Tok ep.transition.usage)
     (p : RequestSpec.Params ep.parts) (pfx : List String) :
-    m (Except err (Endpoint.ClientResp Tok R ep.transition.usage)) :=
-  ExceptT.run do
-    let acc? ← sessClient
-      ⟨tokInToOption ep.transition.usage tokIn, ep.encodeRequestWithPrefix pfx p⟩
-    let ⟨resp, newTok?⟩ ← ExceptT.mk (pure (acc?.mapError onAuth))
-    let val ← ExceptT.mk (pure ((dec resp).mapError (onDecode resp.status)))
-    ExceptT.mk (pure (finishFlatClient onAuth val newTok? ep.transition.usage))
+    m (Except err (Endpoint.ClientResp Tok R ep.transition.usage)) := do
+  match ← ExceptT.run (ep.callSessionDecode onAuth onDecode sessClient dec
+      (tokInToOption ep.transition.usage tokIn) p pfx) with
+  | .error e => pure (.error e)
+  | .ok (res, nextTok?) => pure (res.bind fun v ↦ pairFlatResult onAuth v nextTok? _)
 
 /-- Flat session client type: `.const` omits context; `.dep F` takes unindexed `a : A` validated
 on decode rather than sent on the wire. -/
@@ -251,11 +242,11 @@ def _root_.PolyFunServer.Api.Endpoint.toFlatSessionClient {S_in S_out A B Tok er
   | .const _ => by
     simp only [Endpoint.FlatSessionClientT, hrf]
     exact fun tokIn ↦ Endpoint.mkParam (m := fun β ↦ m (Except err β)) fun p ↦
-      callFlatCore ep (ep.decodeResponseConst hrf) onAuth onDecode sessClient tokIn p pfx
+      callFlatSession ep (ep.decodeResponseConst hrf) onAuth onDecode sessClient tokIn p pfx
   | .dep _ => by
     simp only [Endpoint.FlatSessionClientT, hrf]
     exact fun tokIn a ↦ Endpoint.mkParam (m := fun β ↦ m (Except err β)) fun p ↦
-      callFlatCore ep (by simpa [Endpoint.Resp, hrf] using ep.decodeResponse a p)
+      callFlatSession ep (by simpa [Endpoint.Resp, hrf] using ep.decodeResponse a p)
         onAuth onDecode sessClient tokIn p pfx
 
 /-- Derive a flat session client tree over an `ApiSpec`. -/
@@ -280,7 +271,8 @@ def _root_.PolyFunServer.Api.ApiSpec.toFlatSessionClientAux {P Q Tok err : Type}
       (fun o ↦ tr (StateOptic.comp (StateOptic.ofPair p u) o)) pfx
 
 /-- Unified typed HTTP client joining public and session route records via `ServiceJoin`.
-Use `Endpoint.callHandleRecover` if you must retain rotated tokens on decode failure. -/
+Use `Endpoint.callHandleRecover` or `StoredServiceClient` to retain rotated tokens on decode
+failure. -/
 abbrev ServiceClient (m : Type → Type v) (Tok err : Type)
     {G₁ G₂ : Type 1} {S : Type} [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S]
     [sj : ServiceJoin.{v} G₁ G₂ S] (pubRoutes : G₁) (sessRoutes : G₂) : Type v :=
@@ -321,9 +313,28 @@ def _root_.PolyFunServer.Api.VerifiedServiceGroup.client
     [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
     (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
     (tokCodec : TokenTextCodec Tok) (http : HttpClient) (bearer : BearerConfig := {}) :
-    ServiceClient IO Tok HttpClientError pubRoutes sessRoutes :=
+    ServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
   ServiceClient.ofGroups pubRoutes sessRoutes bearer tokCodec
-    HttpClientError.auth HttpClientError.decode http.toServiceWireHandler svc.publicFocusFree
+    HttpClientError.auth HttpClientError.decode http.toTypedWireHandler svc.publicFocusFree
+
+/-- Derive a loopback `IO` `ServiceClient` targeting `127.0.0.1:port`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.loopbackClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (port : UInt16) (bearer : BearerConfig := {}) :
+    ServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
+  svc.client tokCodec (HttpClient.loopback port) bearer
+
+/-- Bracket an `IO` action with a pooled loopback `ServiceClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.withLoopbackClient
+    {α S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (port : UInt16)
+    (f : ServiceClient IO Tok AuthClientError pubRoutes sessRoutes → IO α)
+    (bearer : BearerConfig := {}) : IO α :=
+  HttpClient.withLoopbackPool port fun http ↦ f (svc.client tokCodec http bearer)
 
 /-- Build an `HttpApp` and return a zero-socket in-memory `ServiceClient`. -/
 def _root_.PolyFunServer.Api.VerifiedServiceGroup.testClient
@@ -331,7 +342,229 @@ def _root_.PolyFunServer.Api.VerifiedServiceGroup.testClient
     [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
     (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
     (tokCodec : TokenTextCodec Tok) (app : HttpApp) (bearer : BearerConfig := {}) :
-    IO (ServiceClient IO Tok HttpClientError pubRoutes sessRoutes) := do
+    IO (ServiceClient IO Tok AuthClientError pubRoutes sessRoutes) := do
   pure (svc.client tokCodec (← HttpClient.ofApp app) bearer)
+
+/-! ## `SessionStore`-backed clients with automatic `.consume` rotation persistence -/
+
+/-- Client-side persistence backend for an opaque session token `Tok`. Never clears automatically
+on any domain state; callers invoke `clear` explicitly (e.g. after logout). -/
+structure SessionStore (m : Type → Type v) (Tok : Type) where
+  /-- Load the currently persisted session token, if any. -/
+  load : m (Option Tok)
+  /-- Persist a newly minted or rotated session token. -/
+  save : Tok → m Unit
+  /-- Explicitly remove any persisted session token. -/
+  clear : m Unit
+
+namespace SessionStore
+
+/-- Thread-safe in-memory `SessionStore` backed by a `Std.Mutex (Option Tok)`. -/
+def memory {Tok : Type} (initial : Option Tok := none) : IO (SessionStore IO Tok) := do
+  let ref : Std.Mutex (Option Tok) ← Std.Mutex.new initial
+  pure
+    { load := ref.atomically get
+      save := fun tok ↦ ref.atomically (set (some tok))
+      clear := ref.atomically (set (none : Option Tok)) }
+
+/-- Owner-only (`0600`) atomic file-backed `SessionStore`. Writes inside an exclusive `0700`
+temporary directory before atomic rename so no non-owner process can open the temp file before
+permissions apply. Concurrent cross-process `save` calls are last-writer-wins. -/
+def atomicFile {Tok : Type} (path : System.FilePath) (tokCodec : TokenTextCodec Tok) :
+    SessionStore IO Tok where
+  load := do
+    let raw? ←
+      try pure (some (← IO.FS.readFile path))
+      catch
+        | .noFileOrDirectory .. => pure none
+        | err => throw err
+    let some raw := raw? | return none
+    let txt := raw.trimAscii.toString
+    if txt.isEmpty then
+      throw (IO.userError s!"corrupted session token in {path}: empty token file")
+    match tokCodec.ofText txt with
+    | .ok tok => pure (some tok)
+    | .error e => throw (IO.userError s!"corrupted session token in {path}: {e}")
+  save tok := do
+    let tag := base64UrlEncode (← IO.getRandomBytes 8)
+    let tmpDir : System.FilePath := s!"{path.toString}.tmpd.{tag}"
+    let tmp := tmpDir / "tok"
+    IO.FS.createDir tmpDir
+    try
+      IO.setAccessRights tmpDir { user := { read := true, write := true, execution := true } }
+      IO.FS.writeFile tmp ""
+      IO.setAccessRights tmp { user := { read := true, write := true } }
+      IO.FS.writeFile tmp (tokCodec.toText tok)
+      IO.FS.rename tmp path
+      IO.FS.removeDir tmpDir
+    catch err =>
+      try IO.FS.removeFile tmp catch _ => pure ()
+      try IO.FS.removeDir tmpDir catch _ => pure ()
+      throw err
+  clear :=
+    try IO.FS.removeFile path
+    catch
+      | .noFileOrDirectory .. => pure ()
+      | err => throw err
+
+end SessionStore
+
+/-- Stored-session return type: `.borrow`/`.consume` return `R`; `.spawn` returns `R × Tok`
+without overwriting the stored parent token. -/
+@[reducible] def _root_.PolyFunServer.Api.Endpoint.StoredResp (Tok R : Type) : TokenUsage → Type
+  | .borrow | .consume => R
+  | .spawn => R × Tok
+
+/-- Finish a stored-session call, returning the child token on `.spawn`. -/
+def pairStoredResult {Tok err R : Type}
+    (onAuth : AuthError String RouteError → err) (val : R) (nextTok? : Option Tok) :
+    (u : TokenUsage) → Except err (Endpoint.StoredResp Tok R u)
+  | .borrow | .consume => .ok val
+  | .spawn =>
+    match nextTok? with
+    | some t => .ok (val, t)
+    | none => .error (onAuth (.badToken "missing successor session token"))
+
+/-- Execute one stored-session request. On `.consume`, always calls `store.save` on any server-
+returned successor token BEFORE decoding `bodyResp` (preserving rotated tokens across decode errors
+and domain `Except.error` values). On `.spawn`, never overwrites `store`. -/
+def callStoredSession {A B Tok err R : Type} {m : Type → Type v} [Monad m]
+    (ep : Endpoint A B) (dec : HttpResponse HttpBody → Except DecodeError R)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (store : SessionStore m Tok)
+    (sessClient : Handler (ExceptT err m)
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (p : RequestSpec.Params ep.parts) (pfx : List String) :
+    m (Except err (Endpoint.StoredResp Tok R ep.transition.usage)) := do
+  let tok? ← store.load
+  let onNewTok : Tok → ExceptT err m Unit :=
+    match ep.transition.usage with
+    | .consume => fun t ↦ ExceptT.lift (store.save t)
+    | .borrow | .spawn => fun _ ↦ pure ()
+  match ← ExceptT.run (ep.callSessionDecode onAuth onDecode sessClient dec tok? p pfx onNewTok) with
+  | .error e => pure (.error e)
+  | .ok (res, nextTok?) => pure (res.bind fun v ↦ pairStoredResult onAuth v nextTok? _)
+
+/-- Stored-session client endpoint type (loads bearer token from `SessionStore` automatically). -/
+@[reducible] def _root_.PolyFunServer.Api.Endpoint.StoredSessionClientT
+    (m : Type → Type v) (Tok err : Type) {S_in S_out A B : Type}
+    (_ : StateOptic S_in S_out A B) (ep : Endpoint A B) : Type v :=
+  match ep.respFamily with
+  | .const R =>
+    Endpoint.ParamHandlerT (fun β ↦ m (Except err β)) ep.parts
+      (fun _ ↦ Endpoint.StoredResp Tok R ep.transition.usage)
+  | .dep F =>
+    (a : A) → Endpoint.ParamHandlerT (fun β ↦ m (Except err β)) ep.parts
+      (fun p ↦ Endpoint.StoredResp Tok (F a p) ep.transition.usage)
+
+/-- Derive a stored-session client for a single endpoint. -/
+def _root_.PolyFunServer.Api.Endpoint.toStoredSessionClient {S_in S_out A B Tok err : Type}
+    {m : Type → Type v} [Monad m] (ep : Endpoint A B) (optic : StateOptic S_in S_out A B)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (store : SessionStore m Tok)
+    (sessClient : Handler (ExceptT err m)
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError))
+    (pfx : List String := []) : Endpoint.StoredSessionClientT m Tok err optic ep :=
+  match hrf : ep.respFamily with
+  | .const _ => by
+    simp only [Endpoint.StoredSessionClientT, hrf]
+    exact Endpoint.mkParam (m := fun β ↦ m (Except err β)) fun p ↦
+      callStoredSession ep (ep.decodeResponseConst hrf) onAuth onDecode store sessClient p pfx
+  | .dep _ => by
+    simp only [Endpoint.StoredSessionClientT, hrf]
+    exact fun a ↦ Endpoint.mkParam (m := fun β ↦ m (Except err β)) fun p ↦
+      callStoredSession ep (by simpa [Endpoint.Resp, hrf] using ep.decodeResponse a p)
+        onAuth onDecode store sessClient p pfx
+
+/-- Derive a stored-session client tree over an `ApiSpec`. -/
+def _root_.PolyFunServer.Api.ApiSpec.toStoredSessionClientAux {P Q Tok err : Type}
+    {m : Type → Type v} [Monad m]
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (store : SessionStore m Tok)
+    (sessClient : Handler (ExceptT err m)
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)) :
+    ∀ {S_in S_out : Type} (api : ApiSpec S_in S_out)
+      (tr : ∀ {A B : Type}, StateOptic S_in S_out A B → StateOptic P Q A B), List String →
+      api.MapAlt fun o e ↦ Endpoint.StoredSessionClientT m Tok err (tr o) e
+  | _, _, .empty, _, _ => PUnit.unit
+  | _, _, .ep e, tr, pfx =>
+    e.toStoredSessionClient (tr StateOptic.id) onAuth onDecode store sessClient pfx
+  | _, _, .alt l r, tr, pfx =>
+    ⟨l.toStoredSessionClientAux onAuth onDecode store sessClient tr pfx,
+     r.toStoredSessionClientAux onAuth onDecode store sessClient tr pfx⟩
+  | _, _, .prefixPath segs inner, tr, pfx =>
+    inner.toStoredSessionClientAux onAuth onDecode store sessClient tr (pfx ++ segs)
+  | _, _, .focusOptic p u _ inner, tr, pfx | _, _, .focus p u inner, tr, pfx =>
+    inner.toStoredSessionClientAux onAuth onDecode store sessClient
+      (fun o ↦ tr (StateOptic.comp (StateOptic.ofPair p u) o)) pfx
+
+/-- Unified typed HTTP client backed by a `SessionStore` that loads tokens automatically and
+persists rotated `.consume` tokens even on decode or domain errors. -/
+abbrev StoredServiceClient (m : Type → Type v) (Tok err : Type)
+    {G₁ G₂ : Type 1} {S : Type} [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S]
+    [sj : ServiceJoin.{v} G₁ G₂ S] (pubRoutes : G₁) (sessRoutes : G₂) : Type v :=
+  sj.Joined pubRoutes sessRoutes
+    (fun _ ep ↦ ep.HandlerT (fun β ↦ m (Except err β)))
+    (Endpoint.StoredSessionClientT m Tok err)
+
+/-- Build a `StoredServiceClient` from named `ApiGroup`s, a `SessionStore`, and a wire handler. -/
+def StoredServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
+    [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v} G₂ S S]
+    [sj : ServiceJoin.{v} G₁ G₂ S]
+    {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
+    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) (store : SessionStore m Tok)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler (ExceptT err m) (HttpWire HttpBody))
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by rfl) :
+    StoredServiceClient m Tok err pubRoutes sessRoutes :=
+  sj.mkJoined
+    (inst₁.ofAlt ((HasApiSpec.toApiSpec pubRoutes).toFlatPublicClientAux onDecode wire [] hff))
+    (inst₂.ofAlt ((HasApiSpec.toApiSpec sessRoutes).toStoredSessionClientAux
+      onAuth onDecode store ((bearerClientMiddleware cfg tokCodec).apply wire) id []))
+
+/-- Derive an `IO` `StoredServiceClient` over an `HttpClient` and `SessionStore`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.sessionClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok)
+    (http : HttpClient) (bearer : BearerConfig := {}) :
+    StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
+  StoredServiceClient.ofGroups pubRoutes sessRoutes bearer tokCodec store
+    HttpClientError.auth HttpClientError.decode http.toTypedWireHandler svc.publicFocusFree
+
+/-- Derive a loopback `IO` `StoredServiceClient` targeting `127.0.0.1:port`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.loopbackSessionClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok)
+    (port : UInt16) (bearer : BearerConfig := {}) :
+    StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
+  svc.sessionClient tokCodec store (HttpClient.loopback port) bearer
+
+/-- Bracket an `IO` action with a pooled loopback `StoredServiceClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.withLoopbackSessionClient
+    {α S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok) (port : UInt16)
+    (f : StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes → IO α)
+    (bearer : BearerConfig := {}) : IO α :=
+  HttpClient.withLoopbackPool port fun http ↦ f (svc.sessionClient tokCodec store http bearer)
+
+/-- Build an `HttpApp` and return an in-memory `StoredServiceClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.testSessionClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok)
+    (app : HttpApp) (bearer : BearerConfig := {}) :
+    IO (StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes) := do
+  pure (svc.sessionClient tokCodec store (← HttpClient.ofApp app) bearer)
 
 end PolyFunServer.Auth

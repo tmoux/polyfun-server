@@ -43,8 +43,8 @@ def mountMiddleware {S : Type}
   let pubTrie := RouteTrie.compile publicApi
   let sessTrie := RouteTrie.compile sessionApi
   { toFun := fun req ↦
-      match pubTrie.matchRequestAt PUnit.unit req with
-      | .ok _ | .badRequest _ => FreeM.lift (P := HttpWire HttpBody + HttpWire HttpBody) (.inl req)
+      match pubTrie.routeHintIgnoringGuards req with
+      | .matched => FreeM.lift (P := HttpWire HttpBody + HttpWire HttpBody) (.inl req)
       | .methodNotAllowed m1 =>
         match sessTrie.routeHintIgnoringGuards req with
         | .matched => FreeM.lift (P := HttpWire HttpBody + HttpWire HttpBody) (.inr req)
@@ -61,8 +61,8 @@ theorem mountMiddleware_withinCharge {S : Type}
     (mountMiddleware publicApi sessionApi bearerCfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
   intro req
   simp only [mountMiddleware_apply]
-  cases (RouteTrie.compile publicApi).matchRequestAt PUnit.unit req with
-  | ok _ | badRequest _ | notFound => simp
+  cases (RouteTrie.compile publicApi).routeHintIgnoringGuards req with
+  | matched | notFound => simp
   | methodNotAllowed _ =>
     cases (RouteTrie.compile sessionApi).routeHintIgnoringGuards req <;> simp
 
@@ -101,25 +101,26 @@ theorem mountMiddleware_disjoint {S : Type}
   obtain ⟨ep, hmem, hm, hp⟩ := ApiSpec.matchRequestAt_witness sessionApi s req r hmatch
   have hhint := routeHint_matched_of_matchRequestAt_ok sessionApi s req r hmatch
   simp only [ApiSpec.DisjointWith, List.all_eq_true] at hdisj
-  have hnoPub := ApiSpec.matchRequestAt_not_matched_of_disjoint publicApi PUnit.unit req
-    (RoutePattern.ofMounted ep) ⟨hm, hp⟩
-    (fun e₁ he₁ ↦
-      (RoutePattern.disjoint_symm _ _).symm ▸ hdisj e₁ (List.mem_filter.mp he₁).1 ep hmem)
   simp only [mountMiddleware_apply]
-  cases hP : (RouteTrie.compile publicApi).matchRequestAt PUnit.unit req with
-  | ok v =>
-    obtain ⟨e₁, he₁, _, hm₁, hp₁⟩ :=
-      RouteTrie.matchRequestAt_compile_ok_witness publicApi PUnit.unit req v hP
-    have hdisj₁ := hdisj e₁ he₁ ep hmem
-    simp only [RoutePattern.disjoint, RoutePattern.ofMounted, MountedEndpoint.routePattern,
-      Bool.or_eq_true] at hdisj₁
-    rcases hdisj₁ with hmne | hpd
-    · exact absurd (hm₁.trans hm) (of_decide_eq_true hmne)
-    · dsimp only [RoutePattern.ofMounted, MountedEndpoint.routePattern] at hp
-      exact absurd hp (by rw [PathPattern.not_matches_of_disjoint hpd hp₁]; decide)
-  | badRequest e =>
-    rw [RouteTrie.matchRequestAt_compile_eq] at hP
-    exact absurd hP (hnoPub.2 e)
+  cases hP : (RouteTrie.compile publicApi).routeHintIgnoringGuards req with
+  | matched =>
+    rw [RouteTrie.routeHintIgnoringGuards_compile_eq] at hP
+    unfold ApiSpec.routeHintIgnoringGuards at hP
+    dsimp only at hP
+    split at hP
+    · cases hP
+    · split at hP
+      · rename_i hany
+        obtain ⟨e₁, he₁F, hm₁⟩ := List.any_eq_true.mp hany
+        obtain ⟨he₁, hp₁⟩ := List.mem_filter.mp he₁F
+        have hdisj₁ := hdisj e₁ he₁ ep hmem
+        simp only [RoutePattern.disjoint, RoutePattern.ofMounted, MountedEndpoint.routePattern,
+          Bool.or_eq_true] at hdisj₁
+        rcases hdisj₁ with hmne | hpd
+        · exact absurd ((of_decide_eq_true hm₁).trans hm) (of_decide_eq_true hmne)
+        · dsimp only [RoutePattern.ofMounted, MountedEndpoint.routePattern] at hp
+          exact absurd hp (by rw [PathPattern.not_matches_of_disjoint hpd hp₁]; decide)
+      · cases hP
   | methodNotAllowed _ => simp [hhint]
   | notFound => rfl
 
@@ -165,6 +166,8 @@ an `IO` HTTP wire handler. -/
 structure SessionAuth {S : Type} (svc : VerifiedService S) where
   /-- Bearer header configuration shared with `mountPublicAndSession`. -/
   bearer : BearerConfig := {}
+  /-- Optional startup hook run once when `HttpApp.ofService` builds (e.g. nullifier pruning). -/
+  onStartup : IO Unit := pure ()
   /-- Compile the application's session server into a wire-level HTTP handler. -/
   buildSession : svc.protocol.Server IO → IO (Handler IO (HttpWire HttpBody))
 
@@ -173,14 +176,16 @@ namespace SessionAuth
 /-- Standard HMAC/keyed-token session backend wiring `AuthInfra`, `Auth.compile`, and
 `bearerServerMiddleware`. -/
 def hmac {S Id Time : Type} [LE Time] [DecidableLE Time]
-    (svc : VerifiedService S) (authCfg : AuthConfig S Time)
+    {svc : VerifiedService S} (authCfg : AuthConfig S Time)
     (clock : IO Time) (nullifier : Handler IO (NullifierE Id Time))
     (issue : Handler IO (IssueE S Time KeyedToken))
     (sealer : Sealer (TokenClaims S Id Time) KeyedToken Unit (SealError DecodeError))
     (bearer : BearerConfig := {})
-    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedTokenBounded) :
+    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedTokenBounded)
+    (onStartup : IO Unit := pure ()) :
     SessionAuth svc where
   bearer := bearer
+  onStartup := onStartup
   buildSession srv := do
     let infra : AuthInfra IO S Id Time KeyedToken (SealError DecodeError) :=
       { clock := ⟨fun _ ↦ clock⟩
@@ -190,6 +195,18 @@ def hmac {S Id Time : Type} [LE Time] [DecidableLE Time]
     let backend := infra.withServer srv
     pure <| ((bearerServerMiddleware svc.sessionApi bearer tokCodec).andThen
       (compile authCfg svc.toProtocolCodec)).apply backend
+
+/-- Turnkey HMAC `KeyRing` session backend constructing `Sealer.hmacKeyRing` internally, wiring
+`store : TokenStore IO Nat Nat`, and pruning expired nullifiers on startup. -/
+def hmacKeyRing {S : Type} [HasSchema S] {svc : VerifiedService S}
+    (authCfg : AuthConfig S Nat) (keyRing : KeyRing) (store : TokenStore IO Nat Nat)
+    (clock : IO Nat := PolyFunServer.Http.systemSecondsClock)
+    (bearer : BearerConfig := {})
+    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedTokenBounded) :
+    SessionAuth svc :=
+  let sealer := Sealer.hmacKeyRing keyRing (ByteCodec.binary (TokenClaims S Nat Nat))
+  SessionAuth.hmac authCfg clock store.nullifier (store.issueHandler sealer (fun _ ↦ pure ()))
+    sealer bearer tokCodec (onStartup := do let _ ← store.pruneExpired (← clock))
 
 end SessionAuth
 
@@ -205,6 +222,7 @@ def _root_.PolyFunServer.Http.HttpApp.ofService {S : Type} {G₁ G₂ : Type 1}
     let pub := (httpServer svc.publicApi).apply
       (ApiGroup.toPFunctorHandler (svc.pubServer handlers))
     let sess ← auth.buildSession (ApiGroup.toServer (svc.sessServer handlers))
+    auth.onStartup
     pure (mountPublicAndSession svc.publicApi svc.sessionApi pub sess auth.bearer)
 
 end PolyFunServer.Auth

@@ -72,7 +72,7 @@ def vaultApp (store : VaultStore) (cfg : VaultServerConfig) : HttpApp :=
   let policy := cfg.toRateLimitConfig.toPolicy
     (VaultService.policyMatcher (vaultRatePolicies cfg.authRequestCost))
   HttpApp.ofService VaultService (vaultHandlers store cfg.wallClockSec)
-      (SessionAuth.hmac VaultService (vaultAuthConfig cfg.tokenTtlSeconds) cfg.wallClockSec
+      (SessionAuth.hmac (vaultAuthConfig cfg.tokenTtlSeconds) cfg.wallClockSec
         store.nullifierHandler (store.issueHandler sealer) sealer cfg.bearer)
     |>.onStartup (do let _ ← store.pruneExpiredNullifiers (← cfg.wallClockSec))
     |>.withThrottle policy cfg.monoClockMs

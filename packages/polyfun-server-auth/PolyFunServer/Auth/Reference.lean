@@ -8,7 +8,9 @@ public import PolyFunServer.Seal
 # Reference handlers for auth infrastructure effects
 
 Provides both pure in-memory stateful handlers (`refNullifier`, `refIssue`, `refInfra`,
-`refBackend`) and thread-safe `Std.Mutex RefStore` `IO` handlers (`AuthInfra.concurrentRef`,
+`refBackend`), the typeclass-free `TokenStore` interface (`TokenStore.issueHandler`,
+`TokenStore.concurrentRef`, `TokenStore.mkConcurrentRef`, where `concurrentRef.pruneExpired` is a
+no-op), and thread-safe `Std.Mutex RefStore` `IO` handlers (`AuthInfra.concurrentRef`,
 `VerifierAuthInfra.concurrentRef`, `concurrentRefInfra`, `concurrentRefBackend`,
 `mkConcurrentRefBackend`).
 -/
@@ -77,6 +79,48 @@ def refBackend {m : Type → Type v} [Monad m] {S Time Tok Seed Err : Type}
     (Handler.Stateful.lift (WithCtx.ignoring (Option (TokenClaims S Nat Time)) srv))
     (refInfra clock B seed)
 
+/-- Reusable revocation, ID-allocation, and expiry-pruning backend for session tokens. -/
+structure TokenStore (m : Type → Type v) (Id Time : Type) where
+  /-- Atomic burn and read-only check handler for revocation identifiers. -/
+  nullifier : Handler m (NullifierE Id Time)
+  /-- Read-only revocation check handler (defaults to `nullifier (.check id)`). -/
+  revocationCheck : Handler m (RevocationCheckE Id) := ⟨fun id ↦ nullifier (.check id)⟩
+  /-- Allocate a fresh revocation identifier. -/
+  nextId : m Id
+  /-- Prune expired revocation entries up to the given timestamp (returns count removed). -/
+  pruneExpired : Time → m Nat
+
+/-- Build an `IssueE` handler using `ts.nextId` and a caller-supplied `Sealer` and seed source. -/
+@[simps]
+def TokenStore.issueHandler {m : Type → Type v} [Monad m] {S Id Time Tok Seed Err : Type}
+    (ts : TokenStore m Id Time) (sealer : Sealer (TokenClaims S Id Time) Tok Seed Err)
+    (seed : Id → m Seed) : Handler m (IssueE S Time Tok) where
+  toFun q := do
+    let id ← ts.nextId
+    let sd ← seed id
+    pure (sealer.mint ⟨q.1, id, q.2⟩ sd)
+
+/-- Thread-safe in-memory `TokenStore` backed by a `Std.Mutex RefStore`. -/
+def TokenStore.concurrentRef {Time : Type} (store : Std.Mutex RefStore) :
+    TokenStore IO Nat Time where
+  nullifier := ⟨fun
+    | .burn id _ => store.atomically do
+      let st ← get
+      if id ∈ st.spent then pure .spent
+      else set { st with spent := id :: st.spent }; pure .fresh
+    | .check id => store.atomically do
+      let st ← get
+      pure (if id ∈ st.spent then .spent else .fresh)⟩
+  nextId := store.atomically do
+    let st ← get
+    set { st with counter := st.counter + 1 }
+    pure st.counter
+  pruneExpired _ := pure 0
+
+/-- Allocate a fresh `Std.Mutex RefStore`-backed `TokenStore` in `IO`. -/
+def TokenStore.mkConcurrentRef {Time : Type} : IO (TokenStore IO Nat Time) := do
+  pure (TokenStore.concurrentRef (← Std.Mutex.new ({} : RefStore)))
+
 /-! ## Concurrent `Std.Mutex` reference `IO` backends -/
 
 /-- Thread-safe in-memory reference `AuthInfra` backed by a `Std.Mutex RefStore`.
@@ -85,38 +129,23 @@ tokens). -/
 def AuthInfra.concurrentRef {S Time Tok Seed Err : Type}
     (store : Std.Mutex RefStore) (clock : IO Time)
     (B : Sealer (TokenClaims S Nat Time) Tok Seed Err) (seed : Nat → Seed) :
-    AuthInfra IO S Nat Time Tok Err where
-  clock := ⟨fun _ ↦ clock⟩
-  nullifier := ⟨fun
-    | .burn id _ => store.atomically do
-      let st ← get
-      if id ∈ st.spent then
-        pure .spent
-      else
-        set { st with spent := id :: st.spent }
-        pure .fresh
-    | .check id => store.atomically do
-      let st ← get
-      pure (if id ∈ st.spent then .spent else .fresh)⟩
-  issue := ⟨fun q ↦ do
-    let id ← store.atomically do
-      let st ← get
-      set { st with counter := st.counter + 1 }
-      pure st.counter
-    pure (B.mint ⟨q.1, id, q.2⟩ (seed id))⟩
-  verify := ⟨fun tok ↦ pure (B.verify tok)⟩
+    AuthInfra IO S Nat Time Tok Err :=
+  let ts : TokenStore IO Nat Time := TokenStore.concurrentRef store
+  { clock := ⟨fun _ ↦ clock⟩
+    nullifier := ts.nullifier
+    issue := ts.issueHandler B (fun id ↦ pure (seed id))
+    verify := ⟨fun tok ↦ pure (B.verify tok)⟩ }
 
 /-- Thread-safe read-only `VerifierAuthInfra` backed by a `Std.Mutex RefStore` (never burns or
 mints tokens). -/
 def VerifierAuthInfra.concurrentRef {S Time Tok Seed Err : Type}
     (store : Std.Mutex RefStore) (clock : IO Time)
     (B : Sealer (TokenClaims S Nat Time) Tok Seed Err) :
-    VerifierAuthInfra IO S Nat Time Tok Err where
-  clock := ⟨fun _ ↦ clock⟩
-  checkNullifier := ⟨fun id ↦ store.atomically do
-    let st ← get
-    pure (if id ∈ st.spent then .spent else .fresh)⟩
-  verify := ⟨fun tok ↦ pure (B.verify tok)⟩
+    VerifierAuthInfra IO S Nat Time Tok Err :=
+  let ts : TokenStore IO Nat Time := TokenStore.concurrentRef store
+  { clock := ⟨fun _ ↦ clock⟩
+    checkNullifier := ts.revocationCheck
+    verify := ⟨fun tok ↦ pure (B.verify tok)⟩ }
 
 /-- Thread-safe in-memory reference `IO` handler for `Infra` backed by a `Std.Mutex RefStore`. -/
 def concurrentRefInfra {S Time Tok Seed Err : Type}

@@ -9,7 +9,7 @@ public import PolyFunServer.Auth
 /-!
 # Shared SQLite store and persistent authentication effect handlers
 
-Provides reusable `leansqlite` primitives protected by `Std.Mutex SQLite` with WAL journaling,
+Provides reusable SQLite primitives protected by `Std.Mutex SQLite` with WAL journaling,
 foreign-key enforcement, owner-only (`0600`) file permissions, fail-closed `Int64` and NUL-byte
 guards, and exception-safe prepared-statement reset (`withStmt`):
 
@@ -18,7 +18,7 @@ guards, and exception-safe prepared-statement reset (`withStmt`):
 * `SqliteStore`: initializes `spent_nullifiers` and `token_counter`, runs serialized actions
   (`withDb`) and transactions (`withTx`), allocates monotonic token IDs (`nextTokenId`), prunes
   expired nullifiers fail-closed (`pruneExpiredNullifiers`), and implements `nullifierHandler`,
-  `revocationCheckHandler`, and `issueHandler`.
+  `revocationCheckHandler`, `tokenStore`, and `issueHandler`.
 -/
 
 @[expose] public section
@@ -165,16 +165,21 @@ def nullifierHandler (store : SqliteStore) : Handler IO (NullifierE Nat Nat) whe
 def revocationCheckHandler (store : SqliteStore) : Handler IO (RevocationCheckE Nat) where
   toFun tokId := store.nullifierHandler (.check tokId)
 
+/-- Persistent SQLite `TokenStore Nat Nat` bundling nullifiers, revocation checks, token ID
+allocation, and fail-closed expired nullifier pruning. -/
+def tokenStore (store : SqliteStore) : TokenStore IO Nat Nat where
+  nullifier := store.nullifierHandler
+  revocationCheck := store.revocationCheckHandler
+  nextId := store.nextTokenId
+  pruneExpired := store.pruneExpiredNullifiers
+
 /-- Persistent SQLite `IssueE S Nat Tok` handler: atomically allocates a monotonic token ID,
 samples a fresh seed outside the database lock, and seals `TokenClaims`. -/
-@[simps]
+@[simps!]
 def issueHandler {S Tok Seed TokErr : Type} (store : SqliteStore)
     (sealer : Sealer (TokenClaims S Nat Nat) Tok Seed TokErr) (mkSeed : IO Seed) :
-    Handler IO (IssueE S Nat Tok) where
-  toFun q := do
-    let tokId ← store.nextTokenId
-    let seed ← mkSeed
-    pure (sealer.mint ⟨q.1, tokId, q.2⟩ seed)
+    Handler IO (IssueE S Nat Tok) :=
+  store.tokenStore.issueHandler sealer (fun _ ↦ mkSeed)
 
 end SqliteStore
 

@@ -115,6 +115,22 @@ def AuthConfig.ofTtl {S Time : Type} [Add Time] (ttl : S → Option Time)
     (AuthConfig.ofTtl ttl checkRevocationOnBorrow).checkRevocationOnBorrow =
       checkRevocationOnBorrow := rfl
 
+/-- Construct an `AuthConfig` assigning the same relative lifetime `ttl` to every state. -/
+def AuthConfig.constTtl {S Time : Type} [Add Time] (ttl : Time)
+    (checkRevocationOnBorrow : Bool := true) : AuthConfig S Time :=
+  AuthConfig.ofTtl (fun _ ↦ some ttl) checkRevocationOnBorrow
+
+/-- Unfolding lemma for `AuthConfig.constTtl`'s `expiry` field. -/
+@[simp] theorem AuthConfig.constTtl_expiry {S Time : Type} [Add Time] (ttl : Time)
+    (checkRevocationOnBorrow : Bool) (now : Time) (s : S) :
+    (AuthConfig.constTtl ttl checkRevocationOnBorrow).expiry now s = some (now + ttl) := rfl
+
+/-- Unfolding lemma for `AuthConfig.constTtl`'s `checkRevocationOnBorrow` field. -/
+@[simp] theorem AuthConfig.constTtl_checkRevocationOnBorrow {S Time : Type} [Add Time] (ttl : Time)
+    (checkRevocationOnBorrow : Bool) :
+    (AuthConfig.constTtl (S := S) ttl checkRevocationOnBorrow).checkRevocationOnBorrow =
+      checkRevocationOnBorrow := rfl
+
 section Ops
 
 variable {S Id Time Tok TokErr : Type} {P : Protocol.{0, uA, 0} S}

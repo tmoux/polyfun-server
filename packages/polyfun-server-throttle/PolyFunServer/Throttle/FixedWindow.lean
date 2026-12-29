@@ -335,8 +335,7 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
       · simp only [hw, and_false, ↓reduceIte, Nat.zero_add]
         cases hs : st k' with
         | none =>
-          have h0 : usedIn st k' w = 0 := by simp [usedIn, hs]
-          omega
+          simp only [usedIn, hs, Nat.zero_add]; exact le_trans (Nat.le_add_left _ _) hih
         | some p =>
           by_cases hw0 : p.1 = w
           · have hz := admittedCostInWindow_eq_zero_of_all cfg k' w
@@ -344,8 +343,8 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
                 hw <| le_antisymm (heq ▸ hle_now e.1 (runTrace_fst_mem _ _ _ he) hk')
                   (hw0 ▸ hmono (now, k', cost) List.mem_cons_self rfl p.1 p.2 hs)
             rw [hz, Nat.add_zero]; exact usedIn_le_limit hlim k' w
-          · have h0 : usedIn st k' w = 0 := by simp [usedIn, hs, hw0]
-            omega
+          · simp only [usedIn, hs, hw0, ↓reduceIte, Nat.zero_add]
+            exact le_trans (Nat.le_add_left _ _) hih
     · simp only [List.filter_cons, hk, decide_false, Bool.false_eq_true, ↓reduceIte] at hsorted
       have hmono' := step_preserves_keyMono cfg st now k' k cost rest (fun h ↦ absurd h hk)
         (fun r' hr' ↦ hmono r' (List.mem_cons_of_mem _ hr'))

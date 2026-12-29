@@ -18,7 +18,8 @@ def parseHostAddr (s : String) : Except String Std.Net.IPAddr :=
 
 /-- Typed HTTP client handle derived directly from `DocShareService`. -/
 abbrev DocShareClient : Type :=
-  ServiceClient IO BiscuitToken HttpClientError PublicRoutes.routes DocShareRoutes.routes
+  ServiceClient IO BiscuitToken AuthClientError
+    PublicRoutes.routes DocShareRoutes.routes
 
 /-- Construct a `DocShareClient` backed by any `HttpClient` (TCP, pool, or in-memory). -/
 def DocShareClient.ofHttp (http : HttpClient) (bearer : BearerConfig := {}) : DocShareClient :=

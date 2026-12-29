@@ -285,6 +285,36 @@ example {S : Type} (api : ApiSpec S S) (bearerCfg : BearerConfig) (maxSegs maxTo
       (Sum.elim (fun _ ↦ 0) (fun _ ↦ 1)) (fun _ ↦ 1) :=
   biscuitBearerServerMiddleware_withinCharge api bearerCfg maxSegs maxTok 0 1
 
+private inductive DocTestState : Type
+  | guest | reader (user : String)
+  deriving DecidableEq, Repr, HasSchema
+
+private def docTestApi : ApiSpec DocTestState DocTestState :=
+  ApiSpec.focusBorrow (fun | .reader u => some u | _ => none) (.ep ("doc" :> Get String))
+
+private def verifyBiscuitSessionAuth (kr : BiscuitKeyRing) (cfg : BiscuitConfig) : IO Unit := do
+  -- 1. bearer.maxTokenBytes? tighter than maxTokenBytes wins via min.
+  let tightMw := biscuitPolicyMiddleware { maxTokenBytes? := some 8 } 64 8192
+  let req11 : HttpRequest HttpBody :=
+    ⟨.get, ["doc"], [], [("authorization", "Bearer 12345678901")], .empty, none⟩
+  let innerH : PFunctor.Handler Id (BiscuitVerifyE + HttpWire HttpBody) :=
+    PFunctor.Handler.sum ⟨fun _ ↦ .error (.unknownRootKey none)⟩ ⟨fun _ ↦ ⟨.ok, [], .empty⟩⟩
+  let rTight : HttpResponse HttpBody := (tightMw.apply innerH) req11
+  checkEq "effectiveMaxTokenBytes honors stricter bearer cap" rTight.status.toCode 401
+  -- 2. SessionAuth.biscuit calls TokenStore.pruneExpired on build.
+  let pruned ← IO.mkRef (0 : Nat)
+  let baseTs ← TokenStore.mkConcurrentRef (Time := Nat)
+  let ts : TokenStore IO Nat Nat :=
+    { baseTs with pruneExpired := fun t ↦ do pruned.modify (· + 1); pure t }
+  let svc : VerifiedService DocTestState := { init := .guest, sessionApi := docTestApi }
+  let auth := SessionAuth.biscuit (svc := svc) (AuthConfig.constTtl 60) kr ts cfg
+  auth.onStartup
+  checkEq "SessionAuth.biscuit onStartup invokes pruneExpired" (← pruned.get) 1
+  -- 3. SessionAuth.biscuitVerifier discharges default hall automatically on String state.
+  let _vAuth := SessionAuth.biscuitVerifier (svc := svc) (AuthConfig.constTtl 60)
+    kr.toVerifyRing ts.revocationCheck cfg
+  expect "SessionAuth.biscuitVerifier default AllBorrow compiles on String state" true
+
 /-- Build the `LSpec` suite for `PolyFunServer.Biscuit` from freshly minted test tokens. -/
 private def buildSpec (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : BiscuitKeyRing)
     (cfg : BiscuitConfig) (tok1 scopedTok : BiscuitToken) : Spec :=
@@ -301,6 +331,8 @@ private def buildSpec (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : BiscuitKeyRing)
       (verifyRouteFacts kr2.toVerifyRing cfg scopedTok)
     ioCase "hands off verified claims in single-pass session middleware"
       (verifySinglePassSession kr2 cfg)
+    ioCase "enforces min token cap, TokenStore startup pruning, and default AllBorrow"
+      (verifyBiscuitSessionAuth kr2 cfg)
     Property.spec kr2.toVerifyRing cfg (ByteCodec.binary TestClaims) scopedTok
 
 /-- Run all live Biscuit backend, middleware, and property tests. -/

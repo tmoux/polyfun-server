@@ -87,14 +87,16 @@ private def runMfaCode (p : Parsed) : IO UInt32 := do
   return 0
 
 private def handleVaultResp {α : Type}
-    (res : Except HttpClientError (Except VaultError α)) (onOk : α → IO Unit) : IO UInt32 :=
+    (res : Except PolyFunServer.Auth.AuthClientError (Except VaultError α))
+    (onOk : α → IO Unit) : IO UInt32 :=
   match res with
   | .ok (.ok v) => do onOk v; return 0
   | .ok (.error err) => do IO.eprintln s!"vault error: {reprStr err}"; return 1
   | .error e => do IO.eprintln s!"client error: {reprStr e}"; return 1
 
 private def handleTokenResp {α : Type} (tf : System.FilePath) (uid : String)
-    (res : Except HttpClientError (α × KeyedToken)) (onOk : α → IO Unit) : IO UInt32 :=
+    (res : Except PolyFunServer.Auth.AuthClientError (α × KeyedToken))
+    (onOk : α → IO Unit) : IO UInt32 :=
   match res with
   | .ok (v, tok') => do
     if !(← saveSession tf uid tok') then return 1
@@ -178,7 +180,8 @@ private def runLock (p : Parsed) : IO UInt32 :=
 
 private def runPasswordTransition (label : String) (p : Parsed)
     (call : VaultClient → Option KeyedToken → UnlockReq →
-      IO (Except HttpClientError (Except VaultError Unit × KeyedToken))) : IO UInt32 :=
+      IO (Except PolyFunServer.Auth.AuthClientError (Except VaultError Unit × KeyedToken))) :
+    IO UInt32 :=
   withSession p fun client tf uid tok ↦ do
     let .ok pass := reqArg (α := String) p "password" | IO.eprintln "missing <password>"; return 2
     match ← call client tok ⟨pass⟩ with

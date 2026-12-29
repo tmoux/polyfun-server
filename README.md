@@ -133,8 +133,8 @@ polyfun-server-core
     `toProtocolCodec_lawful`), `TokenTextCodec.{sealedToken,keyedToken}`, RFC 9110
     `Authorization: Bearer` server/client middleware (`bearerServerMiddleware`,
     `bearerClientMiddleware`, `bearerClient_apply_bearerServer_apply`), flat
-    `RespFamily`- and `Transition`-driven `ServiceClient` with `HttpClientError`,
-    `HttpClient.toServiceWireHandler`, `VerifiedServiceGroup.{client,testClient}`,
+    `RespFamily`- and `Transition`-driven `ServiceClient` with `AuthClientError`,
+    `HttpClient.toTypedWireHandler`, `VerifiedServiceGroup.{client,testClient}`,
     `SessionHandle Tok s` / `callHandleRecover`, `ServiceRuntimeConfig`,
     `SessionAuth` / `SessionAuth.hmac` / `HttpApp.ofService`,
     `ApiSpec.DisjointWith`, `mountPublicAndSession` (with merged `405 Allow`

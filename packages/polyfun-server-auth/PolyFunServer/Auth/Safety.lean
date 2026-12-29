@@ -179,14 +179,12 @@ private theorem burnGhost_safe {checkBorrow : Bool} (g : Ghost P Id Time)
     (claims : Option (TokenClaims S Id Time)) (s : S) (r : P.Req s)
     (hsafe : SafeGhost checkBorrow g) :
     SafeGhost checkBorrow (burnGhost g claims s r) := by
-  cases hcon : (P.usage s r).consumesToken <;> cases claims
-  · simpa [burnGhost, hcon] using hsafe
-  · simpa [burnGhost, hcon] using hsafe
-  · simpa [burnGhost, hcon] using hsafe
-  · simp only [burnGhost, hcon]
-    exact ⟨hsafe.minted_reachable, hsafe.edges_valid,
-      fun e he c' hp hu ↦ List.mem_cons_of_mem _ (hsafe.consumed_spent e he c' hp hu),
-      hsafe.consume_nodup, hsafe.no_use_after_consume⟩
+  cases hcon : (P.usage s r).consumesToken <;> cases claims <;>
+    (try simpa [burnGhost, hcon] using hsafe)
+  simp only [burnGhost, hcon]
+  exact ⟨hsafe.minted_reachable, hsafe.edges_valid,
+    fun e he c' hp hu ↦ List.mem_cons_of_mem _ (hsafe.consumed_spent e he c' hp hu),
+    hsafe.consume_nodup, hsafe.no_use_after_consume⟩
 
 private theorem mem_spent_of_mem_consumed {checkBorrow : Bool} {g : Ghost P Id Time}
     (hsafe : SafeGhost checkBorrow g) {id : Id} (hmem : id ∈ consumedParentIds g) :
@@ -368,11 +366,11 @@ private theorem checkNullifierIdeal_spec (cfg : AuthConfig S Time)
         simp only [↓reduceIte]
         exact (checkNullifierOpIdeal_spec oracle (some c) s r g c rfl (.check c.id)
           (.inl ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
-            ⟨fun _ hc' _ ↦ by cases hc'; exact hn, ha⟩
+            ⟨fun _ hc' _ ↦ Option.some.inj hc' ▸ hn, ha⟩
     | true =>
       exact (checkNullifierOpIdeal_spec oracle (some c) s r g c rfl (.burn c.id c.exp)
         (.inr ⟨rfl, hcon⟩) k hk).imp id fun ⟨hn, ha⟩ ↦
-          ⟨fun _ hc' _ ↦ by cases hc'; exact hn, ha⟩
+          ⟨fun _ hc' _ ↦ Option.some.inj hc' ▸ hn, ha⟩
 
 private theorem afterVerifyIdeal_spec (cfg : AuthConfig S Time)
     (codec : ProtocolCodec P Wire WireResp DErr)

@@ -12,7 +12,8 @@ open PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Http
 
 /-- Typed HTTP client handle derived directly from `VaultService`. -/
 abbrev VaultClient : Type :=
-  ServiceClient IO KeyedToken HttpClientError PublicRoutes.routes VaultRoutes.routes
+  ServiceClient IO KeyedToken AuthClientError
+    PublicRoutes.routes VaultRoutes.routes
 
 /-- Construct a `VaultClient` backed by any `HttpClient` (TCP, pool, or in-memory). -/
 def VaultClient.ofHttp (http : HttpClient) (bearer : BearerConfig := {}) : VaultClient :=
