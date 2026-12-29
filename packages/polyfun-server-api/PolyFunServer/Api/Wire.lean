@@ -6,7 +6,7 @@ public import Std.Http.Data.Method
 public import Std.Http.Data.Status
 public import Std.Http.Internal.Char
 public import PolyFunServer.Core
-public import PolyFunServer.Schema.UrlCodec
+public import PolyFunServer.Schema.Soundness
 
 /-!
 # Pure HTTP wire model
@@ -343,5 +343,96 @@ def stripAddressPort (addr : String) : Option String :=
       | [ip, port] => if ip.isEmpty || !hasValidPortDigits port then none else some ip
       | _ => some s
     host?.bind fun h ↦ (parseIpAddr h).map toString
+
+/-! ## Shared delimiter splitting and `Cookie` request-header lookup -/
+
+/-- Split a character list at the first occurrence of `sep`. -/
+def splitFirstChar (sep : Char) : List Char → Option (List Char × List Char)
+  | [] => none
+  | c :: cs =>
+    if c == sep then some ([], cs)
+    else (splitFirstChar sep cs).map fun (l, r) ↦ (c :: l, r)
+
+/-- Splitting `xs ++ sep :: ys` at the first `sep` yields `(xs, ys)` when `sep ∉ xs`. -/
+theorem splitFirstChar_append_sep (sep : Char) :
+    ∀ (xs ys : List Char), sep ∉ xs → splitFirstChar sep (xs ++ sep :: ys) = some (xs, ys)
+  | [], _, _ => by simp [splitFirstChar]
+  | c :: cs, ys, h => by
+    simp only [List.mem_cons, not_or] at h
+    have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
+    simp [splitFirstChar, hne, splitFirstChar_append_sep sep cs ys h.2]
+
+/-- Splitting `xs` on `sep` returns `none` when `sep ∉ xs`. -/
+theorem splitFirstChar_eq_none_of_not_mem (sep : Char) :
+    ∀ (xs : List Char), sep ∉ xs → splitFirstChar sep xs = none
+  | [], _ => rfl
+  | c :: cs, h => by
+    simp only [List.mem_cons, not_or] at h
+    have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
+    simp [splitFirstChar, hne, splitFirstChar_eq_none_of_not_mem sep cs h.2]
+
+/-- Validate a cookie name: non-empty and consisting solely of RFC 9110 `tchar` characters. -/
+abbrev validCookieName : String → Bool :=
+  validHttpToken
+
+/-- Validated non-empty RFC 9110 `tchar` cookie name. Synthesizes lawful `HasAtom` and
+`HasSchema` instances automatically via the generic subtype instances. -/
+abbrev CookieName : Type :=
+  { s : String // validCookieName s = true }
+
+/-- Parse a single `name=value` cookie pair, trimming surrounding ASCII whitespace and enforcing
+`validCookieName name`. -/
+def parseCookiePair? (raw : String) : Option (String × String) :=
+  match splitFirstChar '=' (trimAsciiWs raw).toList with
+  | none => none
+  | some (k, v) =>
+    let name := trimAsciiWs (String.ofList k)
+    if validCookieName name then some (name, trimAsciiWs (String.ofList v))
+    else none
+
+/-- Parse a `Cookie` request header into `(name, rawValue)` pairs. -/
+def parseCookieHeader (raw : String) : List (String × String) :=
+  (PolyFunServer.Schema.splitOnChar ';' raw.toList).filterMap fun seg ↦
+    parseCookiePair? (String.ofList seg)
+
+/-- Look up the first cookie named `name` across all `Cookie` request headers. -/
+def lookupCookie (headers : List (String × String)) (name : String) : Option String :=
+  (lookupHeaderAll headers "cookie").findSome? fun raw ↦
+    ((parseCookieHeader raw).find? fun p ↦ p.1 == name).map Prod.snd
+
+/-- `"cookie"` is already a normalized lowercase header name. -/
+theorem norm_cookie : normalizeHeaderName "cookie" = "cookie" := by decide
+
+/-- Looking up a cookie skips any non-`cookie` header. -/
+theorem lookupCookie_cons_nonCookie {k name : String} (v : String)
+    (rest : List (String × String)) (hne : normalizeHeaderName k ≠ "cookie") :
+    lookupCookie ((k, v) :: rest) name = lookupCookie rest name := by
+  have hne' : normalizeHeaderName k ≠ normalizeHeaderName "cookie" := by
+    simpa [norm_cookie] using hne
+  simp [lookupCookie, lookupHeaderAll_cons_of_ne v rest hne']
+
+/-- Any non-unreserved ASCII character other than `'%'` and uppercase hex digits never occurs in
+`percentEncode s`. -/
+theorem char_not_mem_percentEncode (c : Char)
+    (h : decide (c.toNat < 128) && decide (c ≠ '%') &&
+      !(c.isDigit || ('A' ≤ c && c ≤ 'F')) &&
+      !PolyFunServer.Schema.isUnreserved (UInt8.ofNat c.toNat))
+    (s : String) :
+    c ∉ (PolyFunServer.Schema.percentEncode s).toList := by
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
+  have hnotUnres : ∀ b : UInt8,
+      PolyFunServer.Schema.isUnreserved b = true → Char.ofNat b.toNat ≠ c := by
+    intro b hb heq
+    have hlt : b.toNat < 128 := (PolyFunServer.Schema.isUnreserved_spec b hb).1
+    have hnat : b.toNat = c.toNat := by
+      have hvalid : b.toNat.isValidChar := Or.inl (by omega)
+      simpa [Char.ofNat, hvalid] using congrArg Char.toNat heq
+    have hbeq : b = UInt8.ofNat c.toNat := by
+      apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+      simp [UInt8.toNat_ofNat', hnat, Nat.mod_eq_of_lt (show c.toNat < 256 by omega)]
+    rw [hbeq, h.2] at hb; cases hb
+  simpa [PolyFunServer.Schema.percentEncode] using
+    PolyFunServer.Schema.char_not_mem_percentEncodeBytes c h.1.1.2 h.1.2 hnotUnres
+      s.toUTF8.data.toList
 
 end PolyFunServer.Api

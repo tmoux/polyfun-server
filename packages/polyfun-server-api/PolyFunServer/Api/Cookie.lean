@@ -1,7 +1,6 @@
 module
 
-public import PolyFunServer.Api.Error
-public import PolyFunServer.Schema.Soundness
+public import PolyFunServer.Api.Request
 
 /-!
 # HTTP cookies (`Cookie` and `Set-Cookie`)
@@ -77,15 +76,6 @@ structure SetCookie where
   attrs : CookieAttrs := {}
   deriving DecidableEq, BEq, Repr
 
-/-- Validate a cookie name: non-empty and consisting solely of RFC 9110 `tchar` characters. -/
-abbrev validCookieName : String → Bool :=
-  validHttpToken
-
-/-- Validated non-empty RFC 9110 `tchar` cookie name. Synthesizes lawful `HasAtom` and
-`HasSchema` instances automatically via the generic subtype instances. -/
-abbrev CookieName : Type :=
-  { s : String // validCookieName s = true }
-
 /-- Validate a `Set-Cookie` attribute value (`Path` or `Domain`): free of `;`, CR, LF, CTLs, and
 leading or trailing ASCII whitespace so parsing preserves the exact value. -/
 def validCookieAttrValue (s : String) : Bool :=
@@ -102,51 +92,6 @@ def sanitizeCookieAttrValue (s : String) : String :=
   String.ofList (s.toList.filter fun c ↦
     let n := c.toNat
     n ≥ 0x20 && n ≠ 0x7F && c != ';')
-
-/-- Split a character list at the first occurrence of `sep`. -/
-def splitFirstChar (sep : Char) : List Char → Option (List Char × List Char)
-  | [] => none
-  | c :: cs =>
-    if c == sep then some ([], cs)
-    else (splitFirstChar sep cs).map fun (l, r) ↦ (c :: l, r)
-
-/-- Splitting `xs ++ sep :: ys` at the first `sep` yields `(xs, ys)` when `sep ∉ xs`. -/
-theorem splitFirstChar_append_sep (sep : Char) :
-    ∀ (xs ys : List Char), sep ∉ xs → splitFirstChar sep (xs ++ sep :: ys) = some (xs, ys)
-  | [], _, _ => by simp [splitFirstChar]
-  | c :: cs, ys, h => by
-    simp only [List.mem_cons, not_or] at h
-    have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
-    simp [splitFirstChar, hne, splitFirstChar_append_sep sep cs ys h.2]
-
-/-- Splitting `xs` on `sep` returns `none` when `sep ∉ xs`. -/
-theorem splitFirstChar_eq_none_of_not_mem (sep : Char) :
-    ∀ (xs : List Char), sep ∉ xs → splitFirstChar sep xs = none
-  | [], _ => rfl
-  | c :: cs, h => by
-    simp only [List.mem_cons, not_or] at h
-    have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
-    simp [splitFirstChar, hne, splitFirstChar_eq_none_of_not_mem sep cs h.2]
-
-/-- Parse a single `name=value` cookie pair, trimming surrounding ASCII whitespace and enforcing
-`validCookieName name`. -/
-def parseCookiePair? (raw : String) : Option (String × String) :=
-  match splitFirstChar '=' (trimAsciiWs raw).toList with
-  | none => none
-  | some (k, v) =>
-    let name := trimAsciiWs (String.ofList k)
-    if validCookieName name then some (name, trimAsciiWs (String.ofList v))
-    else none
-
-/-- Parse a `Cookie` request header into `(name, rawValue)` pairs. -/
-def parseCookieHeader (raw : String) : List (String × String) :=
-  (splitOnChar ';' raw.toList).filterMap fun seg ↦
-    parseCookiePair? (String.ofList seg)
-
-/-- Look up the first cookie named `name` across all `Cookie` request headers. -/
-def lookupCookie (headers : List (String × String)) (name : String) : Option String :=
-  (lookupHeaderAll headers "cookie").findSome? fun raw ↦
-    ((parseCookieHeader raw).find? fun p ↦ p.1 == name).map Prod.snd
 
 /-- Format the trailing `Set-Cookie` attribute segments, sanitizing `path` and `domain` against
 `;`, CR, LF, and CTL injection. -/
@@ -245,28 +190,6 @@ where
         | .error _ => go rest ((k, v) :: acc)
       else go rest ((k, v) :: acc)
 
-/-! ## Proof helpers for percent-encoded delimiters -/
-
-/-- Any non-unreserved ASCII character other than `'%'` and uppercase hex digits never occurs in
-`percentEncode s`. -/
-theorem char_not_mem_percentEncode (c : Char)
-    (h : decide (c.toNat < 128) && decide (c ≠ '%') &&
-      !(c.isDigit || ('A' ≤ c && c ≤ 'F')) && !isUnreserved (UInt8.ofNat c.toNat)) (s : String) :
-    c ∉ (percentEncode s).toList := by
-  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
-  have hnotUnres : ∀ b : UInt8, isUnreserved b = true → Char.ofNat b.toNat ≠ c := by
-    intro b hb heq
-    have hlt : b.toNat < 128 := (isUnreserved_spec b hb).1
-    have hnat : b.toNat = c.toNat := by
-      have hvalid : b.toNat.isValidChar := Or.inl (by omega)
-      simpa [Char.ofNat, hvalid] using congrArg Char.toNat heq
-    have hbeq : b = UInt8.ofNat c.toNat := by
-      apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
-      simp [UInt8.toNat_ofNat', hnat, Nat.mod_eq_of_lt (show c.toNat < 256 by omega)]
-    rw [hbeq, h.2] at hb; cases hb
-  simpa [percentEncode] using
-    char_not_mem_percentEncodeBytes c h.1.1.2 h.1.2 hnotUnres s.toUTF8.data.toList
-
 /-! ## `Cookie` header parsing and lookup soundness -/
 
 private theorem trimAsciiWs_eq_self (s : String)
@@ -336,9 +259,6 @@ theorem parseCookieHeader_single {name val : String} (hn : validCookieName name 
   simp only [List.filterMap_cons, List.filterMap_nil,
     String.ofList_toList, parseCookiePair?_cookie_line hn]
 
-/-- `"cookie"` is already a normalized lowercase header name. -/
-theorem norm_cookie : normalizeHeaderName "cookie" = "cookie" := by decide
-
 /-- Looking up `name` at the head of a formatted `cookie` header returns its encoded value. -/
 theorem lookupCookie_cons_cookie_self {name val : String} (hn : validCookieName name = true)
     (rest : List (String × String)) :
@@ -391,14 +311,6 @@ theorem SetCookie.decodeNameValue_encodeHeader {sc : SetCookie}
   have hnorm : normalizeHeaderName "set-cookie" = "set-cookie" := by decide
   simp [extractMatchingSetCookie, extractMatchingSetCookie.go, hnorm,
     SetCookie.decodeNameValue_encodeHeader hn]
-
-/-- Looking up a cookie skips any non-`cookie` header. -/
-theorem lookupCookie_cons_nonCookie {k name : String} (v : String)
-    (rest : List (String × String)) (hne : normalizeHeaderName k ≠ "cookie") :
-    lookupCookie ((k, v) :: rest) name = lookupCookie rest name := by
-  have hne' : normalizeHeaderName k ≠ normalizeHeaderName "cookie" := by
-    simpa [norm_cookie] using hne
-  simp [lookupCookie, lookupHeaderAll_cons_of_ne v rest hne']
 
 /-! ## `Set-Cookie` encode/decode round-trip soundness -/
 
@@ -718,5 +630,215 @@ theorem SetCookie.decodeHeader_encodeHeader? {sc : SetCookie} {hdr : String}
     simp only [String.ofList_toList, parseCookiePair?_cookie_line hn, percentDecode_percentEncode,
       List.foldlM_map, bind, Except.bind, pure, Except.pure, attrSegs_foldl_eq sc.attrs hPath hDom]
   · simp [Bool.eq_false_iff.mpr hn] at h
+
+/-! ## `WithSetCookie` response wrapper and `Cookie` request extractor -/
+
+/-- Wrapper attaching a typed `Set-Cookie` header to an inner response `resp`. -/
+structure WithSetCookie (name : String) (α : Type) [HasAtom α]
+    (attrs : CookieAttrs := {}) (resp : Type) where
+  /-- Typed cookie value (percent-encoded on the wire). -/
+  cookieVal : α
+  /-- Underlying response payload. -/
+  body : resp
+  deriving DecidableEq, BEq, Repr
+
+/-- Proof witness that a cookie name satisfies `validCookieName`. -/
+class ValidCookieName (name : String) : Prop where
+  /-- `validCookieName name` evaluates to `true`. -/
+  valid : validCookieName name = true
+
+instance (name : String) [Decidable (validCookieName name = true)] :
+    Decidable (ValidCookieName name) :=
+  if h : validCookieName name = true then isTrue ⟨h⟩ else isFalse (fun ⟨hv⟩ ↦ h hv)
+
+/-- Response codec attaching a typed `Set-Cookie` header `name` on top of an inner codec. -/
+instance instHttpResponseCodecWithSetCookie (status : Std.Http.Status)
+    (name : String) (α : Type) [ia : HasAtom α] (attrs : CookieAttrs) (resp : Type)
+    [ir : HttpResponseCodec status resp] :
+    HttpResponseCodec status (WithSetCookie name α attrs resp) where
+  encodeResp w :=
+    let inner := ir.encodeResp w.body
+    let sc : SetCookie := { name := name, value := HasAtom.encodeText w.cookieVal, attrs := attrs }
+    { inner with headers := ("set-cookie", sc.encodeHeader) :: inner.headers }
+  decodeResp resp :=
+    match extractMatchingSetCookie resp.headers name with
+    | none => .error (.missingField s!"set-cookie:{name}")
+    | some (scVal, remaining) => do
+      let cv ← HasAtom.decodeText (α := α) scVal
+      let inner ← ir.decodeResp { resp with headers := remaining }
+      pure ⟨cv, inner⟩
+  describe := .withSetCookie name ia.scalar ir.describe ia.constraints
+
+instance instLawfulHttpResponseCodecWithSetCookie (status : Std.Http.Status)
+    (name : String) [hn : ValidCookieName name]
+    (α : Type) [ia : HasAtom α] [LawfulHasAtom α] (attrs : CookieAttrs) (resp : Type)
+    [ir : HttpResponseCodec status resp] [lr : LawfulHttpResponseCodec status resp] :
+    LawfulHttpResponseCodec status (WithSetCookie name α attrs resp) where
+  decode_encode w := by
+    simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp,
+      extractMatchingSetCookie_cons_self
+        (sc := { name := name, value := HasAtom.encodeText w.cookieVal, attrs := attrs }) hn.valid,
+      LawfulHasAtom.decodeText_encodeText, lr.decode_encode, bind, Except.bind, pure, Except.pure]
+
+instance instPreservesStatusWithSetCookie (status : Std.Http.Status)
+    (name : String) (α : Type) [HasAtom α] (attrs : CookieAttrs) (resp : Type)
+    [ir : HttpResponseCodec status resp] [ps : PreservesStatus status resp] :
+    PreservesStatus status (WithSetCookie name α attrs resp) where
+  status_eq w := ps.status_eq w.body
+
+@[nolint unusedArguments]
+instance (priority := high) instUnwrapStatusWithSetCookie (name : String) (β : Type)
+    [HasAtom β] (attrs : CookieAttrs) (T : Type) (st : Std.Http.Status) (Out : Type)
+    [UnwrapStatus T st Out] :
+    UnwrapStatus (WithSetCookie name β attrs T) st (WithSetCookie name β attrs Out) := ⟨⟩
+
+@[nolint unusedArguments]
+instance (priority := high) instUnwrapStatusFamilyWithSetCookie (S : Type) (name : String)
+    (β : Type) [HasAtom β] (attrs : CookieAttrs) (G : S → Type) (st : Std.Http.Status)
+    (Out : S → Type) [UnwrapStatusFamily S G st Out] :
+    UnwrapStatusFamily S (fun s ↦ WithSetCookie name β attrs (G s)) st
+      (fun s ↦ WithSetCookie name β attrs (Out s)) := ⟨⟩
+
+instance (priority := high) instHasResponseSchemaWithSetCookie (st : Std.Http.Status)
+    (name : String) (α : Type) [ia : HasAtom α] (attrs : CookieAttrs) (resp : Type)
+    [ir : HasResponseSchema st resp] :
+    HasResponseSchema st (WithSetCookie name α attrs resp) :=
+  ⟨.withSetCookie name ia.scalar ir.responseSchema ia.constraints⟩
+
+instance (priority := high) instHasResponseSchemaFamilyWithSetCookie (S : Type)
+    (st : Std.Http.Status) (name : String) (α : Type) [ia : HasAtom α] (attrs : CookieAttrs)
+    (G : S → Type) [ig : HasResponseSchemaFamily S st G] :
+    HasResponseSchemaFamily S st (fun s ↦ WithSetCookie name α attrs (G s)) :=
+  ⟨.withSetCookie name ia.scalar ig.responseSchema ia.constraints⟩
+
+@[reducible] instance (priority := high) instRefineTargetWithSetCookie
+    (name : String) (α : Type) [HasAtom α] (attrs : CookieAttrs) (R Payload : Type)
+    [rt : RefineTarget R Payload] :
+    RefineTarget (WithSetCookie name α attrs R) Payload where
+  Refined Q := WithSetCookie name α attrs (rt.Refined Q)
+  toRaw w := ⟨w.cookieVal, rt.toRaw w.body⟩
+  ofRaw Q _ w := (rt.ofRaw Q w.body).map (WithSetCookie.mk w.cookieVal)
+  ofRaw_toRaw Q _ w := by simp [rt.ofRaw_toRaw, Except.map]
+
+/-- Prepend a percent-encoded `Cookie` header entry `(n, v)` onto `req`. -/
+def putCookie (n v : String) (req : HttpRequest HttpBody) : HttpRequest HttpBody :=
+  { req with headers := ("cookie", n ++ "=" ++ percentEncode v) :: req.headers }
+
+/-- Look up and percent-decode cookie `n` from `req`'s `Cookie` headers. -/
+def getCookie? (n : String) (req : HttpRequest HttpBody) :
+    Except DecodeError (Option String) :=
+  match lookupCookie req.headers n with
+  | none => .ok none
+  | some e => (percentDecode e).map some
+
+/-- `putCookie` leaves normalized request slots disjoint from `.cookie n` unchanged. -/
+theorem putCookie_frame (n v : String) {s : ReqSlot} {req : HttpRequest HttpBody}
+    (hwf : validCookieName n = true) (hsn : s.isNorm = true)
+    (hd : (ReqSlot.cookie n).disjoint s = true) :
+    HttpRequest.SameAt s (putCookie n v req) req := by
+  cases s with
+  | query _ | body => rfl
+  | header q =>
+    simp only [ReqSlot.disjoint, bne_iff_ne] at hd
+    have hqn : normalizeHeaderName q = q := by simpa [ReqSlot.isNorm] using hsn
+    exact lookupHeaderAll_cons_of_ne _ req.headers (by simpa [norm_cookie, hqn] using hd.symm)
+  | cookie q =>
+    simp only [ReqSlot.disjoint, bne_iff_ne, ne_eq, ReqSlot.cookie.injEq] at hd
+    exact lookupCookie_cons_cookie_of_ne hwf hd _
+
+/-- Type-driven codec for `Cookie` request extractors (`Option α` and required `α`). -/
+class FromCookie (α : Type) where
+  /-- Encode the typed cookie value onto `req`. -/
+  encodeCookie : String → α → HttpRequest HttpBody → HttpRequest HttpBody
+  /-- Decode the typed cookie value from `req`. -/
+  decodeCookie : String → HttpRequest HttpBody → Except DecodeError α
+  /-- Introspection descriptor builder for cookie name `n`. -/
+  mkDoc : String → PartMeta
+
+/-- Separation-framing and round-trip lawfulness for `FromCookie α`. -/
+class LawfulFromCookie (α : Type) [inst : FromCookie α] : Prop where
+  /-- Encoding leaves `method` unchanged. -/
+  encode_method : ∀ name v req, (inst.encodeCookie name v req).method = req.method
+  /-- Encoding leaves `path` unchanged. -/
+  encode_path : ∀ name v req, (inst.encodeCookie name v req).path = req.path
+  /-- Encoding preserves all normalized slots disjoint from `.cookie name`. -/
+  encode_frame : ∀ name s v req, validCookieName name = true → s.isNorm = true →
+    (ReqSlot.cookie name).disjoint s = true →
+      HttpRequest.SameAt s (inst.encodeCookie name v req) req
+  /-- Decoding recovers `v` when `.cookie name` agrees and is empty in `reqRest`. -/
+  decode_encode : ∀ name v reqRest req, validCookieName name = true →
+    HttpRequest.SameAt (.cookie name) req (inst.encodeCookie name v reqRest) →
+    HttpRequest.EmptyAt (.cookie name) reqRest → inst.decodeCookie name req = .ok v
+
+/-- Type-driven request cookie combinator (`Option α` or required `α`). -/
+@[reducible] def Cookie (name : String) (α : Type := String)
+    [fc : FromCookie α] : RoutePart where
+  Param := α
+  hasParam := true
+  unitParam := nofun
+  slot? := some (.cookie name)
+  wf := validCookieName name
+  encode := fc.encodeCookie name
+  decode rem req := (fc.decodeCookie name req).map (·, rem)
+  doc := fc.mkDoc name
+
+instance instLawfulCookie (name : String) (α : Type)
+    [fc : FromCookie α] [hl : LawfulFromCookie α] : (Cookie name α).Lawful where
+  slot_norm _ h := by cases h; rfl
+  encode_method v req := hl.encode_method name v req
+  encode_path v req := hl.encode_path name v req
+  encode_frame hwf s v req hsn hd := hl.encode_frame name s v req hwf hsn (hd _ rfl)
+  decode_encode hwf v reqRest req _ hs he := by
+    simp only [Cookie, Except.map] at hs ⊢
+    rw [hl.encode_path name v reqRest,
+      hl.decode_encode name v reqRest req hwf (hs _ rfl) (he _ rfl)]
+
+instance (priority := high) instFromCookieOption (α : Type) [c : HasAtom α] :
+    FromCookie (Option α) where
+  encodeCookie n v req := match v with | some a => putCookie n (c.encodeText a) req | none => req
+  decodeCookie n req := do
+    match ← getCookie? n req with
+    | none => pure none
+    | some raw => (c.decodeText raw).map some
+  mkDoc n :=
+    { param? := some { loc := .cookie, name := n, required := false,
+                       atom := c.scalar, constraints := c.constraints } }
+
+instance (priority := high) instLawfulFromCookieOption (α : Type)
+    [c : HasAtom α] [hl : LawfulHasAtom α] : LawfulFromCookie (Option α) where
+  encode_method _ v _ := by cases v <;> rfl
+  encode_path _ v _ := by cases v <;> rfl
+  encode_frame n _ v _ hwf hsn hd := by cases v <;> [rfl; exact putCookie_frame n _ hwf hsn hd]
+  decode_encode n v rr req hwf hs he := by
+    have hg : getCookie? n req = getCookie? n (FromCookie.encodeCookie n v rr) := by
+      simp [getCookie?, show lookupCookie req.headers n = _ from hs]
+    simp only [FromCookie.decodeCookie, hg]
+    cases v <;> simp [FromCookie.encodeCookie, getCookie?, putCookie,
+      show lookupCookie rr.headers n = none from he,
+      lookupCookie_cons_cookie_self hwf, percentDecode_percentEncode,
+      hl.decodeText_encodeText, bind, Except.bind, Except.map, pure, Except.pure]
+
+instance (priority := low) instFromCookieReq (α : Type) [c : HasAtom α] : FromCookie α where
+  encodeCookie n a req := putCookie n (c.encodeText a) req
+  decodeCookie n req := do
+    match ← getCookie? n req with
+    | none => .error (.missingField n)
+    | some raw => c.decodeText raw
+  mkDoc n :=
+    { param? := some { loc := .cookie, name := n, required := true,
+                       atom := c.scalar, constraints := c.constraints } }
+
+instance (priority := low) instLawfulFromCookieReq (α : Type)
+    [c : HasAtom α] [hl : LawfulHasAtom α] : LawfulFromCookie α where
+  encode_method _ _ _ := rfl
+  encode_path _ _ _ := rfl
+  encode_frame n _ _ _ hwf hsn hd := putCookie_frame n _ hwf hsn hd
+  decode_encode n v rr req hwf hs _ := by
+    have hg : getCookie? n req = getCookie? n (FromCookie.encodeCookie n v rr) := by
+      simp [getCookie?, show lookupCookie req.headers n = _ from hs]
+    simp only [FromCookie.decodeCookie, hg]
+    simp [FromCookie.encodeCookie, getCookie?, putCookie,
+      lookupCookie_cons_cookie_self hwf, percentDecode_percentEncode,
+      hl.decodeText_encodeText, bind, Except.bind, Except.map]
 
 end PolyFunServer.Api

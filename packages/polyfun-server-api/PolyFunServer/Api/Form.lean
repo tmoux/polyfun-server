@@ -1,15 +1,14 @@
 module
 
-public import PolyFunServer.Api.Cookie
-public import PolyFunServer.Api.Multipart
+public import PolyFunServer.Api.Request
 
 /-!
 # Form URL-encoded request bodies
 
-Provides pure codecs, lookup helpers, and the kernel-verified round-trip theorem
-`decodeFormUrlEncoded_encodeFormUrlEncoded` for `application/x-www-form-urlencoded`, reusing
-`PolyFunServer.Schema`'s verified `percentEncode` / `percentDecode`. Re-exports
-`PolyFunServer.Api.Multipart` so existing `Api.Form` imports remain intact.
+Provides pure codecs, lookup helpers, the `FromBody UrlEncodedForm` instance, and the
+kernel-verified round-trip theorem `decodeFormUrlEncoded_encodeFormUrlEncoded` for
+`application/x-www-form-urlencoded`, reusing `PolyFunServer.Schema`'s verified
+`percentEncode` / `percentDecode`.
 -/
 
 @[expose] public section
@@ -133,5 +132,24 @@ theorem decodeFormUrlEncoded_encodeFormUrlEncoded (form : UrlEncodedForm) :
     rw [hnonempty, hlist, splitOnChar_intercalate '&' _ hnePairs hnoAmp]
     simp only [Bool.false_eq_true, ↓reduceIte, List.map_map, Function.comp_def, hmap (hd :: tl),
       Except.map]
+
+/-- Lawful `FromBody` instance for `application/x-www-form-urlencoded` bodies. -/
+instance (priority := high) instFromBodyForm : FromBody UrlEncodedForm where
+  encodeBody form := .raw "application/x-www-form-urlencoded" (encodeFormUrlEncoded form)
+  decodeBody
+    | .raw actualCt bs =>
+      if mediaTypeEssence actualCt == "application/x-www-form-urlencoded" then
+        decodeFormUrlEncoded bs
+      else .error (.parseError "application/x-www-form-urlencoded" actualCt)
+    | .empty => .ok ⟨[]⟩
+    | .json _ => .error (.parseError "form body" "json")
+  doc :=
+    { body? := some { contentType := "application/x-www-form-urlencoded", required := false } }
+
+instance (priority := high) instLawfulFromBodyForm : LawfulFromBody UrlEncodedForm where
+  decode_encode form := by
+    have hct : mediaTypeEssence "application/x-www-form-urlencoded" ==
+        "application/x-www-form-urlencoded" := by decide
+    simp [FromBody.encodeBody, FromBody.decodeBody, hct, decodeFormUrlEncoded_encodeFormUrlEncoded]
 
 end PolyFunServer.Api

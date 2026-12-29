@@ -159,4 +159,8 @@ instance instLawfulHttpResponseCodecJsonOrText (status : Std.Http.Status) (α : 
       simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp, hct,
         String.toUTF8_eq_toByteArray, String.fromUTF8?, s.isValidUTF8]
 
+instance instHasResponseSchemaJsonOrText (status : Std.Http.Status) (α : Type)
+    [ia : HasSchema α] : HasResponseSchema status (JsonOrText α) :=
+  ⟨.negotiated ia.schema⟩
+
 end PolyFunServer.Api

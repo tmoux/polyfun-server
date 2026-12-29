@@ -167,18 +167,27 @@ private def manifestAndTableSpec : Spec :=
         | loginDoc :: itemDoc :: _ => loginDoc.cookies == ["sid"] && itemDoc.cookies == []
         | _ => false
       expect cookiesOk
-    it "exports JSON manifest and activeRoutesFrom" do
-      let m := demoApi.toJsonManifest "demo" "1.0.0"
+    it "exports OpenAPI 3.1.0 and activeRoutesFrom" do
+      let m := demoApi.toOpenApi "demo" "1.0.0"
       let txt := m.compress
-      expect ((m.getObjValAs? String "title" == .ok "demo") &&
-        (m.getObjValAs? String "version" == .ok "1.0.0") &&
+      expect ((m.getObjValAs? String "openapi" == .ok "3.1.0") &&
+        ((m.getObjVal? "info").bind (·.getObjValAs? String "title") == .ok "demo") &&
+        ((m.getObjVal? "info").bind (·.getObjValAs? String "version") == .ok "1.0.0") &&
         containsSubstr txt "https://json-schema.org/draft/2020-12/schema" &&
-        containsSubstr txt "\"catchAll\":true" && containsSubstr txt "\"flag\":true" &&
-        containsSubstr txt "\"multi\":true" && containsSubstr txt "\"x-req\"" &&
-        containsSubstr txt "\"x-key\"" &&
+        containsSubstr txt "\"/items/{id}\"" && containsSubstr txt "\"/files/{rest}\"" &&
+        containsSubstr txt "\"in\":\"header\"" && containsSubstr txt "\"x-req\"" &&
+        containsSubstr txt "\"in\":\"cookie\"" && containsSubstr txt "\"x-key\"" &&
         containsSubstr txt "\"application/x-www-form-urlencoded\"" &&
         containsSubstr txt "\"multipart/form-data\"" &&
-        containsSubstr txt "\"contentMediaType\":\"application/octet-stream\"")
+        containsSubstr txt "\"contentMediaType\":\"application/octet-stream\"" &&
+        containsSubstr txt "\"required\":false")
+      let scResp := IntrospectInternal.openApiResponses .ok
+        (.withSetCookie "a" .int (.withSetCookie "b" .string .empty) {})
+      expect (containsSubstr scResp.compress "\"set-cookie\"" &&
+        containsSubstr scResp.compress "Cookies: a, b" &&
+        containsSubstr scResp.compress "\"type\":\"string\"")
+      let nesSch := (inferInstance : HasResponseSchema .ok NonEmptyString).responseSchema
+      expect (containsSubstr (nesSch.toJsonSchema.compress) "\"minLength\":1")
       let active := demoApi.activeRoutesFrom [("anon", .anon), ("authed", .authed 1)]
       shouldBe (active.map fun (s, d) ↦ (s, d.path))
         [("anon", "/login"), ("authed", "/items/:id"), ("authed", "/files/*rest"),
@@ -283,7 +292,7 @@ private def encodingOptionsSpec : Spec :=
       let opts : JsonEncodingOptions := { tagStyle := .external }
       let rsTxt := (ResponseSchema.toJsonSchema (.json sampleUnionSchema) opts).compress
       let sumApi : ApiSpec Unit := ApiSpec.ep ("u" :> Body (Sum String Int) :> Post PlainText)
-      let mTxt := (sumApi.toJsonManifest "demo" "1.0.0" opts).compress
+      let mTxt := (sumApi.toOpenApi "demo" "1.0.0" opts).compress
       expect (containsSubstr rsTxt "\"properties\":{\"ok\":" &&
         containsSubstr mTxt "\"properties\":{\"inl\":" &&
         containsSubstr mTxt "\"required\":[\"inl\"]")

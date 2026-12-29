@@ -513,13 +513,15 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
     |>.withOpenApi "test" "1.0" pingApi ["openapi.json"]
     |>.withServiceOpenApi "svc" "1.0" openApiSvc ["svc-openapi.json"]
   let otc ← testClient openApiApp
-  for (path, keys) in [(["openapi.json"], ["routes"]),
-      (["svc-openapi.json"], ["publicRoutes", "sessionRoutes"])] do
+  for (path, keys) in [(["openapi.json"], ["openapi", "paths"]),
+      (["svc-openapi.json"], ["openapi", "info", "paths"])] do
     match ← otc.send ⟨.get, path, [], [], .empty, none⟩ with
     | .ok r =>
       checkEq s!"OpenAPI {path} 200" r.status.toCode 200
       match r.body with
-      | .json j => for k in keys do
+      | .json j =>
+        checkEq s!"OpenAPI {path} version" (j.getObjValAs? String "openapi") (.ok "3.1.0")
+        for k in keys do
           checkEq s!"OpenAPI {path} has {k}" (j.getObjVal? k).isOk true
       | other => throw (IO.userError s!"expected JSON for {path}, got {repr other}")
     | .error e => throw (IO.userError s!"OpenAPI {path} error: {e}")

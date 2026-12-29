@@ -8,7 +8,7 @@ public import PolyFunServer.Api.Response
 Defines:
 * `ReqSlot` and `HttpRequest.{SameAt, EmptyAt}` separation framing over query parameters,
   normalized headers, cookies, and body payload.
-* `PathSeg` and `PartDoc` static route introspection descriptors.
+* `PathSeg` and `PartMeta` static route introspection descriptors.
 * `RoutePart` and `RoutePart.Lawful`: open request-component record with framing and round-trip
   laws.
 * `ParamsCons` and `RequestSpec`: cast-free right-nested parameter telescopes and `partsWF`.
@@ -87,7 +87,7 @@ theorem HttpRequest.EmptyAt_empty (m : Std.Http.Method) (s : ReqSlot) :
     HttpRequest.EmptyAt s ⟨m, [], [], [], .empty, none⟩ := by
   cases s <;> trivial
 
-/-! ## Static path segments and part metadata -/
+/-! ## Static path segments and open part metadata -/
 
 /-- Static path segment pattern extracted from a list of `RoutePart`s. -/
 inductive PathSeg : Type where
@@ -99,28 +99,57 @@ inductive PathSeg : Type where
   | captureAll (name : String)
   deriving DecidableEq, BEq, Repr
 
-/-- Static introspection metadata describing a single `RoutePart`. -/
-inductive PartDoc : Type where
-  /-- Literal path segment. -/
-  | lit (segment : String)
-  /-- Single-segment path capture. -/
-  | capture (name : String) (atom : Scalar)
-  /-- Trailing catch-all path capture. -/
-  | captureAll (name : String) (atom : Scalar)
-  /-- Query parameter (optional, required, multi-value, or flag). -/
-  | query (name : String) (required multi flag : Bool) (atom : Scalar)
-  /-- Request header (optional, required, or multi-value). -/
-  | header (name : String) (required multi : Bool) (atom : Scalar)
-  /-- Request cookie (optional or required). -/
-  | cookie (name : String) (required : Bool) (atom : Scalar)
-  /-- JSON request body. -/
-  | jsonBody (schema : Schema)
-  /-- Raw request body with media type. -/
-  | rawBody (contentType : String)
-  /-- URL-encoded form body. -/
-  | formBody
-  /-- Multipart form-data body. -/
-  | multipartBody
+/-- Wire location of a request parameter extractor for static introspection and OpenAPI export. -/
+inductive ParamLoc : Type where
+  /-- Single-segment or catch-all path capture. -/
+  | path
+  /-- URL query parameter. -/
+  | query
+  /-- HTTP request header. -/
+  | header
+  /-- HTTP `Cookie` parameter. -/
+  | cookie
+  deriving DecidableEq, BEq, Repr
+
+/-- Open metadata descriptor for a path, query, header, or cookie parameter extractor. -/
+structure PartParamMeta where
+  /-- Parameter wire location. -/
+  loc : ParamLoc
+  /-- Parameter name (normalized lowercase for headers). -/
+  name : String
+  /-- Whether the parameter is required. -/
+  required : Bool := true
+  /-- Whether repeated values are accepted (array schema). -/
+  multi : Bool := false
+  /-- Whether this is a valueless boolean query flag. -/
+  flag : Bool := false
+  /-- Whether this is a trailing catch-all path segment. -/
+  catchAll : Bool := false
+  /-- Base scalar wire representation. -/
+  atom : Scalar
+  /-- Refinement bounds and pattern constraints emitted into JSON Schema / OpenAPI. -/
+  constraints : ScalarConstraints := {}
+  deriving Repr
+
+/-- Open metadata descriptor for a request body extractor. -/
+structure PartBodyMeta where
+  /-- Request media type (e.g. `"application/json"`). -/
+  contentType : String
+  /-- Optional structured schema (`none` for opaque/form/multipart bodies). -/
+  schema? : Option Schema := none
+  /-- Whether the body carries arbitrary raw bytes (`contentMediaType`). -/
+  isBinary : Bool := false
+  /-- Whether an empty request body is rejected. -/
+  required : Bool := true
+  deriving Repr
+
+/-- Open introspection metadata attached to a `RoutePart`. Literal segments leave both fields
+`none`; custom extractors populate `param?` or `body?` without editing core introspection code. -/
+structure PartMeta where
+  /-- Optional parameter descriptor (path, query, header, or cookie). -/
+  param? : Option PartParamMeta := none
+  /-- Optional request-body descriptor. -/
+  body? : Option PartBodyMeta := none
   deriving Repr
 
 /-! ## Open `RoutePart` structure and framing lawfulness -/
@@ -144,8 +173,8 @@ structure RoutePart : Type 1 where
   encode : Param → HttpRequest HttpBody → HttpRequest HttpBody
   /-- Decode a typed parameter and return remaining path segments. -/
   decode : List String → HttpRequest HttpBody → Except DecodeError (Param × List String)
-  /-- Static introspection descriptor. -/
-  doc : PartDoc
+  /-- Open static introspection descriptor. -/
+  doc : PartMeta := {}
 
 /-- Separation-framing and round-trip lawfulness for a `RoutePart`. -/
 class RoutePart.Lawful (part : RoutePart) : Prop where

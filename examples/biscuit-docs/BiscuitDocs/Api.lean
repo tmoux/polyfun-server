@@ -41,7 +41,7 @@ routes AuthRoutes (DocSessionState) where
 /-- Document CRUD endpoints over the authenticated `userId` (strictly `.borrow`). -/
 routes DocsRoutes (String) where
   list : GET => OwnedDocList
-  create : POST [Body CreateDocReq] => Created (fun uid ↦ Except DocError (OwnedDoc uid))
+  create : POST [Body CreateDocReq] => fun uid ↦ Created (Except DocError (OwnedDoc uid))
   get : GET :id : Nat => fun uid ↦ Except DocError (OwnedDoc uid)
   update : PUT :id : Nat [Body UpdateDocReq] => fun uid ↦ Except DocError (OwnedDoc uid)
   delete : DELETE :id : Nat => NoContent (Except DocError Unit)

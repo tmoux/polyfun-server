@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServer.Api.Compile
+public import PolyFunServer.Api.Verify
 
 /-!
 # Static API introspection, JSON Schema export, and state-graph rendering
@@ -13,7 +13,8 @@ human-readable exports derived directly from `ApiSpec`, `Endpoint`, `RoutePart`,
 * Draft 2020-12 JSON Schema export (`Scalar.toJsonSchema`, `Scalar.toTextJsonSchema`,
   `RecSchema.toJsonSchema`, `Schema.toJsonSchema`, `ResponseSchema.toJsonSchema`) parameterized
   by `JsonEncodingOptions` (defaulting to `{}`).
-* Full service manifest JSON export (`Endpoint.toJsonManifest`, `ApiSpec.toJsonManifest`).
+* OpenAPI 3.1.0 document export (`ApiSpec.toOpenApi`, `VerifiedService.toOpenApi`,
+  `VerifiedServiceGroup.toOpenApi`).
 * State-machine graph exporters (`StateTransitionEdge`, `ApiSpec.activeRoutesFrom`,
   `formatDotGraph`, `formatMermaidGraph`) with collision-free synthetic IDs and escaping.
 -/
@@ -376,15 +377,15 @@ def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOption
     Json.mkObj
       [ ("kind", Json.str "plainText"), ("contentType", Json.str "text/plain; charset=utf-8")
       , ("schema", Scalar.toJsonSchema .string) ]
-  | .withHeader name atom inner =>
+  | .withHeader name atom inner constraints =>
     Json.mkObj
       [ ("kind", Json.str "withHeader"), ("header", Json.str name)
-      , ("schema", Scalar.toTextJsonSchema atom)
+      , ("schema", Scalar.toTextJsonSchema atom constraints)
       , ("inner", ResponseSchema.toJsonSchema inner opts) ]
-  | .withSetCookie name atom inner =>
+  | .withSetCookie name atom inner constraints =>
     Json.mkObj
       [ ("kind", Json.str "withSetCookie"), ("cookie", Json.str name)
-      , ("schema", Scalar.toTextJsonSchema atom)
+      , ("schema", Scalar.toTextJsonSchema atom constraints)
       , ("inner", ResponseSchema.toJsonSchema inner opts) ]
   | .negotiated jsonSchema =>
     Json.mkObj
@@ -401,96 +402,177 @@ def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOption
       [ ("kind", Json.str "fallible"), ("error", Schema.toJsonSchema errSchema opts)
       , ("ok", ResponseSchema.toJsonSchema okSchema opts) ]
 
-/-! ## Service JSON manifest export -/
+/-! ## OpenAPI 3.1.0 export -/
+
+/-- Format a static `PathSeg` list as an OpenAPI 3.1 path template (e.g. `"/items/{id}"`). -/
+def formatOpenApiPath (segs : List PathSeg) : String :=
+  "/" ++ String.intercalate "/" (segs.map fun
+    | .lit s => s
+    | .capture name => "{" ++ name ++ "}"
+    | .captureAll name => "{" ++ name ++ "}")
 
 namespace IntrospectInternal
 
-/-- Build a JSON parameter entry for a path, query, header, or cookie extractor. -/
-def paramEntry (sectionName name : String) (req : Bool) (schema : Json)
-    (extra : List (String × Json) := []) : Option (String × Json) :=
-  some (sectionName, Json.mkObj
-    ([("name", Json.str name), ("required", Json.bool req)] ++ extra ++ [("schema", schema)]))
+/-- Convert a `ParamLoc` to its OpenAPI `"in"` value. -/
+def paramLocStr : ParamLoc → String
+  | .path => "path"
+  | .query => "query"
+  | .header => "header"
+  | .cookie => "cookie"
 
-/-- Build a JSON request-body entry. -/
-def bodyEntry (ct : String) (schema : Json) : Option (String × Json) :=
-  some ("requestBody", Json.mkObj [("contentType", Json.str ct), ("schema", schema)])
+/-- Build an OpenAPI 3.1 parameter object from open `PartParamMeta`, preserving constraints. -/
+def openApiParam (p : PartParamMeta) : Json :=
+  let baseSchema :=
+    if p.flag then Scalar.toJsonSchema .bool
+    else if p.multi then mkArraySchema (Scalar.toTextJsonSchema p.atom p.constraints)
+    else Scalar.toTextJsonSchema p.atom p.constraints
+  let req := p.loc == .path || (p.required && !p.flag)
+  let desc := if p.catchAll then [("description", Json.str "Catch-all path segments")] else []
+  Json.mkObj <|
+    [ ("name", Json.str p.name)
+    , ("in", Json.str (paramLocStr p.loc))
+    , ("required", Json.bool req)
+    , ("schema", baseSchema) ] ++ desc
 
-/-- Convert a single `RoutePart` into its `(manifestSection, jsonSpec)` pair, if any. -/
-def describeRoutePartJson (part : RoutePart) (opts : JsonEncodingOptions := {}) :
-    Option (String × Json) :=
-  match part.doc with
-  | .lit _ => none
-  | .capture name atom =>
-    some ("pathCaptures", Json.mkObj
-      [("name", Json.str name), ("schema", Scalar.toTextJsonSchema atom)])
-  | .captureAll name atom =>
-    some ("pathCaptures", Json.mkObj
-      [ ("name", Json.str name), ("catchAll", Json.bool true)
-      , ("schema", mkArraySchema (Scalar.toTextJsonSchema atom)) ])
-  | .query name req mul flg atom =>
-    if flg then
-      paramEntry "queryParams" name false (Scalar.toJsonSchema .bool) [("flag", Json.bool true)]
-    else if mul then
-      paramEntry "queryParams" name req (mkArraySchema (Scalar.toTextJsonSchema atom))
-        [("multi", Json.bool true)]
-    else paramEntry "queryParams" name req (Scalar.toTextJsonSchema atom)
-  | .header name req mul atom =>
-    let hn := normalizeHeaderName name
-    if mul then
-      paramEntry "headers" hn req (mkArraySchema (Scalar.toTextJsonSchema atom))
-        [("multi", Json.bool true)]
-    else paramEntry "headers" hn req (Scalar.toTextJsonSchema atom)
-  | .cookie name req atom =>
-    paramEntry "cookies" name req (Scalar.toTextJsonSchema atom)
-  | .jsonBody schema => bodyEntry "application/json" (Schema.toJsonSchema schema opts)
-  | .rawBody ct =>
-    bodyEntry ct (Json.mkObj [("type", Json.str "string"), ("contentMediaType", Json.str ct)])
-  | .formBody =>
-    bodyEntry "application/x-www-form-urlencoded" (Json.mkObj [("type", Json.str "object")])
-  | .multipartBody => bodyEntry "multipart/form-data" (Json.mkObj [("type", Json.str "object")])
-
-/-- Build the JSON manifest object for a single endpoint or mounted endpoint. -/
-def buildRouteManifest (method : Std.Http.Method) (parts : List RoutePart)
-    (status : Std.Http.Status) (resp : ResponseSchema) (summary : Option String)
-    (opts : JsonEncodingOptions := {}) : Json :=
-  let entries := parts.filterMap (describeRoutePartJson · opts)
-  let collect (key : String) : Array Json :=
-    (entries.filterMap fun (k, v) ↦ if k == key then some v else none).toArray
-  let bodyField := (collect "requestBody")[0]?.toList.map fun b ↦ ("requestBody", b)
-  let sumField := summary.toList.map fun s ↦ ("summary", Json.str s)
+/-- Build an OpenAPI 3.1 `requestBody` object from open `PartBodyMeta`. -/
+def openApiRequestBody (b : PartBodyMeta) (opts : JsonEncodingOptions := {}) : Json :=
+  let schema := match b.schema? with
+    | some s => Schema.toJsonSchema s opts
+    | none =>
+      if b.isBinary then
+        Json.mkObj [("type", Json.str "string"), ("contentMediaType", Json.str b.contentType)]
+      else Json.mkObj [("type", Json.str "object")]
   Json.mkObj
-    ([ ("method", Json.str (toString method).toUpper)
-     , ("path", Json.str (formatPathTemplate (RequestSpec.pathPattern parts)))
-     , ("status", Json.num status.toCode.toNat)
-     , ("pathCaptures", Json.arr (collect "pathCaptures"))
-     , ("queryParams", Json.arr (collect "queryParams"))
-     , ("headers", Json.arr (collect "headers"))
-     , ("cookies", Json.arr (collect "cookies"))
-     , ("response", ResponseSchema.toJsonSchema resp opts) ]
-     ++ bodyField ++ sumField)
+    [ ("required", Json.bool b.required)
+    , ("content", Json.mkObj [(b.contentType, Json.mkObj [("schema", schema)])]) ]
+
+/-- Peel response headers, cookie names, and error schemas into OpenAPI 3.1 response fields. -/
+def openApiRespParts (rs : ResponseSchema) (opts : JsonEncodingOptions := {}) :
+    List (String × Json) × List String × Option Json × List Json :=
+  match rs with
+  | .empty => ([], [], none, [])
+  | .json s =>
+    ([], [], some (Json.mkObj [("application/json",
+      Json.mkObj [("schema", Schema.toJsonSchema s opts)])]), [])
+  | .plainText =>
+    ([], [], some (Json.mkObj [("text/plain; charset=utf-8",
+      Json.mkObj [("schema", Scalar.toJsonSchema .string)])]), [])
+  | .withHeader name atom inner c =>
+    let (hdrs, cookies, content?, errs) := openApiRespParts inner opts
+    let hdrs' := if hdrs.any (·.1 == name) then hdrs
+      else (name, Json.mkObj [("schema", Scalar.toTextJsonSchema atom c)]) :: hdrs
+    (hdrs', cookies, content?, errs)
+  | .withSetCookie name _ inner _ =>
+    let (hdrs, cookies, content?, errs) := openApiRespParts inner opts
+    (hdrs, name :: cookies, content?, errs)
+  | .negotiated js =>
+    ([], [], some (Json.mkObj
+      [ ("application/json", Json.mkObj [("schema", Schema.toJsonSchema js opts)])
+      , ("text/plain; charset=utf-8", Json.mkObj [("schema", Scalar.toJsonSchema .string)]) ]),
+      [])
+  | .fallible errS okS =>
+    let (hdrs, cookies, content?, errs) := openApiRespParts okS opts
+    (hdrs, cookies, content?, Schema.toJsonSchema errS opts :: errs)
+
+/-- Build the OpenAPI 3.1 `responses` object for an endpoint, merging repeated `set-cookie`
+headers into a single string-typed header entry. -/
+def openApiResponses (status : Std.Http.Status) (resp : ResponseSchema)
+    (opts : JsonEncodingOptions := {}) : Json :=
+  let (hdrs, cookies, content?, errs) := openApiRespParts resp opts
+  let scHdr := if cookies.isEmpty then []
+    else [("set-cookie", Json.mkObj
+      [ ("description", Json.str ("Cookies: " ++ String.intercalate ", " cookies))
+      , ("schema", Scalar.toJsonSchema .string) ])]
+  let allHdrs := hdrs ++ scHdr
+  let okFields := [("description", Json.str s!"HTTP {status.toCode}")] ++
+    (if allHdrs.isEmpty then [] else [("headers", Json.mkObj allHdrs)]) ++
+    content?.toList.map fun c ↦ ("content", c)
+  let errEntry := match errs with
+    | [] => []
+    | [es] => [("default", Json.mkObj
+        [ ("description", Json.str "Error response")
+        , ("content", Json.mkObj [("application/json", Json.mkObj [("schema", es)])]) ])]
+    | es => [("default", Json.mkObj
+        [ ("description", Json.str "Error response")
+        , ("content", Json.mkObj
+            [("application/json", Json.mkObj [("schema",
+              Json.mkObj [("oneOf", Json.arr es.toArray)])])]) ])]
+  Json.mkObj ((s!"{status.toCode}", Json.mkObj okFields) :: errEntry)
+
+/-- Build a single OpenAPI 3.1 operation object for a mounted endpoint. -/
+def openApiOperation (parts : List RoutePart) (status : Std.Http.Status)
+    (resp : ResponseSchema) (info : EndpointMeta) (secured : Bool)
+    (opts : JsonEncodingOptions := {}) : Json :=
+  let params := (parts.filterMap fun p ↦ p.doc.param?.map openApiParam).toArray
+  let body? := (parts.findSome? fun p ↦ p.doc.body?).map (openApiRequestBody · opts)
+  let fields :=
+    [("responses", openApiResponses status resp opts)] ++
+    info.summary.toList.map (fun s ↦ ("summary", Json.str s)) ++
+    (if info.tags.isEmpty then [] else [("tags", Json.arr (info.tags.map Json.str).toArray)]) ++
+    (if params.isEmpty then [] else [("parameters", Json.arr params)]) ++
+    body?.toList.map (fun b ↦ ("requestBody", b)) ++
+    (if secured then [("security", Json.arr #[Json.mkObj [("bearerAuth", Json.arr #[])]])] else [])
+  Json.mkObj fields
+
+/-- Group `(path, methodLower, operation)` entries into an OpenAPI `paths` object, keeping the
+first matching declaration per `(path, method)`. -/
+def buildOpenApiPaths (ops : List (String × String × Json)) : Json :=
+  let grouped := ops.foldl (init := ([] : List (String × List (String × Json))))
+    fun acc (path, meth, op) ↦
+      match acc.find? fun p : String × List (String × Json) ↦ p.1 == path with
+      | some _ => acc.map fun (k, ms) ↦
+          if k == path && !ms.any (·.1 == meth) then (k, ms ++ [(meth, op)]) else (k, ms)
+      | none => acc ++ [(path, [(meth, op)])]
+  Json.mkObj (grouped.map fun (p, ms) ↦ (p, Json.mkObj ms))
+
+/-- Assemble a complete OpenAPI 3.1.0 document from path operations. -/
+def assembleOpenApi (title version : String) (ops : List (String × String × Json))
+    (hasSecurity : Bool) : Json :=
+  let components :=
+    if hasSecurity then
+      [("components", Json.mkObj [("securitySchemes", Json.mkObj
+        [("bearerAuth", Json.mkObj
+          [ ("type", Json.str "http"), ("scheme", Json.str "bearer") ])])])]
+    else []
+  Json.mkObj
+    ([ ("openapi", Json.str "3.1.0")
+     , ("jsonSchemaDialect", Json.str "https://json-schema.org/draft/2020-12/schema")
+     , ("info", Json.mkObj [("title", Json.str title), ("version", Json.str version)])
+     , ("paths", buildOpenApiPaths ops) ] ++ components)
+
+/-- Convert a list of mounted endpoints into OpenAPI `(path, method, operation)` triples. -/
+def mountedToOps {S_in S_out : Type} (eps : List (MountedEndpoint S_in S_out))
+    (secured : Bool) (opts : JsonEncodingOptions := {}) : List (String × String × Json) :=
+  eps.map fun m ↦
+    let p := formatOpenApiPath (RequestSpec.pathPattern m.parts)
+    let meth := (toString m.ep.method).toLower
+    let op := openApiOperation m.parts m.ep.status m.ep.respSchema m.ep.info secured opts
+    (p, meth, op)
 
 end IntrospectInternal
 
-/-- Export a single `Endpoint` as a JSON manifest entry under `opts`. -/
-def Endpoint.toJsonManifest {S_in S_out : Type} (ep : Endpoint S_in S_out)
-    (opts : JsonEncodingOptions := {}) : Json :=
-  IntrospectInternal.buildRouteManifest ep.method ep.parts ep.status ep.respSchema ep.summary opts
+/-- Export an `ApiSpec` as an OpenAPI 3.1.0 document under `opts`. -/
+def ApiSpec.toOpenApi {S_in S_out : Type} (title version : String)
+    (api : ApiSpec S_in S_out) (opts : JsonEncodingOptions := {})
+    (secured : Bool := false) : Json :=
+  IntrospectInternal.assembleOpenApi title version
+    (IntrospectInternal.mountedToOps api.endpoints secured opts) secured
 
-/-- Export a `MountedEndpoint` (including accumulated prefixes) as a JSON manifest entry. -/
-def MountedEndpoint.toJsonManifest {S_in S_out : Type} (m : MountedEndpoint S_in S_out)
-    (opts : JsonEncodingOptions := {}) : Json :=
-  IntrospectInternal.buildRouteManifest m.ep.method m.parts m.ep.status m.ep.respSchema
-    m.ep.summary opts
+/-- Export a `VerifiedService` as a unified OpenAPI 3.1.0 document marking session routes with
+`bearerAuth` security. -/
+def VerifiedService.toOpenApi {S : Type} (title version : String)
+    (svc : VerifiedService S) (opts : JsonEncodingOptions := {}) : Json :=
+  let hasSec := !svc.sessionApi.endpoints.isEmpty
+  let ops := IntrospectInternal.mountedToOps svc.publicApi.endpoints false opts ++
+    IntrospectInternal.mountedToOps svc.sessionApi.endpoints true opts
+  IntrospectInternal.assembleOpenApi title version ops hasSec
 
-/-- Export a machine-readable JSON service manifest for `api` referencing JSON Schema
-Draft 2020-12. -/
-def ApiSpec.toJsonManifest {S_in S_out : Type} (title version : String)
-    (api : ApiSpec S_in S_out) (opts : JsonEncodingOptions := {}) : Json :=
-  Json.mkObj
-    [ ("schemaDialect", Json.str "https://json-schema.org/draft/2020-12/schema")
-    , ("title", Json.str title)
-    , ("version", Json.str version)
-    , ("routes", Json.arr (api.endpoints.map (MountedEndpoint.toJsonManifest · opts)).toArray) ]
+/-- Export a `VerifiedServiceGroup` as a unified OpenAPI 3.1.0 document. -/
+def VerifiedServiceGroup.toOpenApi {S : Type} {G₁ G₂ : Type 1}
+    [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (title version : String) (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (opts : JsonEncodingOptions := {}) : Json :=
+  svc.toVerifiedService.toOpenApi title version opts
 
 /-! ## State-machine graph exporters -/
 

@@ -142,6 +142,13 @@ def sessionVerified : VerifiedApi S S :=
 /-- Emit static metadata for both public and session routes. -/
 def describe : List EndpointDoc := svc.publicApi.describe ++ svc.sessionApi.describe
 
+/-- Compile inline `EndpointMeta` rate-limit weights across both public and session routes. -/
+def metaRateMatcher (tagCosts : List (String × Option Nat) := [])
+    (defaultCost : Option Nat := some 1) : PolicyMatcher (Option Nat) :=
+  PolicyMatcher.ofEntries <|
+    svc.publicApi.metaRateEntries tagCosts defaultCost ++
+    svc.sessionApi.metaRateEntries tagCosts defaultCost
+
 end VerifiedService
 
 /-- Empty route group with arbitrary state index `S`, used for omitted `public` or `session`
@@ -179,6 +186,13 @@ structure ServicePolicies (P : Type) {G₁ G₂ : Type 1} {S : Type}
   pub : ApiGroup.Policies P pubRoutes
   /-- Policies for authenticated session routes. -/
   session : ApiGroup.Policies P sessRoutes
+
+/-- Default `ServicePolicies` assigning `default` to every public and session endpoint. -/
+instance instInhabitedServicePolicies {P : Type} {G₁ G₂ : Type 1} {S : Type}
+    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [Inhabited P]
+    {pubRoutes : G₁} {sessRoutes : G₂} :
+    Inhabited (ServicePolicies P pubRoutes sessRoutes) :=
+  ⟨⟨default, default⟩⟩
 
 /-- Verified service indexed directly by its public and session route-group values so `def`
 declarations keep proofs opaque while `.Server`, `.Policies`, `.publicApi`, and `.sessionApi`
@@ -246,6 +260,12 @@ def sessionVerified (svc : VerifiedServiceGroup S pubRoutes sessRoutes) : Verifi
 /-- Emit static metadata for both public and session routes. -/
 def describe (svc : VerifiedServiceGroup S pubRoutes sessRoutes) : List EndpointDoc :=
   svc.toVerifiedService.describe
+
+/-- Compile inline `EndpointMeta` rate-limit weights across both public and session routes. -/
+def metaRateMatcher (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tagCosts : List (String × Option Nat) := [])
+    (defaultCost : Option Nat := some 1) : PolicyMatcher (Option Nat) :=
+  svc.toVerifiedService.metaRateMatcher tagCosts defaultCost
 
 /-- Certify that every endpoint in `svc.sessionApi` is `.borrow`. -/
 theorem allBorrow (svc : VerifiedServiceGroup S pubRoutes sessRoutes)

@@ -420,6 +420,8 @@ structure EndpointDoc where
   response : ResponseSchema
   /-- Optional summary text. -/
   summary : Option String
+  /-- OpenAPI/grouping tags attached to the endpoint. -/
+  tags : List String := []
   deriving Repr
 
 /-- Format a static `PathSeg` list as a leading-slash URL template. -/
@@ -440,7 +442,8 @@ def describeParts {S_in S_out : Type} (ep : Endpoint S_in S_out)
   cookies := RequestSpec.cookieNames parts
   hasBody := RequestSpec.hasBody parts
   response := ep.respSchema
-  summary := ep.summary
+  summary := ep.info.summary
+  tags := ep.info.tags
 
 /-- Produce static route metadata for an `Endpoint`. -/
 def Endpoint.describe {S_in S_out : Type} (ep : Endpoint S_in S_out) : EndpointDoc :=

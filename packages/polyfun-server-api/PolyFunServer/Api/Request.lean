@@ -1,7 +1,6 @@
 module
 
 public import PolyFunServer.Api.Parts
-public import PolyFunServer.Api.Form
 
 /-!
 # Type-driven HTTP request part combinators
@@ -9,10 +8,9 @@ public import PolyFunServer.Api.Form
 Builds lawful `RoutePart` combinators on top of `PolyFunServer.Api.Parts`:
 * Path combinators: `RoutePart.lit` (with `Coe String RoutePart`), `Capture`, `CaptureAll`.
 * Unified slot combinators via `SlotKind` / `FromSlot`: `Query` (`Option α`, `List α`, `Bool` flag,
-  required `α`), `Header` (`Option α`, `List α`, required `α`), and `Cookie` (`Option α`,
-  required `α`).
-* Body combinators: `Body` (`FromBody`: `UrlEncodedForm`, `MultipartForm`, JSON `[HasSchema α]`)
-  and `RawBody`.
+  required `α`) and `Header` (`Option α`, `List α`, required `α`).
+* Body combinators: `Body` (`FromBody`: JSON `[HasSchema α]`, extensible in leaf modules such as
+  `Api.Form` and `Api.Multipart`) and `RawBody`.
 -/
 
 @[expose] public section
@@ -59,7 +57,7 @@ private theorem body_frame {s : ReqSlot} {b : HttpBody} {req : HttpRequest HttpB
       if seg == segment then .ok ((), tail)
       else .error (.parseError s!"path segment '{segment}'" seg)
     | [] => .error (.missingField segment)
-  doc := .lit segment
+  doc := {}
 
 instance : Coe String RoutePart := ⟨RoutePart.lit⟩
 
@@ -82,7 +80,7 @@ instance instLawfulRoutePartLit (segment : String) : (RoutePart.lit segment).Law
     match rem with
     | seg :: tail => (c.decodeText seg).map (·, tail)
     | [] => .error (.missingField name)
-  doc := .capture name c.scalar
+  doc := { param? := some { loc := .path, name, atom := c.scalar, constraints := c.constraints } }
 
 instance instLawfulCapture (name : String) (α : Type) [c : HasAtom α] [hl : LawfulHasAtom α] :
     (Capture name α).Lawful where
@@ -103,7 +101,10 @@ instance instLawfulCapture (name : String) (α : Type) [c : HasAtom α] [hl : La
   wf := !name.isEmpty
   encode xs req := { req with path := xs.map c.encodeText ++ req.path }
   decode rem _ := (rem.mapM c.decodeText).map (·, [])
-  doc := .captureAll name c.scalar
+  doc :=
+    { param? := some
+        { loc := .path, name, multi := true, catchAll := true,
+          atom := c.scalar, constraints := c.constraints } }
 
 instance instLawfulCaptureAll (name : String) (α : Type) [c : HasAtom α] [hl : LawfulHasAtom α] :
     (CaptureAll name α).Lawful where
@@ -114,25 +115,15 @@ instance instLawfulCaptureAll (name : String) (α : Type) [c : HasAtom α] [hl :
   decode_encode _ xs _ _ hpe _ _ := by
     simp [CaptureAll, hpe name rfl, list_mapM_decode_encode c hl xs, Except.map]
 
-/-! ## Unified non-body HTTP slots (`Query`, `Header`, `Cookie`) -/
+/-! ## Unified non-body HTTP slots (`Query`, `Header`) -/
 
-/-- Kind of non-body HTTP request slot (`Query`, `Header`, or `Cookie`). -/
+/-- Kind of non-body HTTP request slot (`Query` or `Header`; cookies live in `Api.Cookie`). -/
 inductive SlotKind : Type where
   /-- URL query parameter. -/
   | query
   /-- Case-insensitive HTTP header. -/
   | header
-  /-- Percent-encoded HTTP `Cookie` entry. -/
-  | cookie
   deriving DecidableEq, Repr
-
-/-- Proof that a `SlotKind` supports repeated values (`Query` and `Header`). -/
-class MultiSlot (k : SlotKind) : Prop where
-  /-- Cookies do not carry multi-value lists. -/
-  ne_cookie : k ≠ .cookie
-
-instance : MultiSlot .query where ne_cookie := by decide
-instance : MultiSlot .header where ne_cookie := by decide
 
 namespace SlotKind
 
@@ -140,33 +131,35 @@ namespace SlotKind
 @[reducible] def slot : SlotKind → String → ReqSlot
   | .query, n => .query n
   | .header, n => .header (normalizeHeaderName n)
-  | .cookie, n => .cookie n
 
 /-- Local static validity check for slot name `n`. -/
 @[reducible] def wf : SlotKind → String → Bool
   | .query, _ => true
   | .header, n => validHeaderName n
-  | .cookie, n => validCookieName n
+
+/-- Parameter location tag for `PartMeta`. -/
+@[reducible] def paramLoc : SlotKind → ParamLoc
+  | .query => .query
+  | .header => .header
 
 /-- Static introspection descriptor for slot kind `k`. -/
-@[reducible] def mkDoc : SlotKind → String → Bool → Bool → Bool → Scalar → PartDoc
-  | .query, n, r, m, f, a => .query n r m f a
-  | .header, n, r, m, _, a => .header (normalizeHeaderName n) r m a
-  | .cookie, n, r, _, _, a => .cookie n r a
+@[reducible] def mkDoc (k : SlotKind) (n : String) (req mul flg : Bool)
+    (atom : Scalar) (constraints : ScalarConstraints := {}) : PartMeta :=
+  let nm := match k with | .query => n | .header => normalizeHeaderName n
+  { param? := some { loc := k.paramLoc, name := nm, required := req, multi := mul,
+                     flag := flg, atom, constraints } }
 
 /-- Prepend raw string value `v` at slot `(k, n)`. -/
 @[reducible] def put : SlotKind → String → String → HttpRequest HttpBody → HttpRequest HttpBody
   | .query, n, v, req => { req with query := (n, some v) :: req.query }
   | .header, n, v, req => { req with headers := (normalizeHeaderName n, v) :: req.headers }
-  | .cookie, n, v, req =>
-    { req with headers := ("cookie", n ++ "=" ++ percentEncode v) :: req.headers }
 
 /-- Prepend a list of raw values at slot `(k, n)`. -/
 @[reducible] def putList (k : SlotKind) (n : String) (vs : List String)
     (req : HttpRequest HttpBody) : HttpRequest HttpBody :=
   vs.foldr (k.put n) req
 
-/-- Read the head string value at slot `(k, n)` (percent-decoding cookies). -/
+/-- Read the head string value at slot `(k, n)`. -/
 @[reducible] def get? : SlotKind → String → HttpRequest HttpBody →
     Except DecodeError (Option String)
   | .query, n, req =>
@@ -174,16 +167,11 @@ namespace SlotKind
     | some (some raw) => .ok (some raw)
     | _ => .ok none
   | .header, n, req => .ok (lookupHeader req.headers n)
-  | .cookie, n, req =>
-    match lookupCookie req.headers n with
-    | none => .ok none
-    | some e => (percentDecode e).map some
 
 /-- Read all non-empty string values at multi-valued slot `(k, n)`. -/
 @[reducible] def getList : SlotKind → String → HttpRequest HttpBody → List String
   | .query, n, req => (lookupQueryAll req.query n).filterMap id
   | .header, n, req => lookupHeaderAll req.headers n
-  | .cookie, _, _ => []
 
 private theorem slot_norm (k : SlotKind) (n : String) : (k.slot n).isNorm = true := by
   cases k <;> simp [ReqSlot.isNorm, asciiToLower_idem]
@@ -216,16 +204,6 @@ private theorem put_frame (k : SlotKind) (n v : String) {s : ReqSlot} {req : Htt
       simp only [ReqSlot.disjoint, bne_iff_ne] at hd
       exact lookupCookie_cons_nonCookie v req.headers
         (by simpa [normalizeHeaderName, asciiToLower_idem] using hd)
-  | cookie =>
-    cases s with
-    | query _ | body => rfl
-    | header q =>
-      simp only [ReqSlot.disjoint, bne_iff_ne] at hd
-      have hqn : normalizeHeaderName q = q := by simpa [ReqSlot.isNorm] using hsn
-      exact lookupHeaderAll_cons_of_ne _ req.headers (by simpa [norm_cookie, hqn] using hd.symm)
-    | cookie q =>
-      simp only [ReqSlot.disjoint, bne_iff_ne, ne_eq, ReqSlot.cookie.injEq] at hd
-      exact lookupCookie_cons_cookie_of_ne hwf hd _
 
 private theorem putList_method (k : SlotKind) (n : String) (vs : List String)
     (req : HttpRequest HttpBody) : (k.putList n vs req).method = req.method := by
@@ -254,15 +232,12 @@ private theorem get?_congr (k : SlotKind) (n : String) {r₁ r₂ : HttpRequest 
     have hh : lookupHeader r₁.headers n = lookupHeader r₂.headers n := by
       simpa [lookupHeader_eq_head?_lookupHeaderAll] using congrArg List.head? hs
     simp [get?, hh]
-  | cookie => simp [get?, show lookupCookie r₁.headers n = lookupCookie r₂.headers n from hs]
 
 private theorem get?_put_self (k : SlotKind) (n v : String) (req : HttpRequest HttpBody)
-    (hwf : k.wf n = true) : k.get? n (k.put n v req) = .ok (some v) := by
+    (_hwf : k.wf n = true) : k.get? n (k.put n v req) = .ok (some v) := by
   cases k with
   | query => simp [get?, lookupQuery_eq_head?_lookupQueryAll, lookupQueryAll_cons_self]
   | header => simp [get?, lookupHeader_eq_head?_lookupHeaderAll, lookupHeaderAll_cons_self]
-  | cookie =>
-    simp [get?, lookupCookie_cons_cookie_self hwf, percentDecode_percentEncode, Except.map]
 
 private theorem get?_empty (k : SlotKind) (n : String) (req : HttpRequest HttpBody)
     (he : HttpRequest.EmptyAt (k.slot n) req) : k.get? n req = .ok none := by
@@ -273,13 +248,11 @@ private theorem get?_empty (k : SlotKind) (n : String) (req : HttpRequest HttpBo
   | header =>
     simp only [HttpRequest.EmptyAt, lookupHeaderAll_norm] at he
     simp [get?, lookupHeader_eq_head?_lookupHeaderAll, he]
-  | cookie => simp [get?, show lookupCookie req.headers n = none from he]
 
-private theorem getList_putList {k : SlotKind} (hk : k ≠ .cookie) (n : String)
+private theorem getList_putList (k : SlotKind) (n : String)
     (vs : List String) (req : HttpRequest HttpBody)
     (he : HttpRequest.EmptyAt (k.slot n) req) : k.getList n (k.putList n vs req) = vs := by
   cases k with
-  | cookie => exact absurd rfl hk
   | query =>
     induction vs with
     | nil => dsimp only [HttpRequest.EmptyAt] at he; simp [putList, getList, he]
@@ -293,27 +266,26 @@ private theorem getList_putList {k : SlotKind} (hk : k ≠ .cookie) (n : String)
     | cons _ _ ih =>
       simp only [putList, List.foldr_cons, getList, put, lookupHeaderAll_cons_self, ih]
 
-private theorem getList_putList_of_empty {k : SlotKind} (hk : k ≠ .cookie) (n : String)
+private theorem getList_putList_of_empty (k : SlotKind) (n : String)
     (vs : List String) {reqRest req : HttpRequest HttpBody}
     (hs : HttpRequest.SameAt (k.slot n) req (k.putList n vs reqRest))
     (he : HttpRequest.EmptyAt (k.slot n) reqRest) : k.getList n req = vs := by
   have hc : k.getList n req = k.getList n (k.putList n vs reqRest) := by
     cases k with
-    | cookie => exact absurd rfl hk
     | query => dsimp only [HttpRequest.SameAt] at hs; simp [getList, hs]
     | header => simp only [HttpRequest.SameAt, lookupHeaderAll_norm] at hs; simp [getList, hs]
-  rw [hc, getList_putList hk n vs reqRest he]
+  rw [hc, getList_putList k n vs reqRest he]
 
 end SlotKind
 
-/-- Type-driven codec for `Query`, `Header`, and `Cookie` (`Option α`, `List α`, `Bool`, `α`). -/
+/-- Type-driven codec for `Query` and `Header` (`Option α`, `List α`, `Bool`, `α`). -/
 class FromSlot (k : SlotKind) (α : Type) where
   /-- Encode the typed value onto `req`. -/
   encodeSlot : String → α → HttpRequest HttpBody → HttpRequest HttpBody
   /-- Decode the typed value from `req`. -/
   decodeSlot : String → HttpRequest HttpBody → Except DecodeError α
-  /-- Introspection descriptor flags `(required, multi, flag, atom)`. -/
-  docFlags : Bool × Bool × Bool × Scalar
+  /-- Introspection descriptor builder for slot name `n`. -/
+  mkDoc : String → PartMeta
 
 /-- Separation-framing and round-trip lawfulness for `FromSlot k α`. -/
 class LawfulFromSlot (k : SlotKind) (α : Type) [inst : FromSlot k α] : Prop where
@@ -339,7 +311,7 @@ class LawfulFromSlot (k : SlotKind) (α : Type) [inst : FromSlot k α] : Prop wh
   wf := k.wf name
   encode := fs.encodeSlot name
   decode rem req := (fs.decodeSlot name req).map (·, rem)
-  doc := let (r, m, f, a) := fs.docFlags; k.mkDoc name r m f a
+  doc := fs.mkDoc name
 
 instance instLawfulMkSlotPart (k : SlotKind) (name : String) (α : Type)
     [fs : FromSlot k α] [hl : LawfulFromSlot k α] : (mkSlotPart k name α).Lawful where
@@ -368,14 +340,6 @@ instance instLawfulHeader (name : String) (α : Type)
     [FromSlot .header α] [LawfulFromSlot .header α] : (Header name α).Lawful :=
   instLawfulMkSlotPart .header name α
 
-/-- Type-driven request cookie combinator (`Option α` or required `α`). -/
-abbrev Cookie (name : String) (α : Type := String) [FromSlot .cookie α] : RoutePart :=
-  mkSlotPart .cookie name α
-
-instance instLawfulCookie (name : String) (α : Type)
-    [FromSlot .cookie α] [LawfulFromSlot .cookie α] : (Cookie name α).Lawful :=
-  instLawfulMkSlotPart .cookie name α
-
 instance (priority := high) instFromSlotOption (k : SlotKind) (α : Type) [c : HasAtom α] :
     FromSlot k (Option α) where
   encodeSlot n v req := match v with | some a => k.put n (c.encodeText a) req | none => req
@@ -383,7 +347,7 @@ instance (priority := high) instFromSlotOption (k : SlotKind) (α : Type) [c : H
     match ← k.get? n req with
     | none => pure none
     | some raw => (c.decodeText raw).map some
-  docFlags := (false, false, false, c.scalar)
+  mkDoc n := k.mkDoc n false false false c.scalar c.constraints
 
 instance (priority := high) instLawfulFromSlotOption (k : SlotKind) (α : Type)
     [c : HasAtom α] [hl : LawfulHasAtom α] : LawfulFromSlot k (Option α) where
@@ -402,7 +366,7 @@ instance (priority := low) instFromSlotReq (k : SlotKind) (α : Type) [c : HasAt
     match ← k.get? n req with
     | none => .error (.missingField n)
     | some raw => c.decodeText raw
-  docFlags := (true, false, false, c.scalar)
+  mkDoc n := k.mkDoc n true false false c.scalar c.constraints
 
 instance (priority := low) instLawfulFromSlotReq (k : SlotKind) (α : Type)
     [c : HasAtom α] [hl : LawfulHasAtom α] : LawfulFromSlot k α where
@@ -413,27 +377,26 @@ instance (priority := low) instLawfulFromSlotReq (k : SlotKind) (α : Type)
     simp [FromSlot.decodeSlot, FromSlot.encodeSlot, k.get?_congr n hs,
       k.get?_put_self n _ rr hwf, hl.decodeText_encodeText, bind, Except.bind]
 
-@[nolint unusedArguments]
-instance (priority := high) instFromSlotList (k : SlotKind) [MultiSlot k] (α : Type)
+instance (priority := high) instFromSlotList (k : SlotKind) (α : Type)
     [c : HasAtom α] : FromSlot k (List α) where
   encodeSlot n xs req := k.putList n (xs.map c.encodeText) req
   decodeSlot n req := (k.getList n req).mapM c.decodeText
-  docFlags := (false, true, false, c.scalar)
+  mkDoc n := k.mkDoc n false true false c.scalar c.constraints
 
-instance (priority := high) instLawfulFromSlotList (k : SlotKind) [ms : MultiSlot k] (α : Type)
+instance (priority := high) instLawfulFromSlotList (k : SlotKind) (α : Type)
     [c : HasAtom α] [hl : LawfulHasAtom α] : LawfulFromSlot k (List α) where
   encode_method n xs req := k.putList_method n (xs.map c.encodeText) req
   encode_path n xs req := k.putList_path n (xs.map c.encodeText) req
   encode_frame n _ xs _ hwf hsn hd := k.putList_frame n (xs.map c.encodeText) hwf hsn hd
   decode_encode n xs _ _ _ hs he := by
     dsimp only [FromSlot.decodeSlot, FromSlot.encodeSlot] at hs ⊢
-    rw [k.getList_putList_of_empty ms.ne_cookie n (xs.map c.encodeText) hs he,
+    rw [k.getList_putList_of_empty n (xs.map c.encodeText) hs he,
       list_mapM_decode_encode c hl xs]
 
 instance (priority := high) instFromSlotQueryBool : FromSlot .query Bool where
   encodeSlot n v req := if v then { req with query := (n, none) :: req.query } else req
   decodeSlot n req := .ok (hasQueryFlag req.query n)
-  docFlags := (false, false, true, .bool)
+  mkDoc n := SlotKind.mkDoc .query n false false true .bool
 
 instance (priority := high) instLawfulFromSlotQueryBool : LawfulFromSlot .query Bool where
   encode_method _ v _ := by cases v <;> rfl
@@ -454,21 +417,21 @@ instance (priority := high) instLawfulFromSlotQueryBool : LawfulFromSlot .query 
 
 /-! ## Request bodies (`Body`, `RawBody`) -/
 
-/-- Type-driven codec resolving `UrlEncodedForm`, `MultipartForm`, and JSON `[HasSchema α]`. -/
+/-- Type-driven codec resolving JSON `[HasSchema α]` and extensible body formats in leaf modules. -/
 class FromBody (α : Type) where
   /-- Encode the typed body onto `req.body`. -/
   encodeBody : α → HttpBody
   /-- Decode the typed body from `req.body`. -/
   decodeBody : HttpBody → Except DecodeError α
-  /-- Introspection descriptor for the request body. -/
-  doc : PartDoc
+  /-- Open introspection descriptor for the request body. -/
+  doc : PartMeta
 
 /-- Round-trip lawfulness for `FromBody α`. -/
 class LawfulFromBody (α : Type) [inst : FromBody α] : Prop where
   /-- Decoding an encoded body recovers the original value. -/
   decode_encode : ∀ v : α, inst.decodeBody (inst.encodeBody v) = .ok v
 
-/-- Type-driven request body combinator (`UrlEncodedForm`, `MultipartForm`, or JSON `α`). -/
+/-- Type-driven request body combinator (JSON `α`, or form/multipart when imported). -/
 @[reducible] def Body (α : Type) [fb : FromBody α] : RoutePart where
   Param := α
   hasParam := true
@@ -488,36 +451,12 @@ instance instLawfulBody (α : Type) [fb : FromBody α] [hl : LawfulFromBody α] 
     dsimp only [Body] at v ⊢
     simp [show req.body = fb.encodeBody v from hs .body rfl, Except.map, hl.decode_encode]
 
-instance (priority := high) instFromBodyForm : FromBody UrlEncodedForm where
-  encodeBody form := .raw "application/x-www-form-urlencoded" (encodeFormUrlEncoded form)
-  decodeBody
-    | .raw actualCt bs =>
-      if mediaTypeEssence actualCt == "application/x-www-form-urlencoded" then
-        decodeFormUrlEncoded bs
-      else .error (.parseError "application/x-www-form-urlencoded" actualCt)
-    | .empty => .ok ⟨[]⟩
-    | .json _ => .error (.parseError "form body" "json")
-  doc := .formBody
-
-instance (priority := high) instLawfulFromBodyForm : LawfulFromBody UrlEncodedForm where
-  decode_encode form := by
-    have hct : mediaTypeEssence "application/x-www-form-urlencoded" ==
-        "application/x-www-form-urlencoded" := by decide
-    simp [FromBody.encodeBody, FromBody.decodeBody, hct, decodeFormUrlEncoded_encodeFormUrlEncoded]
-
-instance (priority := high) instFromBodyMultipart : FromBody MultipartForm where
-  encodeBody form := let (ct, bs) := encodeMultipart form; .raw ct bs
-  decodeBody
-    | .raw actualCt bs => decodeMultipart actualCt bs
-    | _ => .error (.parseError "multipart/form-data body" "non-raw")
-  doc := .multipartBody
-
 instance (priority := low) instFromBodyJson (α : Type) [c : HasSchema α] : FromBody α where
   encodeBody a := .json (c.encodeJson a)
   decodeBody
     | .json j => c.decodeJson j
     | _ => .error (.parseError "json body" "non-json")
-  doc := .jsonBody c.schema
+  doc := { body? := some { contentType := "application/json", schema? := some c.schema } }
 
 instance (priority := low) instLawfulFromBodyJson (α : Type) [c : HasSchema α]
     [hl : LawfulHasSchema α] : LawfulFromBody α where
@@ -536,7 +475,7 @@ instance (priority := low) instLawfulFromBodyJson (α : Type) [c : HasSchema α]
       if mediaTypeEssence actualCt == mediaTypeEssence contentType then .ok (bs, rem)
       else .error (.parseError contentType actualCt)
     | _ => .error (.parseError "raw body" "non-raw")
-  doc := .rawBody contentType
+  doc := { body? := some { contentType, isBinary := true } }
 
 instance instLawfulRawBody (contentType : String) : (RawBody contentType).Lawful where
   slot_norm _ h := by cases h; rfl

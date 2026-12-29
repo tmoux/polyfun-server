@@ -59,7 +59,7 @@ def checkParity {S_in S_out : Type} (api : ApiSpec S_in S_out)
 private def nonTerminalEp : Endpoint PUnit PUnit :=
   Endpoint.mk (.elide rfl) [CaptureAll "all" String, .lit "tail"]
     .get .ok (.json (.scalar .string)) (.const String) inferInstance
-    .borrow none
+    .borrow {}
 
 /-- Overlapping API exercising root, literal, capture, catch-all, and duplicate routes. -/
 abbrev overlapApi : ApiSpec PUnit PUnit :=

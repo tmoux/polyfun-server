@@ -8,7 +8,7 @@ public import PolyFunServer.Api.Group
 
 Associates a typed policy value `P` (e.g. rate-limit cost, auth scope, cache TTL) with every
 endpoint of an `ApiSpec` or `ApiGroup` without stringly-typed path matching, then compiles them
-into a single frozen `FlatTrie` matcher usable over any `HttpRequest B` body type.
+into a single `FlatTrie` matcher usable over any `HttpRequest B` body type.
 -/
 
 @[expose] public section
@@ -60,11 +60,16 @@ def ApiGroup.Policies.const {G : Type 1} {S_in S_out P : Type}
     [inst : ApiGroup.{0} G S_in S_out] {g : G} (val : P) : ApiGroup.Policies P g :=
   inst.ofAlt ((HasApiSpec.toApiSpec g).constPolicies val)
 
+/-- Default policy table assigning `default` to every endpoint in `g`. -/
+instance instInhabitedApiGroupPolicies {G : Type 1} {S_in S_out P : Type}
+    [ApiGroup.{0} G S_in S_out] [Inhabited P] {g : G} : Inhabited (ApiGroup.Policies P g) :=
+  ⟨ApiGroup.Policies.const default⟩
+
 /-- Trie-backed matcher mapping `(method, path)` pairs to typed endpoint policies `P`. -/
 structure PolicyMatcher (P : Type) : Type where
   /-- Flat array of `(routePattern, policy)` entries in declaration order. -/
   entries : Array (RoutePattern × P)
-  /-- Frozen prefix trie indexing `entries` by static path pattern. -/
+  /-- Prefix trie indexing `entries` by static path pattern. -/
   trie : FlatTrie
 
 namespace PolicyMatcher
@@ -72,7 +77,7 @@ namespace PolicyMatcher
 /-- Compile a flat list of `(RoutePattern, P)` entries into a `PolicyMatcher`. -/
 def ofEntries {P : Type} (entries : List (RoutePattern × P)) : PolicyMatcher P where
   entries := entries.toArray
-  trie := FlatTrie.freeze (PathTrie.ofList (entries.map (·.1.2)))
+  trie := FlatTrie.ofPatterns (entries.map (·.1.2))
 
 /-- Pair each mounted endpoint's `RoutePattern` with its corresponding policy value. -/
 def apiEntries {S_in S_out P : Type} (api : ApiSpec S_in S_out)
@@ -137,11 +142,9 @@ theorem lookup_ofEntries_unique {P B : Type} (entries : List (RoutePattern × P)
     ((ofEntries entries).trie.lookup req.path).filterMap ((ofEntries entries).entries[·]?)
   have hmem : ∀ e ∈ cands, pred e = true → e = entries[i] := by
     intro e he hpred
-    simp only [cands, ofEntries, List.mem_filterMap, FlatTrie.lookup_freeze, PathTrie.ofList,
-      PathTrie.mem_lookup_ofList_go, List.length_map, List.getElem_map, Nat.zero_add,
-      List.getElem?_toArray] at he
-    rcases he with ⟨idx, ⟨j, hj, hidx, _⟩, hget⟩
-    subst hidx
+    simp only [cands, ofEntries, List.mem_filterMap, FlatTrie.mem_lookup_ofPatterns,
+      List.length_map, List.getElem_map, List.getElem?_toArray] at he
+    rcases he with ⟨idx, ⟨hj, _⟩, hget⟩
     rw [List.getElem?_eq_getElem hj] at hget
     cases Option.some.inj hget
     by_cases hji : idx = i
@@ -154,10 +157,9 @@ theorem lookup_ofEntries_unique {P B : Type} (entries : List (RoutePattern × P)
       · have := PathPattern.not_matches_of_disjoint hpd hm.2
         rw [this] at hpred; cases hpred.2
   have hcand : entries[i] ∈ cands := by
-    simp only [cands, ofEntries, List.mem_filterMap, FlatTrie.lookup_freeze, PathTrie.ofList,
-      PathTrie.mem_lookup_ofList_go, List.length_map, List.getElem_map, Nat.zero_add,
-      List.getElem?_toArray]
-    exact ⟨i, ⟨i, hi, rfl, hm.2⟩, by simp [List.getElem?_eq_getElem hi]⟩
+    simp only [cands, ofEntries, List.mem_filterMap, FlatTrie.mem_lookup_ofPatterns,
+      List.length_map, List.getElem_map, List.getElem?_toArray]
+    exact ⟨i, ⟨hi, hm.2⟩, by simp [List.getElem?_eq_getElem hi]⟩
   unfold lookup
   dsimp only [cands, pred]
   cases hf : cands.find? pred with
@@ -168,6 +170,20 @@ theorem lookup_ofEntries_unique {P B : Type} (entries : List (RoutePattern × P)
     simp [hmem e (List.mem_of_find?_eq_some hf) (List.find?_some hf)]
 
 end PolicyMatcher
+
+/-- Collect inline `EndpointMeta` rate-limit weights for every mounted endpoint in `api`. -/
+def ApiSpec.metaRateEntries {S_in S_out : Type} (api : ApiSpec S_in S_out)
+    (tagCosts : List (String × Option Nat) := [])
+    (defaultCost : Option Nat := some 1) : List (RoutePattern × Option Nat) :=
+  api.endpoints.map fun m ↦
+    (RoutePattern.ofMounted m, m.ep.info.effectiveRateCost tagCosts defaultCost)
+
+/-- Compile an `ApiSpec`'s inline `EndpointMeta` rate-limit weights (with optional tag defaults)
+into a trie-backed `PolicyMatcher (Option Nat)`. -/
+def ApiSpec.metaRateMatcher {S_in S_out : Type} (api : ApiSpec S_in S_out)
+    (tagCosts : List (String × Option Nat) := [])
+    (defaultCost : Option Nat := some 1) : PolicyMatcher (Option Nat) :=
+  PolicyMatcher.ofEntries (api.metaRateEntries tagCosts defaultCost)
 
 /-- Compile a named `ApiGroup.Policies P g` record into a `PolicyMatcher P`. -/
 def ApiGroup.toPolicyMatcher {G : Type 1} {S_in S_out P : Type}

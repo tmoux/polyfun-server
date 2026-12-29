@@ -292,7 +292,7 @@ private def sessionClientSpec : Spec :=
       expect (publicApi.DisjointWith sessionApi && !sessionApi.DisjointWith sessionApi)
 
 abbrev ownedCheckEp : Endpoint String :=
-  "owned" :> (Get String).refine fun uid _ s ↦ s == uid
+  "owned" :> (Get String).refine fun uid s ↦ s = uid
 
 -- 11. Proof instantiations: charge bounds, `mountMiddleware_disjoint`, round-trips.
 example :

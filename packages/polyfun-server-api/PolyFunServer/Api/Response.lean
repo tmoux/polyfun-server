@@ -1,7 +1,6 @@
 module
 
 public import PolyFunServer.Api.Error
-public import PolyFunServer.Api.Cookie
 
 /-!
 # Typed HTTP response codecs
@@ -34,10 +33,12 @@ inductive ResponseSchema : Type where
   | json (schema : Schema)
   /-- UTF-8 plain text response body (`text/plain; charset=utf-8`). -/
   | plainText
-  /-- Response augmented with a typed header. -/
+  /-- Response augmented with a typed header and optional scalar constraints. -/
   | withHeader (name : String) (atom : Scalar) (inner : ResponseSchema)
-  /-- Response augmented with a typed `Set-Cookie` header. -/
+      (constraints : ScalarConstraints := {})
+  /-- Response augmented with a typed `Set-Cookie` header and optional scalar constraints. -/
   | withSetCookie (name : String) (atom : Scalar) (inner : ResponseSchema)
+      (constraints : ScalarConstraints := {})
   /-- Negotiated response returning either JSON or plain text. -/
   | negotiated (jsonSchema : Schema)
   /-- Fallible response returning either a typed error schema (non-2xx) or `okSchema` (2xx). -/
@@ -83,6 +84,8 @@ structure PlainText where
   deriving DecidableEq, BEq, Repr
 
 instance : Coe String PlainText := ⟨PlainText.mk⟩
+instance : ToString PlainText := ⟨PlainText.text⟩
+instance : Inhabited PlainText := ⟨⟨""⟩⟩
 
 /-- Wrapper attaching a typed HTTP header `name` of type `α` to an inner response `resp`. -/
 structure WithHeader (name : String) (α : Type) [HasAtom α] (resp : Type) where
@@ -223,60 +226,7 @@ instance instHttpResponseCodecWithHeader (status : Std.Http.Status)
       let hv ← HasAtom.decodeText raw
       let inner ← ir.decodeResp { resp with headers := remaining }
       pure ⟨hv, inner⟩
-  describe := .withHeader (normalizeHeaderName name) ia.scalar ir.describe
-
-/-- Wrapper attaching a typed `Set-Cookie` header to an inner response `resp`. -/
-structure WithSetCookie (name : String) (α : Type) [HasAtom α]
-    (attrs : CookieAttrs := {}) (resp : Type) where
-  /-- Typed cookie value (percent-encoded on the wire). -/
-  cookieVal : α
-  /-- Underlying response payload. -/
-  body : resp
-  deriving DecidableEq, BEq, Repr
-
-/-- Proof witness that a cookie name satisfies `validCookieName`. -/
-class ValidCookieName (name : String) : Prop where
-  /-- `validCookieName name` evaluates to `true`. -/
-  valid : validCookieName name = true
-
-instance (name : String) [Decidable (validCookieName name = true)] :
-    Decidable (ValidCookieName name) :=
-  if h : validCookieName name = true then isTrue ⟨h⟩ else isFalse (fun ⟨hv⟩ ↦ h hv)
-
-/-- Response codec attaching a typed `Set-Cookie` header `name` on top of an inner codec. -/
-instance instHttpResponseCodecWithSetCookie (status : Std.Http.Status)
-    (name : String) (α : Type) [ia : HasAtom α] (attrs : CookieAttrs) (resp : Type)
-    [ir : HttpResponseCodec status resp] :
-    HttpResponseCodec status (WithSetCookie name α attrs resp) where
-  encodeResp w :=
-    let inner := ir.encodeResp w.body
-    let sc : SetCookie := { name := name, value := HasAtom.encodeText w.cookieVal, attrs := attrs }
-    { inner with headers := ("set-cookie", sc.encodeHeader) :: inner.headers }
-  decodeResp resp :=
-    match extractMatchingSetCookie resp.headers name with
-    | none => .error (.missingField s!"set-cookie:{name}")
-    | some (scVal, remaining) => do
-      let cv ← HasAtom.decodeText (α := α) scVal
-      let inner ← ir.decodeResp { resp with headers := remaining }
-      pure ⟨cv, inner⟩
-  describe := .withSetCookie name ia.scalar ir.describe
-
-instance instLawfulHttpResponseCodecWithSetCookie (status : Std.Http.Status)
-    (name : String) [hn : ValidCookieName name]
-    (α : Type) [ia : HasAtom α] [LawfulHasAtom α] (attrs : CookieAttrs) (resp : Type)
-    [ir : HttpResponseCodec status resp] [lr : LawfulHttpResponseCodec status resp] :
-    LawfulHttpResponseCodec status (WithSetCookie name α attrs resp) where
-  decode_encode w := by
-    simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp,
-      extractMatchingSetCookie_cons_self
-        (sc := { name := name, value := HasAtom.encodeText w.cookieVal, attrs := attrs }) hn.valid,
-      LawfulHasAtom.decodeText_encodeText, lr.decode_encode, bind, Except.bind, pure, Except.pure]
-
-instance instPreservesStatusWithSetCookie (status : Std.Http.Status)
-    (name : String) (α : Type) [HasAtom α] (attrs : CookieAttrs) (resp : Type)
-    [ir : HttpResponseCodec status resp] [ps : PreservesStatus status resp] :
-    PreservesStatus status (WithSetCookie name α attrs resp) where
-  status_eq w := ps.status_eq w.body
+  describe := .withHeader (normalizeHeaderName name) ia.scalar ir.describe ia.constraints
 
 instance instLawfulHttpResponseCodecWithHeader (status : Std.Http.Status)
     (name : String) (α : Type) [ia : HasAtom α] [LawfulHasAtom α] (resp : Type)
@@ -292,52 +242,207 @@ instance instPreservesStatusWithHeader (status : Std.Http.Status)
     PreservesStatus status (WithHeader name α resp) where
   status_eq w := ps.status_eq w.body
 
-/-! ## Response refinement and unified status/dependent response specs -/
+/-! ## Response refinement and `Type 0` status tags -/
 
-/-- Refine an `HttpResponseCodec status α` by a decidable predicate `P : α → Prop`, keeping the
-static wire `ResponseSchema` unchanged and validating `P` on decode. -/
-@[instance_reducible] def HttpResponseCodec.refine {status : Std.Http.Status} {α : Type}
-    (base : HttpResponseCodec status α) (P : α → Prop) [DecidablePred P] :
-    HttpResponseCodec status { x : α // P x } where
-  encodeResp x := base.encodeResp x.val
-  decodeResp resp := do
-    let a ← base.decodeResp resp
-    if h : P a then pure ⟨a, h⟩
+/-- Type-directed target for `Endpoint.refine`, allowing refinement directly inside `Except E Ok`,
+`WithHeader`, and leaf response types without wrapping domain error values. -/
+class RefineTarget (R : Type) (Payload : outParam Type) where
+  /-- Refined response type carrying predicate `Q` over `Payload`. -/
+  Refined : (Payload → Prop) → Type
+  /-- Forget the refinement witness back to the wire response type `R`. -/
+  toRaw : ∀ {Q : Payload → Prop}, Refined Q → R
+  /-- Validate `Q` on a decoded wire response value `R`. -/
+  ofRaw : ∀ (Q : Payload → Prop) [DecidablePred Q], R → Except DecodeError (Refined Q)
+  /-- `ofRaw` always recovers any encoded `Refined Q` value. -/
+  ofRaw_toRaw : ∀ (Q : Payload → Prop) [DecidablePred Q] (x : Refined Q),
+    ofRaw Q (toRaw x) = .ok x
+
+@[reducible] instance (priority := high) instRefineTargetExcept
+    (E Ok Payload : Type) [rt : RefineTarget Ok Payload] :
+    RefineTarget (Except E Ok) Payload where
+  Refined Q := Except E (rt.Refined Q)
+  toRaw | .ok x => .ok (rt.toRaw x) | .error e => .error e
+  ofRaw Q _
+    | .error e => .ok (.error e)
+    | .ok a => (rt.ofRaw Q a).map .ok
+  ofRaw_toRaw Q _ x := by cases x with | error _ => rfl | ok v => simp [rt.ofRaw_toRaw, Except.map]
+
+@[reducible] instance (priority := high) instRefineTargetWithHeader
+    (name : String) (α : Type) [HasAtom α] (R Payload : Type) [rt : RefineTarget R Payload] :
+    RefineTarget (WithHeader name α R) Payload where
+  Refined Q := WithHeader name α (rt.Refined Q)
+  toRaw w := ⟨w.headerVal, rt.toRaw w.body⟩
+  ofRaw Q _ w := (rt.ofRaw Q w.body).map (WithHeader.mk w.headerVal)
+  ofRaw_toRaw Q _ w := by simp [rt.ofRaw_toRaw, Except.map]
+
+@[reducible] instance (priority := low) instRefineTargetId (R : Type) : RefineTarget R R where
+  Refined Q := { x : R // Q x }
+  toRaw x := x.val
+  ofRaw Q _ a :=
+    if h : Q a then .ok ⟨a, h⟩
     else .error (.parseError "refinement" "predicate not satisfied")
+  ofRaw_toRaw Q _ x := by simp [x.property]
+
+/-- Refine an `HttpResponseCodec status R` through its `RefineTarget`, keeping the static wire
+`ResponseSchema` unchanged and validating `Q` on decode. -/
+@[instance_reducible] def HttpResponseCodec.refineTarget {status : Std.Http.Status}
+    {R Payload : Type} [rt : RefineTarget R Payload] (base : HttpResponseCodec status R)
+    (Q : Payload → Prop) [DecidablePred Q] :
+    HttpResponseCodec status (rt.Refined Q) where
+  encodeResp x := base.encodeResp (rt.toRaw x)
+  decodeResp resp := do
+    let r ← base.decodeResp resp
+    rt.ofRaw Q r
   describe := base.describe
 
-/-- Lawfulness of `HttpResponseCodec.refine`. -/
-theorem LawfulHttpResponseCodec.refine {status : Std.Http.Status} {α : Type}
-    (base : HttpResponseCodec status α) (hl : @LawfulHttpResponseCodec status α base)
-    (P : α → Prop) [DecidablePred P] :
-    @LawfulHttpResponseCodec status { x : α // P x } (base.refine P) :=
-  @LawfulHttpResponseCodec.mk status { x : α // P x } (base.refine P) fun x ↦ by
+/-- Lawfulness of `HttpResponseCodec.refineTarget`. -/
+theorem LawfulHttpResponseCodec.refineTarget {status : Std.Http.Status} {R Payload : Type}
+    [rt : RefineTarget R Payload] (base : HttpResponseCodec status R)
+    (hl : @LawfulHttpResponseCodec status R base)
+    (Q : Payload → Prop) [DecidablePred Q] :
+    @LawfulHttpResponseCodec status (rt.Refined Q) (base.refineTarget Q) :=
+  @LawfulHttpResponseCodec.mk status (rt.Refined Q) (base.refineTarget Q) fun x ↦ by
     simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp,
-      hl.decode_encode, x.property, bind, Except.bind, pure, Except.pure]
+      hl.decode_encode, rt.ofRaw_toRaw, bind, Except.bind]
 
-instance instLawfulHttpResponseCodecRefine {status : Std.Http.Status} {α : Type}
-    (base : HttpResponseCodec status α) [hl : @LawfulHttpResponseCodec status α base]
-    (P : α → Prop) [DecidablePred P] :
-    @LawfulHttpResponseCodec status { x : α // P x } (base.refine P) :=
-  LawfulHttpResponseCodec.refine base hl P
+instance instLawfulHttpResponseCodecRefineTarget {status : Std.Http.Status} {R Payload : Type}
+    [rt : RefineTarget R Payload] (base : HttpResponseCodec status R)
+    [hl : @LawfulHttpResponseCodec status R base]
+    (Q : Payload → Prop) [DecidablePred Q] :
+    @LawfulHttpResponseCodec status (rt.Refined Q) (base.refineTarget Q) :=
+  LawfulHttpResponseCodec.refineTarget base hl Q
 
-/-- Tags a static or state-dependent response specification with a non-default HTTP status code. -/
-structure StatusSpec (status : Std.Http.Status) (Spec : Type 1) : Type 1 where
-  /-- Wrapped response type or state-indexed response family. -/
-  spec : Spec
+/-- Tags a response type `α` with an explicit HTTP status code in `Type 0`. -/
+structure StatusTag (status : Std.Http.Status) (α : Type) : Type where
+  /-- Underlying response payload type witness. -/
+  val : α
+  deriving DecidableEq, BEq, Repr
 
-/-- Attach an explicit HTTP `status` to a static or state-dependent response specification. -/
-abbrev WithStatus (st : Std.Http.Status) {Spec : Type 1} (spec : Spec) : StatusSpec st Spec :=
-  ⟨spec⟩
+/-- Attach an explicit HTTP `status` to a response type `α`. -/
+abbrev WithStatus (st : Std.Http.Status) (α : Type) : Type := StatusTag st α
 
-/-- `201 Created` status wrapper for static or state-dependent response specifications. -/
-abbrev Created {Spec : Type 1} (spec : Spec) : StatusSpec .created Spec := ⟨spec⟩
+/-- `201 Created` status tag for a response type `α`. -/
+abbrev Created (α : Type) : Type := StatusTag .created α
 
-/-- `202 Accepted` status wrapper for static or state-dependent response specifications. -/
-abbrev Accepted {Spec : Type 1} (spec : Spec) : StatusSpec .accepted Spec := ⟨spec⟩
+/-- `202 Accepted` status tag for a response type `α`. -/
+abbrev Accepted (α : Type) : Type := StatusTag .accepted α
 
-/-- `204 No Content` status wrapper (defaults to `Unit`). -/
-abbrev NoContent (α : Type := Unit) : StatusSpec .noContent Type := ⟨α⟩
+/-- `204 No Content` status tag (defaults to `Unit`). -/
+abbrev NoContent (α : Type := Unit) : Type := StatusTag .noContent α
+
+/-- Peels a `StatusTag` off a static response type (including inside `Except` and `WithHeader`)
+so handlers return the unwrapped type while encoding at the tagged HTTP status. -/
+class UnwrapStatus (T : Type) (status : outParam Std.Http.Status) (Out : outParam Type) : Prop
+
+instance (priority := high) instUnwrapStatusTag (st : Std.Http.Status) (α : Type) :
+    UnwrapStatus (StatusTag st α) st α := ⟨⟩
+
+@[nolint unusedArguments]
+instance (priority := high) instUnwrapStatusExcept (E T : Type) (st : Std.Http.Status)
+    (Out : Type) [UnwrapStatus T st Out] : UnwrapStatus (Except E T) st (Except E Out) := ⟨⟩
+
+@[nolint unusedArguments]
+instance (priority := high) instUnwrapStatusWithHeader (name : String) (β : Type) [HasAtom β]
+    (T : Type) (st : Std.Http.Status) (Out : Type) [UnwrapStatus T st Out] :
+    UnwrapStatus (WithHeader name β T) st (WithHeader name β Out) := ⟨⟩
+
+instance (priority := low) instUnwrapStatusDefault (T : Type) : UnwrapStatus T .ok T := ⟨⟩
+
+/-- State-indexed counterpart to `UnwrapStatus` for dependent response families `F : S → Type`. -/
+class UnwrapStatusFamily (S : Type) (F : S → Type)
+    (status : outParam Std.Http.Status) (Out : outParam (S → Type)) : Prop
+
+instance (priority := high) instUnwrapStatusFamilyTag (S : Type) (st : Std.Http.Status)
+    (G : S → Type) : UnwrapStatusFamily S (fun s ↦ StatusTag st (G s)) st G := ⟨⟩
+
+@[nolint unusedArguments]
+instance (priority := high) instUnwrapStatusFamilyExcept (S E : Type) (G : S → Type)
+    (st : Std.Http.Status) (Out : S → Type) [UnwrapStatusFamily S G st Out] :
+    UnwrapStatusFamily S (fun s ↦ Except E (G s)) st (fun s ↦ Except E (Out s)) := ⟨⟩
+
+@[nolint unusedArguments]
+instance (priority := high) instUnwrapStatusFamilyWithHeader (S : Type) (name : String)
+    (β : Type) [HasAtom β] (G : S → Type) (st : Std.Http.Status) (Out : S → Type)
+    [UnwrapStatusFamily S G st Out] :
+    UnwrapStatusFamily S (fun s ↦ WithHeader name β (G s)) st
+      (fun s ↦ WithHeader name β (Out s)) := ⟨⟩
+
+instance (priority := low) instUnwrapStatusFamilyDefault (S : Type) (F : S → Type) :
+    UnwrapStatusFamily S F .ok F := ⟨⟩
+
+/-- Value-independent static `ResponseSchema` descriptor for a response type `resp` at `status`. -/
+class HasResponseSchema (status : Std.Http.Status) (resp : Type) where
+  /-- Static wire schema descriptor. -/
+  responseSchema : ResponseSchema
+
+instance (priority := high) : HasResponseSchema .noContent Unit := ⟨.empty⟩
+instance (priority := high) (st : Std.Http.Status) : HasResponseSchema st PlainText :=
+  ⟨.plainText⟩
+
+@[nolint unusedArguments]
+instance (priority := high) (st : Std.Http.Status) (E α : Type)
+    [ie : HasSchema E] [ErrorStatus E] [ia : HasResponseSchema st α] :
+    HasResponseSchema st (Except E α) :=
+  ⟨.fallible ie.schema ia.responseSchema⟩
+
+instance (priority := high) (st : Std.Http.Status) (name : String) (α : Type) [ia : HasAtom α]
+    (resp : Type) [ir : HasResponseSchema st resp] :
+    HasResponseSchema st (WithHeader name α resp) :=
+  ⟨.withHeader (normalizeHeaderName name) ia.scalar ir.responseSchema ia.constraints⟩
+
+instance (priority := default) (st : Std.Http.Status) (α : Type) [ia : HasSchema α] :
+    HasResponseSchema st α :=
+  ⟨.json ia.schema⟩
+
+instance (priority := low) (st : Std.Http.Status) (α : Type) (P : α → Prop)
+    [ia : HasResponseSchema st α] : HasResponseSchema st { x : α // P x } :=
+  ⟨ia.responseSchema⟩
+
+/-- Value-independent `ResponseSchema` descriptor for a dependent family `F : S → Type`,
+requiring no `[Inhabited S]`. -/
+class HasResponseSchemaFamily (S : Type) (status : Std.Http.Status) (F : S → Type) where
+  /-- Static wire schema descriptor. -/
+  responseSchema : ResponseSchema
+
+@[nolint unusedArguments]
+instance (priority := high) (S E : Type) (st : Std.Http.Status) (G : S → Type)
+    [ie : HasSchema E] [ErrorStatus E] [ig : HasResponseSchemaFamily S st G] :
+    HasResponseSchemaFamily S st (fun s ↦ Except E (G s)) :=
+  ⟨.fallible ie.schema ig.responseSchema⟩
+
+instance (priority := high) (S : Type) (st : Std.Http.Status) (name : String) (α : Type)
+    [ia : HasAtom α] (G : S → Type) [ig : HasResponseSchemaFamily S st G] :
+    HasResponseSchemaFamily S st (fun s ↦ WithHeader name α (G s)) :=
+  ⟨.withHeader (normalizeHeaderName name) ia.scalar ig.responseSchema ia.constraints⟩
+
+/-- Wrap a `.json` `ResponseSchema` while leaving non-JSON schemas unchanged. -/
+def ResponseSchema.mapJson (f : Schema → Schema) : ResponseSchema → ResponseSchema
+  | .json sch => .json (f sch)
+  | other => other
+
+instance (priority := default + 2) (S : Type) (st : Std.Http.Status) (α : Type)
+    [ia : HasResponseSchema st α] : HasResponseSchemaFamily S st (fun _ ↦ α) :=
+  ⟨ia.responseSchema⟩
+
+instance (priority := default + 1) (S : Type) (st : Std.Http.Status) (G : S → Type)
+    (P : ∀ s, G s → Prop) [ig : HasResponseSchemaFamily S st G] :
+    HasResponseSchemaFamily S st (fun s ↦ { x : G s // P s x }) :=
+  ⟨ig.responseSchema⟩
+
+instance (priority := default + 1) (S : Type) (st : Std.Http.Status) (G : S → Type)
+    [ig : HasResponseSchemaFamily S st G] :
+    HasResponseSchemaFamily S st (fun s ↦ List (G s)) :=
+  ⟨ig.responseSchema.mapJson .array⟩
+
+instance (priority := default + 1) (S : Type) (st : Std.Http.Status) (G : S → Type)
+    [ig : HasResponseSchemaFamily S st G] :
+    HasResponseSchemaFamily S st (fun s ↦ Array (G s)) :=
+  ⟨ig.responseSchema.mapJson .array⟩
+
+instance (priority := default + 1) (S : Type) (st : Std.Http.Status) (G : S → Type)
+    [ig : HasResponseSchemaFamily S st G] :
+    HasResponseSchemaFamily S st (fun s ↦ Option (G s)) :=
+  ⟨ig.responseSchema.mapJson .option⟩
 
 /-- Response type family separating state/parameter-independent responses (`.const`) from
 `(state, params)`-dependent responses (`.dep`). -/
@@ -438,7 +543,7 @@ instance {S P : Type} {status : Std.Http.Status} {F : S → P → Type}
 end RespFamily
 
 /-- Uniform resolution from a verb's response argument (static `α`, dependent `S → Type`, or
-`StatusSpec`-wrapped variant) to its `RespFamily`, static `ResponseSchema`, and codec bundle. -/
+`StatusTag`-wrapped variants) to its `RespFamily`, static `ResponseSchema`, and codec bundle. -/
 class EndpointResp (S : Type) {Spec : Type 1} (spec : Spec)
     (status : outParam Std.Http.Status) where
   /-- Response family separating static `.const` from state-dependent `.dep`. -/
@@ -461,53 +566,34 @@ class LawfulEndpointResp (S : Type) {Spec : Type 1} (spec : Spec) {status : Std.
   /-- The underlying `RespFamily.Codec` bundle is lawful. -/
   lawful : r.codec.Lawful
 
-/-- Static `200 OK` response specification `α`. -/
-@[reducible] instance instEndpointRespStatic (S : Type) (α : Type) [c : HttpResponseCodec .ok α] :
-    EndpointResp S α .ok where
-  respFamily := .const α
-  respSchema := c.describe
+/-- Static response specification (unwrapping any `StatusTag` inside `Except`/`WithHeader`/etc.). -/
+@[reducible, nolint unusedArguments] instance instEndpointRespStatic (S : Type) (α : Type)
+    {st : Std.Http.Status} {Out : Type} [UnwrapStatus α st Out]
+    [hs : HasResponseSchema st Out] [c : HttpResponseCodec st Out] :
+    EndpointResp S α st where
+  respFamily := .const Out
+  respSchema := hs.responseSchema
   codec := c
 
-instance instLawfulEndpointRespStatic (S : Type) (α : Type) [HttpResponseCodec .ok α]
-    [l : LawfulHttpResponseCodec .ok α] : LawfulEndpointResp S α where
+instance instLawfulEndpointRespStatic (S : Type) (α : Type)
+    {st : Std.Http.Status} {Out : Type} [UnwrapStatus α st Out]
+    [HasResponseSchema st Out] [HttpResponseCodec st Out]
+    [l : LawfulHttpResponseCodec st Out] : LawfulEndpointResp S α where
   lawful := l
 
-/-- State-dependent `200 OK` response specification `F : S → Type`. -/
-@[reducible] instance instEndpointRespDep (S : Type) [Inhabited S] (F : S → Type)
-    [c : ∀ s, HttpResponseCodec .ok (F s)] : EndpointResp S F .ok where
-  respFamily := .dep fun s _ ↦ F s
-  respSchema := (c default).describe
+/-- State-dependent response specification `F : S → Type` (no `[Inhabited S]` required). -/
+@[reducible, nolint unusedArguments] instance instEndpointRespDep (S : Type) (F : S → Type)
+    {st : Std.Http.Status} {Out : S → Type} [UnwrapStatusFamily S F st Out]
+    [hs : HasResponseSchemaFamily S st Out] [c : ∀ s, HttpResponseCodec st (Out s)] :
+    EndpointResp S F st where
+  respFamily := .dep fun s _ ↦ Out s
+  respSchema := hs.responseSchema
   codec := fun s _ ↦ c s
 
-instance instLawfulEndpointRespDep (S : Type) [Inhabited S] (F : S → Type)
-    [∀ s, HttpResponseCodec .ok (F s)] [l : ∀ s, LawfulHttpResponseCodec .ok (F s)] :
-    LawfulEndpointResp S F where
-  lawful := fun s _ ↦ l s
-
-/-- Static response specification wrapped in `StatusSpec st α`. -/
-@[reducible] instance instEndpointRespStatusStatic (S : Type) (st : Std.Http.Status) (α : Type)
-    [c : HttpResponseCodec st α] : EndpointResp S (@StatusSpec.mk st Type α) st where
-  respFamily := .const α
-  respSchema := c.describe
-  codec := c
-
-instance instLawfulEndpointRespStatusStatic (S : Type) (st : Std.Http.Status) (α : Type)
-    [HttpResponseCodec st α] [l : LawfulHttpResponseCodec st α] :
-    LawfulEndpointResp S (@StatusSpec.mk st Type α) where
-  lawful := l
-
-/-- State-dependent response specification wrapped in `StatusSpec st F`. -/
-@[reducible] instance instEndpointRespStatusDep (S : Type) [Inhabited S] (st : Std.Http.Status)
-    (F : S → Type) [c : ∀ s, HttpResponseCodec st (F s)] :
-    EndpointResp S (@StatusSpec.mk st (S → Type) F) st where
-  respFamily := .dep fun s _ ↦ F s
-  respSchema := (c default).describe
-  codec := fun s _ ↦ c s
-
-instance instLawfulEndpointRespStatusDep (S : Type) [Inhabited S] (st : Std.Http.Status)
-    (F : S → Type) [∀ s, HttpResponseCodec st (F s)]
-    [l : ∀ s, LawfulHttpResponseCodec st (F s)] :
-    LawfulEndpointResp S (@StatusSpec.mk st (S → Type) F) where
+instance instLawfulEndpointRespDep (S : Type) (F : S → Type)
+    {st : Std.Http.Status} {Out : S → Type} [UnwrapStatusFamily S F st Out]
+    [HasResponseSchemaFamily S st Out] [∀ s, HttpResponseCodec st (Out s)]
+    [l : ∀ s, LawfulHttpResponseCodec st (Out s)] : LawfulEndpointResp S F where
   lawful := fun s _ ↦ l s
 
 end PolyFunServer.Api

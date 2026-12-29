@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServer.Api.Cookie
+public import PolyFunServer.Api.Request
 
 /-!
 # RFC 7578 multipart request bodies (`multipart/form-data`)
@@ -289,5 +289,13 @@ def decodeMultipart (contentType : String) (bytes : ByteArray) :
   | [] | [_] => .error (.parseError "multipart body" "missing opening boundary")
   | _preamble :: rest =>
     (parseMultipartSections "--".toUTF8 "\r\n".toUTF8 rest []).map MultipartForm.mk
+
+/-- `FromBody` instance for `multipart/form-data` bodies. -/
+instance (priority := high) instFromBodyMultipart : FromBody MultipartForm where
+  encodeBody form := let (ct, bs) := encodeMultipart form; .raw ct bs
+  decodeBody
+    | .raw actualCt bs => decodeMultipart actualCt bs
+    | _ => .error (.parseError "multipart/form-data body" "non-raw")
+  doc := { body? := some { contentType := "multipart/form-data" } }
 
 end PolyFunServer.Api

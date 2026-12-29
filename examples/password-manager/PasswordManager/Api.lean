@@ -38,7 +38,7 @@ routes AuthRoutes (SessionState) where
 /-- Vault entry CRUD endpoints written directly over the authenticated `userId`. -/
 routes EntriesRoutes (String) where
   list : GET => OwnedEntries
-  create : POST [Body CreateEntryReq] => Created (fun uid ↦ Except VaultError (OwnedEntry uid))
+  create : POST [Body CreateEntryReq] => fun uid ↦ Created (Except VaultError (OwnedEntry uid))
   get : GET :id : Nat => fun uid ↦ Except VaultError (OwnedEntry uid)
   update : PUT :id : Nat [Body UpdateEntryReq] => fun uid ↦ Except VaultError (OwnedEntry uid)
   delete : DELETE :id : Nat => NoContent (Except VaultError Unit)

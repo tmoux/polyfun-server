@@ -131,4 +131,35 @@ inductive ClientError : Type where
   | decodeError (detail : String)
   deriving DecidableEq, BEq, Repr
 
+/-! ## Handler monad and short-circuiting helpers -/
+
+universe v
+
+/-- Server handler monad combining an effect monad `m : Type → Type` (defaulting to `IO`) with
+typed domain errors `E`. Definitionally equal to `m (Except E α)`. -/
+abbrev ApiM (E : Type) (m : Type → Type := IO) : Type → Type :=
+  ExceptT E m
+
+/-- Run an `ExceptT E m α` / `ApiM E m α` computation directly as `m (Except E α)`. -/
+abbrev ApiM.run {E : Type} {m : Type → Type v} {α : Type} (act : ExceptT E m α) :
+    m (Except E α) :=
+  act
+
+/-- Short-circuit with `err` when `cond` is `false`. -/
+def ensure {E : Type} {f : Type → Type v} [Pure f] [MonadExceptOf E f]
+    (cond : Bool) (err : E) : f Unit :=
+  if cond then pure () else throwThe E err
+
+/-- Unwrap an `Option α`, throwing `err` on `none`. -/
+def Option.orThrow {E : Type} {f : Type → Type v} {α : Type} [Pure f] [MonadExceptOf E f]
+    (o : Option α) (err : E) : f α :=
+  match o with
+  | some a => pure a
+  | none => throwThe E err
+
+/-- Map a monadic `Bool` check directly into `Except E α`. -/
+def Except.condM {m : Type → Type v} [Functor m] {E α : Type}
+    (cond : m Bool) (onTrue : α) (onFalse : E) : m (Except E α) :=
+  (fun b ↦ if b then .ok onTrue else .error onFalse) <$> cond
+
 end PolyFunServer.Api

@@ -307,15 +307,17 @@ def buildSpec (tmpBase : String) : Spec :=
       (verifyZeroSocketTestClients tmpBase)
     ioCase "runs full auth, CRUD, attenuation, sealing, verifier, rotation, and throttle flows"
       (verifyFullServerSuite tmpBase)
-    it "emits static route table, JSON manifest, and Mermaid graph" do
+    it "emits static route table, OpenAPI 3.1.0 doc, and Mermaid graph" do
       let tbl := DocShareService.sessionApi.formatRouteTable
-      let manifest := DocShareService.sessionApi.toJsonManifest "biscuit-docs" "0.1.0"
+      let doc := DocShareService.sessionApi.toOpenApi "biscuit-docs" "0.1.0"
       let mmd := formatMermaidGraph
         [ { fromLabel := "unauth", toLabel := "active", method := .post
             path := "/auth/login", label := some "ok", usage := some .consume } ]
       shouldBe (hasSubstr tbl "/auth/delegate") true
       shouldBe (hasSubstr tbl "/docs/:id") true
-      shouldBe (manifest.getObjValAs? String "title").toOption (some "biscuit-docs")
+      shouldBe (doc.getObjValAs? String "openapi").toOption (some "3.1.0")
+      shouldBe ((doc.getObjVal? "info").bind (·.getObjValAs? String "title")).toOption
+        (some "biscuit-docs")
       shouldBe (hasSubstr mmd "stateDiagram-v2") true
     BiscuitDocsTest.CliE2E.spec
 

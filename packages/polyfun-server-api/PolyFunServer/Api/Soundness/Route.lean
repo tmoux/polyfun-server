@@ -65,19 +65,26 @@ instance prependPart {S_in S_out : Type} (part : RoutePart) [hp : part.Lawful]
   respCodecLawful :=
     RespFamily.Codec.Lawful.comapParams (RequestSpec.tailParams part ep.parts) h.respCodecLawful
 
-/-- Attaching a summary preserves `Endpoint.Lawful`. -/
-instance withSummary {S_in S_out : Type} (doc : String) (ep : Endpoint S_in S_out)
-    [h : ep.Lawful] : (ep.withSummary doc).Lawful where
+/-- Updating endpoint metadata preserves `Endpoint.Lawful`. -/
+instance withMeta {S_in S_out : Type} (f : EndpointMeta → EndpointMeta)
+    (ep : Endpoint S_in S_out) [h : ep.Lawful] : (ep.withMeta f).Lawful where
   partsLawful := h.partsLawful
   respCodecLawful := h.respCodecLawful
 
-/-- Refining an endpoint response by a decidable predicate preserves `Endpoint.Lawful`. -/
+/-- Attaching a summary preserves `Endpoint.Lawful`. -/
+instance withSummary {S_in S_out : Type} (doc : String) (ep : Endpoint S_in S_out)
+    [h : ep.Lawful] : (ep.withSummary doc).Lawful :=
+  withMeta _ ep
+
+/-- Refining an endpoint response through `RefineTarget` preserves `Endpoint.Lawful`. -/
 instance refine {S_in S_out : Type} (ep : Endpoint S_in S_out) [h : ep.Lawful]
-    (P : (s : S_in) → (p : RequestSpec.Params ep.parts) → ep.Resp s p → Prop)
-    [∀ s p, DecidablePred (P s p)] : (ep.refine P).Lawful where
+    {Payload : S_in → RequestSpec.Params ep.parts → Type}
+    [rt : ∀ s p, RefineTarget (ep.Resp s p) (Payload s p)]
+    (P : CtxPredT ep.ctxPass ep.parts Payload)
+    [∀ s p, DecidablePred (evalCtxPred ep.ctxPass P s p)] : (ep.refine P).Lawful where
   partsLawful := h.partsLawful
-  respCodecLawful s p := LawfulHttpResponseCodec.refine (ep.respCodec.at s p)
-    (h.respCodecLawful.at s p) (P s p)
+  respCodecLawful s p := LawfulHttpResponseCodec.refineTarget (rt := rt s p)
+    (ep.respCodec.at s p) (h.respCodecLawful.at s p) (evalCtxPred ep.ctxPass P s p)
 
 /-- Transition wrappers (`consume*`, `spawn*`) preserve `Endpoint.Lawful`. -/
 instance (priority := low) instPreserveTransition {S_in S_out S_out' : Type}
@@ -95,11 +102,11 @@ instance (priority := low) instStructEq {S_in S_out' : Type}
     (rf : RespFamily S_in (RequestSpec.Params parts))
     (respCodec : rf.Codec status)
     (tr : Transition S_in S_out' (RequestSpec.Params parts) rf.eval)
-    (summary : Option String)
+    (info : EndpointMeta)
     [hp : RequestSpec.LawfulParts parts]
     [hc : RespFamily.LawfulRespCodec respCodec] :
     Endpoint.Lawful
-      (Endpoint.mk cp parts method status respSchema rf respCodec tr summary) where
+      (Endpoint.mk cp parts method status respSchema rf respCodec tr info) where
   partsLawful := hp
   respCodecLawful := hc.lawful
 

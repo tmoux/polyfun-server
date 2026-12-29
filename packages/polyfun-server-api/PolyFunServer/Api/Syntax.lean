@@ -13,7 +13,7 @@ transparently into `ApiGroup` structures, `ApiSpec` combinators, and `VerifiedSe
 ```lean
 routes EntriesRoutes (String) where
   list   : GET => OwnedEntries
-  create : POST [CreateEntryReq] => Created (fun uid ↦ Except VaultError (OwnedEntry uid))
+  create : POST [CreateEntryReq] => fun uid ↦ Created (Except VaultError (OwnedEntry uid))
   get    : GET :id : Nat => fun uid ↦ Except VaultError (OwnedEntry uid)
     | summary "Fetch an owned entry"
 

@@ -345,8 +345,8 @@ abbrev ownedItemListEp : Endpoint Nat :=
 
 abbrev ownedItemCreateEp : Endpoint Nat :=
   Body CreateItem :>
-    Post (Created (fun uid ↦
-      WithHeader "x-owner" Nat (Except ItemErr { it : OwnedItem // it.owner = uid })))
+    Post (fun uid ↦
+      Created (WithHeader "x-owner" Nat (Except ItemErr { it : OwnedItem // it.owner = uid })))
 
 abbrev ownedItemReadEp : Endpoint Nat :=
   Get (fun uid ↦ Option { it : OwnedItem // it.owner = uid })
@@ -719,10 +719,59 @@ private def versionedAndGroupsSpec : Spec :=
       shouldBe ((ApiGroup.toHttpServer itemCrudSrv1)
         ⟨.get, ["all"], [], [], .empty, none⟩).down.status .ok
 
+/-- State type with no `Inhabited` instance exercising `[Inhabited S]`-free dependent verbs. -/
+private inductive NonInhabAuth : Type where
+  | mk (uid : Nat) (hPos : 0 < uid)
+
+private abbrev nonInhabOwnedEp : Endpoint NonInhabAuth :=
+  "owned" :> Capture "id" Nat :>
+    Get (fun (s : NonInhabAuth) ↦ match s with
+      | .mk uid _ => Created (Except ItemErr { it : OwnedItem // it.owner = uid }))
+
+private abbrev statelessRefinedEp : Endpoint :=
+  ("items" :> Capture "id" Nat :> Get OwnedItem).refine fun id it ↦ it.itemId = id
+
+private abbrev fallibleRefinedEp : Endpoint Nat :=
+  ("orgs" :> Capture "org" String :> Capture "id" Nat :> Get (Except ItemErr OwnedItem)).refine
+    fun uid _ id it ↦ it.owner = uid ∧ it.itemId = id
+
+private def ergonomicsAlgebraSpec : Spec :=
+  describe "Dependent responses, curried refine, PlainText, and ApiM" do
+    it "supports non-Inhabited dependent responses, curried refine, PlainText, and ApiM" do
+      let s0 : NonInhabAuth := .mk 7 (by decide)
+      let okVal : nonInhabOwnedEp.Resp s0 3 := .ok ⟨⟨7, 3, "k"⟩, rfl⟩
+      expect ((nonInhabOwnedEp.decodeResponse s0 3 (nonInhabOwnedEp.encodeResponse okVal)).isOk)
+      let r1 : statelessRefinedEp.Resp PUnit.unit 9 := ⟨⟨1, 9, "x"⟩, rfl⟩
+      expect ((statelessRefinedEp.decodeResponse PUnit.unit 9
+        (statelessRefinedEp.encodeResponse r1)).isOk)
+      let r2 : fallibleRefinedEp.Resp 7 ("acme", 42) := .ok ⟨⟨7, 42, "v"⟩, ⟨rfl, rfl⟩⟩
+      expect ((fallibleRefinedEp.decodeResponse 7 ("acme", 42)
+        (fallibleRefinedEp.encodeResponse r2)).isOk)
+      let rErr : fallibleRefinedEp.Resp 7 ("acme", 42) := .error .notFound
+      expect ((fallibleRefinedEp.decodeResponse 7 ("acme", 42)
+        (fallibleRefinedEp.encodeResponse rErr)).isOk)
+      shouldBe (toString ("ok" : PlainText)) "ok"
+      let mRes : Except String Nat := Id.run <| ApiM.run do
+        let x ← (some 4 : Option Nat).orThrow "missing"
+        ensure (x > 2) "small"
+        return x
+      shouldBe mRes (.ok 4)
+      shouldBe (Id.run <| Except.condM (m := Id) false () "nope") (.error "nope")
+      let metaApi : ApiSpec PUnit PUnit :=
+        ("a" :> (Get String).withTag "heavy").rateCost 5
+        :<|> ("b" :> (Get String).withTags ["heavy"])
+        :<|> ("c" :> (Get String).noRateLimit)
+      let mm := metaApi.metaRateMatcher (tagCosts := [("heavy", some 3)]) (defaultCost := some 1)
+      let mkReq (p : String) : HttpRequest HttpBody := ⟨.get, [p], [], [], .empty, none⟩
+      shouldBe (mm.lookup (mkReq "a")) (some (some 5))
+      shouldBe (mm.lookup (mkReq "b")) (some (some 3))
+      shouldBe (mm.lookup (mkReq "c")) (some none)
+
 /-- `LSpec` suite for `PolyFunServer.ApiTest.Basic`. -/
 def spec : Spec :=
   describe "Basic" do
     statelessSpec
     versionedAndGroupsSpec
+    ergonomicsAlgebraSpec
 
 end PolyFunServer.ApiTest.Basic
