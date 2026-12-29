@@ -288,6 +288,93 @@ private def encodingOptionsSpec : Spec :=
         containsSubstr mTxt "\"properties\":{\"inl\":" &&
         containsSubstr mTxt "\"required\":[\"inl\"]")
 
+private def constraintsSpec : Spec :=
+  describe "ScalarConstraints JSON Schema export" do
+    it "emits minLength, maxLength, minimum, maximum, and pattern for refined types" do
+      let ne := Schema.toJsonSchema (HasSchema.schema (α := NonEmptyString))
+      let bnd := Schema.toJsonSchema (HasSchema.schema (α := BoundedString 3 12))
+      let nn := Schema.toJsonSchema (HasSchema.schema (α := NoNulString))
+      let fin5 := Schema.toJsonSchema (HasSchema.schema (α := Fin 5))
+      let fin0 := Schema.toJsonSchema (HasSchema.schema (α := Fin 0))
+      let u8 := Schema.toJsonSchema (HasSchema.schema (α := UInt8))
+      let u16 := Schema.toJsonSchema (HasSchema.schema (α := UInt16))
+      let u32 := Schema.toJsonSchema (HasSchema.schema (α := UInt32))
+      let u64 := Schema.toJsonSchema (HasSchema.schema (α := UInt64))
+      let usz := Schema.toJsonSchema (HasSchema.schema (α := USize))
+      let subU8 := Schema.toJsonSchema
+        (HasSchema.schema (α := { x : UInt8 // x.toNat < 10 }))
+      expect (ne.getObjValAs? Nat "minLength" == .ok 1 &&
+        (ne.getObjVal? "title" matches .error _) &&
+        bnd.getObjValAs? Nat "minLength" == .ok 3 &&
+        bnd.getObjValAs? Nat "maxLength" == .ok 12 &&
+        nn.getObjValAs? String "pattern" == .ok "^[^\\u0000]*$" &&
+        fin5.getObjValAs? Int "minimum" == .ok 0 && fin5.getObjValAs? Int "maximum" == .ok 4 &&
+        (fin0.getObjVal? "maximum" matches .error _) &&
+        u8.getObjValAs? Int "minimum" == .ok 0 && u8.getObjValAs? Int "maximum" == .ok 255 &&
+        u16.getObjValAs? Int "minimum" == .ok 0 && u16.getObjValAs? Int "maximum" == .ok 65535 &&
+        u32.getObjValAs? Int "minimum" == .ok 0 &&
+        u32.getObjValAs? Int "maximum" == .ok 4294967295 &&
+        u64.getObjValAs? Int "minimum" == .ok 0 &&
+        u64.getObjValAs? Int "maximum" == .ok 18446744073709551615 &&
+        (usz.getObjVal? "maximum" matches .error _) &&
+        subU8.getObjValAs? Int "maximum" == .ok 255)
+      expect ((HasSchema.decodeJson (α := NonEmptyString) (.str "") matches .error _) &&
+        (HasSchema.decodeJson (α := NonEmptyString) (.str "ok") |>.toOption.map (·.val)) ==
+          some "ok" &&
+        (HasSchema.decodeJson (α := BoundedString 2 4) (.str "a") matches .error _) &&
+        (HasSchema.decodeJson (α := BoundedString 2 4) (.str "abc") |>.toOption.map (·.val)) ==
+          some "abc" &&
+        (HasSchema.decodeJson (α := NoNulString) (.str "a\x00b") matches .error _))
+
+private def recEncodingOptionsSpec : Spec :=
+  describe "Nested constraints and RecSchema encoding options" do
+    it "intersects nested constraints and handles anonymous .named wrappers" do
+      let anonDoc := Schema.toJsonSchema (.named "" (some "desc") (.scalar .string) {})
+      let titled := Schema.toJsonSchema
+        (.named "Title" none (.named "" none (.scalar .string) { minLength? := some 2 }) {})
+      let tightened := Schema.toJsonSchema
+        (.named "" none
+          (.named "" none (.scalar .string) { minLength? := some 5, maxLength? := some 10,
+                                              pattern? := some "^a" })
+          { minLength? := some 2, maxLength? := some 20, pattern? := some "b$" })
+      let patTxt := tightened.compress
+      expect ((anonDoc.getObjVal? "title" matches .error _) &&
+        anonDoc.getObjValAs? String "description" == .ok "desc" &&
+        titled.getObjValAs? String "title" == .ok "Title" &&
+        titled.getObjValAs? Nat "minLength" == .ok 2 &&
+        tightened.getObjValAs? Int "minLength" == .ok 5 &&
+        tightened.getObjValAs? Int "maxLength" == .ok 10 &&
+        containsSubstr patTxt "\"allOf\"" &&
+        containsSubstr patTxt "\"pattern\":\"^a\"" &&
+        containsSubstr patTxt "\"pattern\":\"b$\"")
+    it "honors tagStyle and optionStyle in RecSchema.toJsonSchema" do
+      let recUnion : RecSchema := .tagged
+        [ ("ok", .record [("id", .scalar .nat)])
+        , ("bad", .record [("kind", .scalar .string)]) ]
+      let ext := (Schema.toJsonSchema (.dynamic recUnion) { tagStyle := .external }).compress
+      let int := (Schema.toJsonSchema (.dynamic recUnion) { tagStyle := .internal "kind" }).compress
+      let valCol :=
+        (RecSchema.toJsonSchema (.tagged [("v", .scalar .nat)])
+          { tagStyle := .internal "value" }).compress
+      let adj :=
+        (Schema.toJsonSchema (.dynamic recUnion) { tagStyle := .adjacent "t" "v" }).compress
+      let optWrap :=
+        (RecSchema.toJsonSchema (.option (.scalar .string)) { optionStyle := .wrapped }).compress
+      let optNull :=
+        (RecSchema.toJsonSchema (.option (.scalar .string)) { optionStyle := .nullable }).compress
+      let optRef :=
+        (RecSchema.toJsonSchema (.option (.ref "T")) { optionStyle := .nullable }).compress
+      expect (containsSubstr ext "\"properties\":{\"ok\":" &&
+        containsSubstr int "\"required\":[\"kind\",\"id\"]" &&
+        containsSubstr int "\"value\":{" &&
+        containsSubstr valCol "\"required\":[\"value\"]" &&
+        containsSubstr valCol "\"const\":\"v\"" &&
+        containsSubstr adj "\"t\":{\"const\":\"ok\"}" &&
+        containsSubstr adj "\"v\":" &&
+        containsSubstr optWrap "\"some\"" &&
+        !containsSubstr optNull "\"some\"" &&
+        containsSubstr optRef "\"some\"")
+
 /-- `LSpec` suite for `PolyFunServer.Api.Introspect`. -/
 def spec : Spec :=
   describe "Introspect" do
@@ -297,5 +384,7 @@ def spec : Spec :=
     graphSpec
     dynamicAndPointerSpec
     encodingOptionsSpec
+    constraintsSpec
+    recEncodingOptionsSpec
 
 end PolyFunServer.ApiTest.Introspect

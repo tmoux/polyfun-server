@@ -73,36 +73,52 @@ def withDesc (desc? : Option String) (base : Json) (wrapNonObj : Bool := false) 
     else base
   | none, _ => base
 
-/-- Construct an adjacently tagged union branch `{tagField: {"const": tag}, valField: schema}`. -/
+/-- Construct an adjacently tagged union branch `{tagField: {"const": tag}, valField: schema}`.
+When `tagField == valField`, preserves both constraints via `allOf` with a single `required` key. -/
 def mkAdjacentTaggedBranch (tagField valField tag : String) (valSchema : Json)
     (desc? : Option String := none) : Json :=
-  withDesc desc? <| mkObjectSchema
-    [(tagField, Json.mkObj [("const", Json.str tag)]), (valField, valSchema)]
-    [tagField, valField]
+  if tagField == valField then
+    withDesc desc? <| mkObjectSchema
+      [(tagField, Json.mkObj [("allOf", Json.arr #[Json.mkObj [("const", Json.str tag)],
+        valSchema])])]
+      [tagField]
+  else
+    withDesc desc? <| mkObjectSchema
+      [(tagField, Json.mkObj [("const", Json.str tag)]), (valField, valSchema)]
+      [tagField, valField]
 
 /-- Construct an externally tagged union branch `{tag: schema}`. -/
 def mkExternalTaggedBranch (tag : String) (valSchema : Json)
     (desc? : Option String := none) : Json :=
   withDesc desc? <| mkObjectSchema [(tag, valSchema)] [tag]
 
+/-- Merge `tagField: {"const": tag}` into a record JSON Schema object when possible. -/
+def mergeInternalTagRecord (tagField tag : String) (rawSchema : Json)
+    (desc? : Option String := none) : Option Json :=
+  match rawSchema with
+  | .obj kvs =>
+    match kvs.get? "properties", kvs.get? "required" with
+    | some (.obj props), some (.arr req) =>
+      let tagEntry := (tagField, Json.mkObj [("const", Json.str tag)])
+      let rest := kvs.toList.filter fun p : String × Json ↦
+        p.1 != "properties" && p.1 != "required"
+      some <| withDesc desc? <|
+        Json.mkObj (rest ++
+          [ ("properties", Json.mkObj (props.toList ++ [tagEntry]))
+          , ("required", Json.arr (#[Json.str tagField] ++ req)) ])
+    | _, _ => none
+  | _ => none
+
 /-- Construct an internally tagged union branch matching `Entries.encodeTaggedWith` for `.internal`.
 Record variants merge `tagField` into their object schema; all other variants fall back to
 `{tagField: {"const": tag}, "value": rawSchema}`. -/
 def mkInternalTaggedBranch (tagField tag : String) (inner : Schema) (rawSchema : Json)
     (desc? : Option String := none) : Json :=
-  let tagEntry := (tagField, Json.mkObj [("const", Json.str tag)])
-  match inner.unwrapNamed, rawSchema with
-  | .record _, .obj kvs =>
-    match kvs.get? "properties", kvs.get? "required" with
-    | some (.obj props), some (.arr req) =>
-      let mergedProps := Json.mkObj (props.toList ++ [tagEntry])
-      let mergedReq := Json.arr (#[Json.str tagField] ++ req)
-      let rest := kvs.toList.filter fun p : String × Json ↦
-        p.1 != "properties" && p.1 != "required"
-      withDesc desc? <|
-        Json.mkObj (rest ++ [("properties", mergedProps), ("required", mergedReq)])
-    | _, _ => mkAdjacentTaggedBranch tagField "value" tag rawSchema desc?
-  | _, _ => mkAdjacentTaggedBranch tagField "value" tag rawSchema desc?
+  match inner.unwrapNamed with
+  | .record _ =>
+    (mergeInternalTagRecord tagField tag rawSchema desc?).getD
+      (mkAdjacentTaggedBranch tagField "value" tag rawSchema desc?)
+  | _ => mkAdjacentTaggedBranch tagField "value" tag rawSchema desc?
 
 /-- Build a single tagged-union `oneOf` branch honoring `tagStyle`. -/
 def mkTaggedBranch (tagStyle : TagStyle) (tag : String) (inner : Schema) (rawSchema : Json)
@@ -115,6 +131,62 @@ def mkTaggedBranch (tagStyle : TagStyle) (tag : String) (inner : Schema) (rawSch
 /-- Convert `(name, jsonSchema)` pairs into JSON Schema `(properties, required)`. -/
 def mkRecordProps (fields : List (String × Json)) : List (String × Json) × List String :=
   (fields, fields.map Prod.fst)
+
+/-- Parse an exact integer `Json.num` (`exponent = 0`). -/
+def jsonInt? : Json → Option Int
+  | .num n => if n.exponent == 0 then some n.mantissa else none
+  | _ => none
+
+/-- Merge a numeric bound into `kvs` using `combine`, avoiding silent weakening. -/
+def mergeBound (key : String) (val : Int) (combine : Int → Int → Int)
+    (kvs : List (String × Json)) : List (String × Json) :=
+  match kvs.find? (·.1 == key) |>.bind (jsonInt? ·.2) with
+  | some prev => kvs.map fun (k, v) ↦ if k == key then (k, Json.num (combine prev val)) else (k, v)
+  | none => kvs ++ [(key, Json.num val)]
+
+/-- Append non-empty `ScalarConstraints` keywords without weakening inner bounds or patterns. -/
+def applyScalarConstraints (c : ScalarConstraints) (base : Json) : Json :=
+  if c.isEmpty then base
+  else
+    let (kvs0, extraAllOf) : List (String × Json) × List Json := match base with
+      | .obj m => (m.toList, [])
+      | other => ([], [other])
+    let kvs := match c.minLength? with
+      | some n => mergeBound "minLength" n max kvs0 | none => kvs0
+    let kvs := match c.maxLength? with
+      | some n => mergeBound "maxLength" n min kvs | none => kvs
+    let kvs := match c.minimum? with
+      | some n => mergeBound "minimum" n max kvs | none => kvs
+    let kvs := match c.maximum? with
+      | some n => mergeBound "maximum" n min kvs | none => kvs
+    let (kvs, extraAllOf) := match c.pattern? with
+      | none => (kvs, extraAllOf)
+      | some p =>
+        match kvs.find? fun p : String × Json ↦ p.1 == "pattern" with
+        | some (_, .str prev) =>
+          if prev == p then (kvs, extraAllOf)
+          else (kvs, extraAllOf ++ [Json.mkObj [("pattern", Json.str p)]])
+        | _ => (kvs ++ [("pattern", Json.str p)], extraAllOf)
+    if extraAllOf.isEmpty then Json.mkObj kvs
+    else
+      let existing := match kvs.find? fun p : String × Json ↦ p.1 == "allOf" with
+        | some (_, .arr arr) => arr.toList | _ => []
+      let rest := kvs.filter fun p : String × Json ↦ p.1 != "allOf"
+      Json.mkObj (rest ++ [("allOf", Json.arr (existing ++ extraAllOf).toArray)])
+
+/-- Build a single `RecSchema` tagged-union `oneOf` branch honoring `tagStyle`. -/
+def mkRecTaggedBranch (tagStyle : TagStyle) (tag : String) (inner : RecSchema)
+    (rawSchema : Json) : Json :=
+  match tagStyle with
+  | .adjacent tf vf => mkAdjacentTaggedBranch tf vf tag rawSchema
+  | .external => mkExternalTaggedBranch tag rawSchema
+  | .internal tf =>
+    match inner with
+    | .record fs =>
+      if fs.any (·.1 == tf) then mkAdjacentTaggedBranch tf "value" tag rawSchema
+      else (mergeInternalTagRecord tf tag rawSchema).getD
+        (mkAdjacentTaggedBranch tf "value" tag rawSchema)
+    | _ => mkAdjacentTaggedBranch tf "value" tag rawSchema
 
 end IntrospectInternal
 
@@ -150,24 +222,29 @@ def ApiSpec.formatRouteTable {S_in S_out : Type} (api : ApiSpec S_in S_out) : St
 
 /-! ## JSON Schema (Draft 2020-12) export -/
 
-/-- Export a `Scalar` descriptor to its JSON wire JSON Schema representation. -/
-def Scalar.toJsonSchema : Scalar → Json
-  | .unit => Json.mkObj [("type", Json.str "null")]
-  | .bool => Json.mkObj [("type", Json.str "boolean")]
-  | .nat => Json.mkObj [("type", Json.str "integer"), ("minimum", Json.num 0)]
-  | .int => Json.mkObj [("type", Json.str "integer")]
-  | .string => Json.mkObj [("type", Json.str "string")]
-  | .bytes =>
-    Json.mkObj
-      [ ("type", Json.str "string")
-      , ("contentEncoding", Json.str "base64url")
-      , ("pattern", Json.str "^[A-Za-z0-9_-]*$") ]
+/-- Export a `Scalar` descriptor to its JSON wire JSON Schema representation, applying any
+optional `ScalarConstraints` without weakening base bounds or patterns. -/
+def Scalar.toJsonSchema (s : Scalar) (c : ScalarConstraints := {}) : Json :=
+  let base := match s with
+    | .unit => Json.mkObj [("type", Json.str "null")]
+    | .bool => Json.mkObj [("type", Json.str "boolean")]
+    | .nat => Json.mkObj [("type", Json.str "integer"), ("minimum", Json.num 0)]
+    | .int => Json.mkObj [("type", Json.str "integer")]
+    | .string => Json.mkObj [("type", Json.str "string")]
+    | .bytes =>
+      Json.mkObj
+        [ ("type", Json.str "string")
+        , ("contentEncoding", Json.str "base64url")
+        , ("pattern", Json.str "^[A-Za-z0-9_-]*$") ]
+  IntrospectInternal.applyScalarConstraints c base
 
 /-- Export a `Scalar` descriptor as used in text positions (path captures, query parameters,
 headers, and cookies), where `.unit` encodes to the empty string `""`. -/
-def Scalar.toTextJsonSchema : Scalar → Json
-  | .unit => Json.mkObj [("type", Json.str "string"), ("const", Json.str "")]
-  | s => Scalar.toJsonSchema s
+def Scalar.toTextJsonSchema (s : Scalar) (c : ScalarConstraints := {}) : Json :=
+  match s with
+  | .unit => IntrospectInternal.applyScalarConstraints c
+      (Json.mkObj [("type", Json.str "string"), ("const", Json.str "")])
+  | s => Scalar.toJsonSchema s c
 
 /-- Escape a single RFC 6901 JSON Pointer reference token and percent-encode URI-fragment
 reserved characters so `$ref` / `$id` strings remain valid inside Draft 2020-12 URIs. -/
@@ -187,36 +264,42 @@ def escapeJsonPointerUri (s : String) : String :=
       else c.toString
   String.join (s.toList.map escChar)
 
-/-- Export a `PolyFunServer.Schema.RecSchema` to Draft 2020-12 JSON Schema, rendering
-`.any` as `true`, `.ref name` as `{"$ref": "#/$defs/<escaped>"}`, and `.recDef root defs`
-with a self-contained `$id: "urn:polyfun:rec:<escaped>"` (assumed unique per document) and
-local `$defs` table. Assumes `RecSchema.WF`; `.option` emits bare `anyOf: [null, inner]`
-without wrapping nullable inner types in `{"some": ...}`. -/
-def RecSchema.toJsonSchema : RecSchema → Json
+/-- Export a `PolyFunServer.Schema.RecSchema` to Draft 2020-12 JSON Schema, honoring `opts`
+for tagged unions (`tagStyle`) and optional values (`optionStyle`). Assumes `RecSchema.WF`. -/
+def RecSchema.toJsonSchema (r : RecSchema) (opts : JsonEncodingOptions := {}) : Json :=
+  match r with
   | .any => Json.bool true
   | .scalar s => Scalar.toJsonSchema s
-  | .option inner => IntrospectInternal.mkNullableSchema (RecSchema.toJsonSchema inner)
-  | .array elem => IntrospectInternal.mkArraySchema (RecSchema.toJsonSchema elem)
-  | .dict val => IntrospectInternal.mkDictSchema (RecSchema.toJsonSchema val)
+  | .option inner =>
+    let innerJs := RecSchema.toJsonSchema inner opts
+    let wraps := match opts.optionStyle with
+      | .wrapped => true
+      | .nullable => inner.canBeNull
+    let someBranch :=
+      if wraps then IntrospectInternal.mkObjectSchema [("some", innerJs)] ["some"]
+      else innerJs
+    IntrospectInternal.mkNullableSchema someBranch
+  | .array elem => IntrospectInternal.mkArraySchema (RecSchema.toJsonSchema elem opts)
+  | .dict val => IntrospectInternal.mkDictSchema (RecSchema.toJsonSchema val opts)
   | .record fields =>
     let (props, req) := IntrospectInternal.mkRecordProps
       (fields.attach.map fun ⟨(n, s), h⟩ ↦
         have : sizeOf s < sizeOf fields := by
           have := List.sizeOf_lt_of_mem h; simp at this; omega
-        (n, RecSchema.toJsonSchema s))
+        (n, RecSchema.toJsonSchema s opts))
     IntrospectInternal.mkObjectSchema props req
   | .tagged vars =>
     IntrospectInternal.mkOneOfSchema <| vars.attach.map fun ⟨(tag, s), h⟩ ↦
       have : sizeOf s < sizeOf vars := by
         have := List.sizeOf_lt_of_mem h; simp at this; omega
-      IntrospectInternal.mkAdjacentTaggedBranch "tag" "value" tag (RecSchema.toJsonSchema s)
+      IntrospectInternal.mkRecTaggedBranch opts.tagStyle tag s (RecSchema.toJsonSchema s opts)
   | .ref name => Json.mkObj [("$ref", Json.str s!"#/$defs/{escapeJsonPointerUri name}")]
   | .recDef root defs =>
     let esc := escapeJsonPointerUri root
     let entries := defs.attach.map fun ⟨(n, s), h⟩ ↦
       have : sizeOf s < sizeOf defs := by
         have := List.sizeOf_lt_of_mem h; simp at this; omega
-      (n, RecSchema.toJsonSchema s)
+      (n, RecSchema.toJsonSchema s opts)
     Json.mkObj
       [ ("$id", Json.str s!"urn:polyfun:rec:{esc}")
       , ("$ref", Json.str s!"#/$defs/{esc}")
@@ -269,13 +352,17 @@ def Schema.toJsonSchema (s : Schema) (opts : JsonEncodingOptions := {}) : Json :
       (IntrospectInternal.entriesToList vars).attach.map fun ⟨(tag, doc?, sc), h⟩ ↦
         have : sizeOf sc < sizeOf vars := IntrospectInternal.sizeOf_lt_of_mem_entriesToList h
         IntrospectInternal.mkTaggedBranch opts.tagStyle tag sc (Schema.toJsonSchema sc opts) doc?
-  | .dynamic recSchema => RecSchema.toJsonSchema recSchema
-  | .named name doc? inner =>
-    let base := match Schema.toJsonSchema inner opts with
-      | .obj kvs => kvs.toList
-      | other => [("allOf", Json.arr #[other])]
-    let descField := doc?.toList.map fun d ↦ ("description", Json.str d)
-    Json.mkObj (base ++ [("title", Json.str name)] ++ descField)
+  | .dynamic recSchema => RecSchema.toJsonSchema recSchema opts
+  | .named name doc? inner constraints =>
+    let innerJs := Schema.toJsonSchema inner opts
+    if name.isEmpty && doc?.isNone && constraints.isEmpty then innerJs
+    else
+      let base := IntrospectInternal.applyScalarConstraints constraints innerJs
+      let fields :=
+        (match base with | .obj kvs => kvs.toList | other => [("allOf", Json.arr #[other])]) ++
+        (if name.isEmpty then [] else [("title", Json.str name)]) ++
+        doc?.toList.map fun d ↦ ("description", Json.str d)
+      Json.mkObj fields
 
 /-- Export a `ResponseSchema` descriptor to a structured JSON object under `opts`. -/
 def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOptions := {}) : Json :=

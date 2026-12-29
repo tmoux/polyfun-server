@@ -445,6 +445,12 @@ end
 /-- Closed well-formedness check for a top-level `RecSchema` (empty initial `$defs` scope). -/
 def RecSchema.WF (r : RecSchema) : Bool := r.WFWith []
 
+/-- Returns `true` when `r` may represent a nullable JSON value, conservatively returning `true`
+for `.ref` and `.recDef` whose targets may resolve to a nullable schema. -/
+def RecSchema.canBeNull : RecSchema → Bool
+  | .any | .scalar .unit | .option _ | .ref _ | .recDef _ _ => true
+  | _ => false
+
 mutual
   /-- Computable decidable equality for `RecSchema`. -/
   def RecSchema.decEq : (a b : RecSchema) → Decidable (a = b)

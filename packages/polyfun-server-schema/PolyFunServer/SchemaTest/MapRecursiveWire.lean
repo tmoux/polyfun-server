@@ -4,7 +4,7 @@ import PolyFunServer.Schema
 /-!
 # Tests for `JsonMap`, `JsonVal`/`RecSchema`, and `JsonEncodingOptions`
 
-Covers canonical sorted string maps, `Std.HashMap` round-trips, recursive ADTs via
+Covers canonical sorted string maps, recursive ADTs via
 `HasSchema.ofRecPrism` / `LawfulHasSchema.ofRecPrism`, binary depth/ordering bounds, and
 configurable JSON encoding options (`.adjacent`, `.external`, `.internal`, `.nullable`,
 `.wrapped`).
@@ -121,7 +121,7 @@ private def namedInternalSchema : Schema :=
     .cons "ok" none (.named "OkRec" none (.record (.cons "id" none (.scalar .nat) .nil))) .nil
 
 private def jsonMapSpec : Spec :=
-  describe "JsonMap and Std.HashMap" do
+  describe "JsonMap" do
     it "keeps entries sorted and rejects unsorted/duplicate inputs" do
       shouldBe sampleMap.entries [("alpha", 1), ("middle", 2), ("zebra", 3)]
       shouldBe (sampleMap.get? "alpha") (some 1)
@@ -131,15 +131,7 @@ private def jsonMapSpec : Spec :=
       expect (JsonMap.ofSorted? [("b", 1), ("a", 2)]).isNone
       expect (JsonMap.ofSorted? [("a", 1), ("a", 2)]).isNone
       expect (JsonMap.ofSorted? [("a", 1), ("b", 2)]).isSome
-    it "round-trips Std.HashMap, JSON, and binary encodings" do
-      let hm : Std.HashMap String Nat :=
-        ((Std.HashMap.emptyWithCapacity 4).insert "k2" 20).insert "k1" 10
-      let jm := JsonMap.ofHashMap hm
-      let hm' := jm.toHashMap
-      shouldBe jm.entries [("k1", 10), ("k2", 20)]
-      shouldBe (hm'.get? "k1") (some 10)
-      shouldBe (hm'.get? "k2") (some 20)
-      shouldBe hm'.size 2
+    it "round-trips JSON and binary encodings" do
       expect ((HasSchema.decodeJson (α := JsonMap Nat)
         (HasSchema.encodeJson sampleMap)).toOption == some sampleMap)
       expect ((HasSchema.decodeBinary (α := JsonMap Nat)

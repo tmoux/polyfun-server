@@ -467,7 +467,7 @@ mutual
     | .dynamic _, v =>
       let payload := encodeJsonValBinaryBytes v.val
       encodeVarNat payload.length ++ payload
-    | .named _ _ body, v => body.encodeBinaryBytes v
+    | .named _ _ body _, v => body.encodeBinaryBytes v
 
   /-- Encode a record payload sequentially without field-name overhead. -/
   def Entries.encodeRecordBinaryBytes : (es : Entries) → es.RecordDenote → List UInt8
@@ -535,7 +535,7 @@ mutual
       let (idx, rest) ← decodeVarNatOpt lim bs
       vars.decodeTaggedAtBinaryWith lim idx b' rest
     | .dynamic _, budget, bs => decodeDynamicBinaryWith lim budget bs
-    | .named _ _ body, budget, bs => body.decodeBinaryBytesWith lim budget bs
+    | .named _ _ body _, budget, bs => body.decodeBinaryBytesWith lim budget bs
 
   /-- Decode a record payload sequentially with optional `BinaryLimits` and node budget. -/
   def Entries.decodeRecordBinaryBytesWith (lim : Option BinaryLimits) :
@@ -605,7 +605,7 @@ mutual
         (encodeJsonValBinaryBytes v.val).length budget [] (Nat.le_refl _)
       simp only [List.append_nil] at hdec
       simp [hdec, v.property]
-    | .named _ _ body, v, budget, rest => body.decodeBinaryBytesWith_none_encode v budget rest
+    | .named _ _ body _, v, budget, rest => body.decodeBinaryBytesWith_none_encode v budget rest
 
   /-- Prefix round-trip soundness for `Entries.decodeRecordBinaryBytesWith none`. -/
   theorem Entries.decodeRecordBinaryBytesWith_none_encode :

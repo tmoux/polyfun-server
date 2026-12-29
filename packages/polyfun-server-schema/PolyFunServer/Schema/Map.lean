@@ -2,7 +2,6 @@ module
 
 public import Lean.Data.Json
 public import Std.Data.ExtTreeMap
-public import Std.Data.HashMap
 public import Std.Data.TreeMap.Raw.Lemmas
 public import Std.Data.TreeMap.Raw.WF
 
@@ -11,8 +10,7 @@ public import Std.Data.TreeMap.Raw.WF
 
 `JsonMap α` wraps `Std.ExtTreeMap String α compare`, giving `O(log n)` lookup and insertion,
 extensionality by key lookup (`JsonMap.ext_get?`), strictly `compare`-sorted `toList` output, and
-verified round-trips with `Lean.Json.obj` (`Std.TreeMap.Raw String Json compare`) and
-`Std.HashMap String α`.
+verified round-trips with `Lean.Json.obj` (`Std.TreeMap.Raw String Json compare`).
 -/
 
 @[expose] public section
@@ -67,12 +65,6 @@ abbrev entries (m : JsonMap α) : List (String × α) := m.toList
 
 /-- Build a canonical `JsonMap` from an arbitrary list (later duplicate keys win). -/
 def ofList (xs : List (String × α)) : JsonMap α := ⟨Std.ExtTreeMap.ofList xs compare⟩
-
-/-- Convert a `JsonMap` to a `Std.HashMap`. -/
-def toHashMap (m : JsonMap α) : Std.HashMap String α := Std.HashMap.ofList m.toList
-
-/-- Convert a `Std.HashMap` to a canonical `JsonMap`. -/
-def ofHashMap (hm : Std.HashMap String α) : JsonMap α := ofList hm.toList
 
 /-- Convert a `JsonMap Json` to a `Std.TreeMap.Raw String Json compare`. -/
 def toTreeMap (m : JsonMap Json) : Std.TreeMap.Raw String Json compare :=
@@ -257,47 +249,25 @@ theorem toTreeMap_wf (m : JsonMap Json) : (toTreeMap m).WF := foldr_insert_treeM
     (toTreeMap m)[k]? = m.get? k := by
   rw [toTreeMap, foldr_insert_treeMap_getElem?, lookup_toList]
 
-private theorem get?_ofList_eq_of_mem_iff {xs : List (String × α)}
-    (hnd : xs.Pairwise (fun a b ↦ ¬compare a.1 b.1 = .eq)) (f : String → Option α)
-    (hmem : ∀ k v, (k, v) ∈ xs ↔ f k = some v) (k : String) : (ofList xs).get? k = f k := by
-  rw [get?_ofList_distinct hnd]
-  cases hl : xs.lookup k with
-  | some v => exact ((hmem k v).mp (mem_of_lookup_eq_some hl)).symm
-  | none =>
-    cases hf : f k with
-    | none => rfl
-    | some v => rw [lookup_eq_of_mem_distinct hnd ((hmem k v).mpr hf)] at hl; cases hl
-
 @[simp] theorem ofTreeMap_toTreeMap (m : JsonMap Json) : ofTreeMap (toTreeMap m) = m :=
-  ext_get? fun k ↦
+  ext_get? fun k ↦ by
     have hwf := toTreeMap_wf m
-    have hnd := (Std.TreeMap.Raw.distinct_keys_toList hwf).imp fun h e ↦
-      h (by simp [Std.LawfulEqCmp.eq_of_compare e])
-    get?_ofList_eq_of_mem_iff hnd m.get? (fun k' v ↦ by
-      rw [Std.TreeMap.Raw.mem_toList_iff_getElem?_eq_some hwf, toTreeMap_getElem?]) k
-
-/-- Lookup in `m.toHashMap` agrees with `m.get?`. -/
-@[simp] theorem toHashMap_getElem? (m : JsonMap α) (k : String) :
-    m.toHashMap[k]? = m.get? k := by
-  have hf : (fun x : String × α ↦
-      match x with | (a, b) => if (a == k) = true then some b else none) =
-      (fun p ↦ if p.1 = k then some p.2 else none) := by funext ⟨a, b⟩; simp
-  rw [toHashMap, Std.HashMap.ofList_eq_insertMany_empty,
-    Std.HashMap.getElem?_insertMany_list, Std.HashMap.getElem?_empty, Option.or_none, hf]
-  simpa [List.findSomeRev?] using
-    (findSomeRev?_eq_lookup_of_distinct (distinct_toList m) k).trans (lookup_toList m k)
-
-/-- Converting a `JsonMap` to `Std.HashMap` and back agrees on every key lookup. -/
-theorem get?_ofHashMap_toHashMap (m : JsonMap α) (k : String) :
-    (ofHashMap m.toHashMap).get? k = m.get? k :=
-  have hnd := m.toHashMap.distinct_keys_toList.imp fun h e ↦
-    by simp [Std.LawfulEqCmp.eq_of_compare e] at h
-  get?_ofList_eq_of_mem_iff hnd m.get? (fun k' v ↦ by
-    rw [Std.HashMap.mem_toList_iff_getElem?_eq_some, toHashMap_getElem?]) k
-
-/-- Round-trip identity: `ofHashMap (toHashMap m) = m`. -/
-@[simp] theorem ofHashMap_toHashMap (m : JsonMap α) : ofHashMap m.toHashMap = m :=
-  ext_get? (get?_ofHashMap_toHashMap m)
+    have hnd : m.toTreeMap.toList.Pairwise (fun a b ↦ ¬compare a.1 b.1 = .eq) :=
+      (Std.TreeMap.Raw.distinct_keys_toList hwf).imp fun h e ↦
+        h (by simp [Std.LawfulEqCmp.eq_of_compare e])
+    rw [ofTreeMap, get?_ofList_distinct hnd]
+    cases hl : (toTreeMap m).toList.lookup k with
+    | some v =>
+      have hm := (Std.TreeMap.Raw.mem_toList_iff_getElem?_eq_some hwf).mp
+        (mem_of_lookup_eq_some hl)
+      rw [toTreeMap_getElem?] at hm; exact hm.symm
+    | none =>
+      cases hf : m.get? k with
+      | none => rfl
+      | some v =>
+        have hm := (Std.TreeMap.Raw.mem_toList_iff_getElem?_eq_some hwf).mpr
+          (by rwa [toTreeMap_getElem?])
+        rw [lookup_eq_of_mem_distinct hnd hm] at hl; cases hl
 
 /-- Mapping `f` then `g` recovers the original `JsonMap` when `g (f v) = .ok v`. -/
 theorem mapM_map_ok {β ε : Type} (f : α → β) (g : β → Except ε α)

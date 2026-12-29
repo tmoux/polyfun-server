@@ -29,6 +29,28 @@ and `internalTagVariantOK tf` for `.internal`).
 
 namespace PolyFunServer.Schema
 
+/-- Optional JSON Schema validation keywords carried transparently by `Schema.named` and
+`HasAtom`. Ignored by wire codecs; emitted by JSON Schema / OpenAPI exporters. -/
+structure ScalarConstraints where
+  /-- Minimum string length in Unicode code points (`minLength`). -/
+  minLength? : Option Nat := none
+  /-- Maximum string length in Unicode code points (`maxLength`). -/
+  maxLength? : Option Nat := none
+  /-- Inclusive numeric minimum (`minimum`). -/
+  minimum? : Option Int := none
+  /-- Inclusive numeric maximum (`maximum`). -/
+  maximum? : Option Int := none
+  /-- Regular-expression pattern constraint (`pattern`). -/
+  pattern? : Option String := none
+  deriving Repr, DecidableEq
+
+instance : Inhabited ScalarConstraints := ⟨{}⟩
+
+/-- Returns `true` when no constraint keywords are set. -/
+def ScalarConstraints.isEmpty (c : ScalarConstraints) : Bool :=
+  c.minLength?.isNone && c.maxLength?.isNone && c.minimum?.isNone &&
+    c.maximum?.isNone && c.pattern?.isNone
+
 mutual
   /-- Closed `Type 0` universe describing structured wire payloads. -/
   inductive Schema : Type where
@@ -46,8 +68,9 @@ mutual
     | tagged (variants : Entries)
     /-- A recursive or dynamic JSON value (`JsonVal`) described by `recSchema`. -/
     | dynamic (recSchema : RecSchema)
-    /-- Transparent named wrapper for reusable component schemas. -/
+    /-- Transparent named/constrained wrapper for reusable component and refined schemas. -/
     | named (name : String) (description : Option String := none) (inner : Schema)
+        (constraints : ScalarConstraints := {})
     deriving Repr, DecidableEq
 
   /-- Structural spine of named entries (record fields or union variants),
@@ -63,14 +86,14 @@ end
 mutual
   /-- Structural denotation of a `Schema` into `Type 0`. -/
   @[reducible] def Schema.Denote : Schema → Type
-    | .scalar s       => s.Denote
-    | .option inner   => Option inner.Denote
-    | .array elem     => Array elem.Denote
-    | .dict val       => JsonMap val.Denote
-    | .record fields  => fields.RecordDenote
-    | .tagged vars    => vars.TaggedDenote
-    | .dynamic _      => JsonVal
-    | .named _ _ body => body.Denote
+    | .scalar s         => s.Denote
+    | .option inner     => Option inner.Denote
+    | .array elem       => Array elem.Denote
+    | .dict val         => JsonMap val.Denote
+    | .record fields    => fields.RecordDenote
+    | .tagged vars      => vars.TaggedDenote
+    | .dynamic _        => JsonVal
+    | .named _ _ body _ => body.Denote
 
   /-- Uniform 2-clause structural denotation of record entries into `Type 0`. -/
   @[reducible] def Entries.RecordDenote : Entries → Type
@@ -86,20 +109,20 @@ end
 mutual
   /-- Computable decidable equality on `s.Denote`. -/
   def Schema.decEq : (s : Schema) → DecidableEq s.Denote
-    | .scalar s       => s.decEq
-    | .option inner   =>
+    | .scalar s         => s.decEq
+    | .option inner     =>
         haveI := inner.decEq
         inferInstanceAs (DecidableEq (Option inner.Denote))
-    | .array elem     =>
+    | .array elem       =>
         haveI := elem.decEq
         inferInstanceAs (DecidableEq (Array elem.Denote))
-    | .dict val       =>
+    | .dict val         =>
         haveI := val.decEq
         inferInstanceAs (DecidableEq (JsonMap val.Denote))
-    | .record fields  => fields.recordDecEq
-    | .tagged vars    => vars.taggedDecEq
-    | .dynamic _      => inferInstanceAs (DecidableEq JsonVal)
-    | .named _ _ body => body.decEq
+    | .record fields    => fields.recordDecEq
+    | .tagged vars      => vars.taggedDecEq
+    | .dynamic _        => inferInstanceAs (DecidableEq JsonVal)
+    | .named _ _ body _ => body.decEq
 
   /-- Computable decidable equality on `es.RecordDenote`. -/
   def Entries.recordDecEq : (es : Entries) → DecidableEq es.RecordDenote
@@ -132,15 +155,15 @@ Used by `JsonCodec` so `.option inner` wraps `some` values in `{"some": ...}`
 only when `inner.canBeNull = true`, keeping ordinary optional fields as bare
 values or `null` while supporting arbitrary nested `Option`s and `Option Unit`. -/
 def Schema.canBeNull : Schema → Bool
-  | .scalar .unit   => true
-  | .scalar _       => false
-  | .option _       => true
-  | .array _        => false
-  | .dict _         => false
-  | .record _       => false
-  | .tagged _       => false
-  | .dynamic _      => true
-  | .named _ _ body => body.canBeNull
+  | .scalar .unit     => true
+  | .scalar _         => false
+  | .option _         => true
+  | .array _          => false
+  | .dict _           => false
+  | .record _         => false
+  | .tagged _         => false
+  | .dynamic _        => true
+  | .named _ _ body _ => body.canBeNull
 
 /-- Tagged-union JSON representation style. -/
 inductive TagStyle : Type where
@@ -178,7 +201,7 @@ def OptionStyle.wraps (optStyle : OptionStyle) (inner : Schema) : Bool :=
 
 /-- Unwrap transparent `.named` wrappers to inspect the underlying schema constructor. -/
 def Schema.unwrapNamed : Schema → Schema
-  | .named _ _ body => body.unwrapNamed
+  | .named _ _ body _ => body.unwrapNamed
   | s => s
 
 /-- Check that a tagged-union variant schema is compatible with `.internal tagField`
@@ -205,7 +228,7 @@ mutual
         | .internal tf => es.allSchemas (Schema.internalTagVariantOK tf)
       tagOK && decide (es.names.Pairwise (· ≠ ·)) && es.WFFor opts
     | .dynamic r => r.WF
-    | .named _ _ body => body.WFFor opts
+    | .named _ _ body _ => body.WFFor opts
 
   /-- Well-formedness check for an `Entries` spine under `opts`. -/
   def Entries.WFFor (opts : JsonEncodingOptions) : Entries → Bool

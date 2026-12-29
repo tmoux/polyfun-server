@@ -32,6 +32,8 @@ types reject invalid wire values cleanly. -/
 class HasAtom (α : Type) where
   /-- Underlying wire scalar descriptor. -/
   scalar : Scalar
+  /-- Optional JSON Schema validation constraints propagated to OpenAPI and JSON Schema. -/
+  constraints : ScalarConstraints := {}
   /-- Encode a domain value to the scalar wire representation. -/
   toScalar : α → scalar.Denote
   /-- Decode (and validate) a domain value from the scalar representation. -/
@@ -46,18 +48,21 @@ class LawfulHasAtom (α : Type) [inst : HasAtom α] : Prop where
 /-- Construct `HasAtom β` by pulling back `HasAtom α` along a partial inverse
 (prism) `toBase : β → α` / `ofBase : α → Except DecodeError β`. -/
 @[instance_reducible] def HasAtom.ofPrism {α β : Type} [inst : HasAtom α]
-    (toBase : β → α) (ofBase : α → Except DecodeError β) : HasAtom β where
+    (toBase : β → α) (ofBase : α → Except DecodeError β)
+    (constraints : ScalarConstraints := inst.constraints) : HasAtom β where
   scalar := inst.scalar
+  constraints := constraints
   toScalar x := inst.toScalar (toBase x)
   ofScalar w := inst.ofScalar w >>= ofBase
 
 /-- Lawfulness of `HasAtom.ofPrism` whenever `ofBase` is a left inverse of `toBase`. -/
 theorem LawfulHasAtom.ofPrism {α β : Type} [inst : HasAtom α] [law : LawfulHasAtom α]
     (toBase : β → α) (ofBase : α → Except DecodeError β)
-    (hinv : ∀ x, ofBase (toBase x) = .ok x) :
-    letI := HasAtom.ofPrism toBase ofBase
+    (hinv : ∀ x, ofBase (toBase x) = .ok x)
+    (constraints : ScalarConstraints := inst.constraints) :
+    letI := HasAtom.ofPrism toBase ofBase constraints
     LawfulHasAtom β := by
-  letI := HasAtom.ofPrism toBase ofBase
+  letI := HasAtom.ofPrism toBase ofBase constraints
   exact ⟨fun x ↦ by
     dsimp only [HasAtom.ofScalar, HasAtom.toScalar, HasAtom.ofPrism]
     rw [law.ofScalar_toScalar]
@@ -159,23 +164,23 @@ abbrev HasSchema.decodeJson {α : Type} [HasSchema α] (j : Json) : Except Decod
 /-- Marker class enabling `deriving Wire` to emit both `HasSchema` and `LawfulHasSchema`. -/
 class Wire (α : Type) : Prop
 
-/-- Non-empty UTF-8 string validated on wire decode. -/
+/-- Non-empty string validated on wire decode. -/
 abbrev NonEmptyString : Type := { s : String // s.isEmpty = false }
 
-/-- Length-bounded UTF-8 string (`min ≤ s.length ≤ max`) validated on wire decode. -/
+/-- Length-bounded string (`min ≤ s.length ≤ max` in Unicode code points) validated on decode. -/
 abbrev BoundedString (min max : Nat) : Type := { s : String // min ≤ s.length ∧ s.length ≤ max }
 
-/-- UTF-8 string containing no NUL (`'\x00'`) character, validated on wire decode. -/
+/-- String containing no NUL (`'\x00'`) character, validated on wire decode. -/
 abbrev NoNulString : Type := { s : String // s.contains '\x00' = false }
 
 /-! ## Primitive and refined `HasAtom` instances -/
 
-instance : HasAtom Unit := ⟨.unit, id, .ok⟩
-instance : HasAtom Bool := ⟨.bool, id, .ok⟩
-instance : HasAtom Nat := ⟨.nat, id, .ok⟩
-instance : HasAtom Int := ⟨.int, id, .ok⟩
-instance : HasAtom String := ⟨.string, id, .ok⟩
-instance : HasAtom ByteArray := ⟨.bytes, id, .ok⟩
+instance : HasAtom Unit := ⟨.unit, {}, id, .ok⟩
+instance : HasAtom Bool := ⟨.bool, {}, id, .ok⟩
+instance : HasAtom Nat := ⟨.nat, {}, id, .ok⟩
+instance : HasAtom Int := ⟨.int, {}, id, .ok⟩
+instance : HasAtom String := ⟨.string, {}, id, .ok⟩
+instance : HasAtom ByteArray := ⟨.bytes, {}, id, .ok⟩
 
 instance : LawfulHasAtom Unit := ⟨fun _ ↦ rfl⟩
 instance : LawfulHasAtom Bool := ⟨fun _ ↦ rfl⟩
@@ -184,39 +189,88 @@ instance : LawfulHasAtom Int := ⟨fun _ ↦ rfl⟩
 instance : LawfulHasAtom String := ⟨fun _ ↦ rfl⟩
 instance : LawfulHasAtom ByteArray := ⟨fun _ ↦ rfl⟩
 
-/-- `HasAtom` instance for `Fin k` rejecting out-of-range natural numbers. -/
+/-- `HasAtom` instance for `Fin k` rejecting out-of-range natural numbers and exporting
+`minimum: 0`, `maximum: k - 1` when `k > 0`. -/
 instance (k : Nat) : HasAtom (Fin k) :=
-  HasAtom.ofPrism Fin.val fun n ↦
-    if h : n < k then .ok ⟨n, h⟩
-    else .error (.invalidValue s!"expected < {k}, got {n}")
+  HasAtom.ofPrism Fin.val
+    (fun n ↦
+      if h : n < k then .ok ⟨n, h⟩
+      else .error (.invalidValue s!"expected < {k}, got {n}"))
+    (if k > 0 then { minimum? := some 0, maximum? := some (Int.ofNat (k - 1)) } else {})
 
 instance (k : Nat) : LawfulHasAtom (Fin k) :=
-  LawfulHasAtom.ofPrism Fin.val _ fun i ↦ by simp [i.isLt]
+  LawfulHasAtom.ofPrism Fin.val _ (fun i ↦ by simp [i.isLt]) _
+
+/-- Build a subtype `HasAtom` carrying explicit `ScalarConstraints`. -/
+@[instance_reducible] def hasAtomSubtypeConstrained {α : Type} [inst : HasAtom α]
+    (p : α → Prop) [DecidablePred p] (c : ScalarConstraints := inst.constraints) :
+    HasAtom { x : α // p x } :=
+  HasAtom.ofPrism Subtype.val
+    (fun v ↦ if h : p v then .ok ⟨v, h⟩ else .error (.invalidValue "refinement predicate failed"))
+    c
+
+/-- Lawfulness helper matching `hasAtomSubtypeConstrained`. -/
+theorem lawfulHasAtomSubtypeConstrained {α : Type} [inst : HasAtom α] [LawfulHasAtom α]
+    (p : α → Prop) [DecidablePred p] (c : ScalarConstraints := inst.constraints) :
+    @LawfulHasAtom { x : α // p x } (hasAtomSubtypeConstrained p c) :=
+  LawfulHasAtom.ofPrism Subtype.val _ (fun x ↦ by simp [x.property]) c
 
 /-- Generic `HasAtom` instance for decidable subtype refinements. -/
 instance {α : Type} [HasAtom α] (p : α → Prop) [DecidablePred p] :
     HasAtom { x : α // p x } :=
-  HasAtom.ofPrism Subtype.val fun v ↦
-    if h : p v then .ok ⟨v, h⟩
-    else .error (.invalidValue "refinement predicate failed")
+  hasAtomSubtypeConstrained p
 
 instance {α : Type} [HasAtom α] [LawfulHasAtom α]
     (p : α → Prop) [DecidablePred p] : LawfulHasAtom { x : α // p x } :=
-  LawfulHasAtom.ofPrism Subtype.val _ fun x ↦ by simp [x.property]
+  lawfulHasAtomSubtypeConstrained p
+
+instance (priority := default + 1) instHasAtomNonEmptyString : HasAtom NonEmptyString :=
+  hasAtomSubtypeConstrained (fun s : String ↦ s.isEmpty = false) { minLength? := some 1 }
+
+instance (priority := default + 1) instLawfulHasAtomNonEmptyString :
+    LawfulHasAtom NonEmptyString :=
+  lawfulHasAtomSubtypeConstrained (fun s : String ↦ s.isEmpty = false) { minLength? := some 1 }
+
+instance (priority := default + 1) instHasAtomBoundedString (lo hi : Nat) :
+    HasAtom (BoundedString lo hi) :=
+  hasAtomSubtypeConstrained (fun s : String ↦ lo ≤ s.length ∧ s.length ≤ hi)
+    { minLength? := some lo, maxLength? := some hi }
+
+instance (priority := default + 1) instLawfulHasAtomBoundedString (lo hi : Nat) :
+    LawfulHasAtom (BoundedString lo hi) :=
+  lawfulHasAtomSubtypeConstrained (fun s : String ↦ lo ≤ s.length ∧ s.length ≤ hi)
+    { minLength? := some lo, maxLength? := some hi }
+
+instance (priority := default + 1) instHasAtomNoNulString : HasAtom NoNulString :=
+  hasAtomSubtypeConstrained (fun s : String ↦ s.contains '\x00' = false)
+    { pattern? := some "^[^\\u0000]*$" }
+
+instance (priority := default + 1) instLawfulHasAtomNoNulString :
+    LawfulHasAtom NoNulString :=
+  lawfulHasAtomSubtypeConstrained (fun s : String ↦ s.contains '\x00' = false)
+    { pattern? := some "^[^\\u0000]*$" }
 
 /-- Helper constructing a bounded-unsigned-integer `HasAtom` instance from `toNat`/`ofNat`. -/
 @[instance_reducible] def hasAtomBoundedNat {β : Type} (label : String) (bound : Nat)
-    (toNat : β → Nat) (ofNat : Nat → β) : HasAtom β :=
-  HasAtom.ofPrism toNat fun n ↦
-    if n < bound then .ok (ofNat n)
-    else .error (.invalidValue s!"expected {label}, got {n}")
+    (toNat : β → Nat) (ofNat : Nat → β)
+    (constraints : ScalarConstraints :=
+      if bound > 0 then { minimum? := some 0, maximum? := some (Int.ofNat (bound - 1)) }
+      else {}) : HasAtom β :=
+  HasAtom.ofPrism toNat
+    (fun n ↦
+      if n < bound then .ok (ofNat n)
+      else .error (.invalidValue s!"expected {label}, got {n}"))
+    constraints
 
 /-- Lawfulness helper matching `hasAtomBoundedNat`. -/
 theorem lawfulHasAtomBoundedNat {β : Type} (label : String) (bound : Nat)
     (toNat : β → Nat) (ofNat : Nat → β)
-    (hlt : ∀ x, toNat x < bound) (hinv : ∀ x, ofNat (toNat x) = x) :
-    @LawfulHasAtom β (hasAtomBoundedNat label bound toNat ofNat) :=
-  LawfulHasAtom.ofPrism toNat _ fun x ↦ by simp [hlt x, hinv x]
+    (hlt : ∀ x, toNat x < bound) (hinv : ∀ x, ofNat (toNat x) = x)
+    (constraints : ScalarConstraints :=
+      if bound > 0 then { minimum? := some 0, maximum? := some (Int.ofNat (bound - 1)) }
+      else {}) :
+    @LawfulHasAtom β (hasAtomBoundedNat label bound toNat ofNat constraints) :=
+  LawfulHasAtom.ofPrism toNat _ (fun x ↦ by simp [hlt x, hinv x]) constraints
 
 instance : HasAtom UInt8 := hasAtomBoundedNat "UInt8" UInt8.size UInt8.toNat UInt8.ofNat
 instance : LawfulHasAtom UInt8 :=
@@ -238,18 +292,22 @@ instance : LawfulHasAtom UInt64 :=
   lawfulHasAtomBoundedNat "UInt64" UInt64.size UInt64.toNat UInt64.ofNat
     UInt64.toNat_lt_size (fun _ ↦ UInt64.ofNat_toNat)
 
-instance : HasAtom USize := hasAtomBoundedNat "USize" USize.size USize.toNat USize.ofNat
+instance : HasAtom USize := hasAtomBoundedNat "USize" USize.size USize.toNat USize.ofNat {}
 instance : LawfulHasAtom USize :=
   lawfulHasAtomBoundedNat "USize" USize.size USize.toNat USize.ofNat
-    USize.toNat_lt_size (fun _ ↦ USize.ofNat_toNat)
+    USize.toNat_lt_size (fun _ ↦ USize.ofNat_toNat) {}
 
 /-! ## `HasSchema` instances -/
 
-/-- Default low-priority `HasSchema` instance lifted from any `HasAtom`. -/
-instance (priority := low) hasSchemaOfHasAtom {α : Type} [inst : HasAtom α] : HasSchema α where
-  schema := .scalar inst.scalar
+/-- Lift any `HasAtom` into `HasSchema`, preserving `inst.constraints` transparently. -/
+@[instance_reducible] def hasSchemaFromAtom {α : Type} (inst : HasAtom α) : HasSchema α where
+  schema := .named "" none (.scalar inst.scalar) inst.constraints
   toWire := inst.toScalar
   ofWire := inst.ofScalar
+
+/-- Default low-priority `HasSchema` instance lifted from any `HasAtom`. -/
+instance (priority := low) hasSchemaOfHasAtom {α : Type} [inst : HasAtom α] : HasSchema α :=
+  hasSchemaFromAtom inst
 
 instance (priority := low) lawfulHasSchemaOfHasAtom
     {α : Type} [HasAtom α] [law : LawfulHasAtom α] : LawfulHasSchema α where
@@ -400,6 +458,28 @@ instance (priority := default + 1) {α : Type} [HasSchema α]
 instance (priority := default + 1) {α : Type} [HasSchema α] [LawfulHasSchema α]
     (p : α → Prop) [DecidablePred p] : LawfulHasSchema { x : α // p x } :=
   LawfulHasSchema.ofPrism Subtype.val _ fun x ↦ by simp [x.property]
+
+instance (priority := default + 2) instHasSchemaNonEmptyString : HasSchema NonEmptyString :=
+  hasSchemaFromAtom instHasAtomNonEmptyString
+
+instance (priority := default + 2) instLawfulHasSchemaNonEmptyString :
+    LawfulHasSchema NonEmptyString :=
+  ⟨rfl, instLawfulHasAtomNonEmptyString.ofScalar_toScalar⟩
+
+instance (priority := default + 2) instHasSchemaBoundedString (lo hi : Nat) :
+    HasSchema (BoundedString lo hi) :=
+  hasSchemaFromAtom (instHasAtomBoundedString lo hi)
+
+instance (priority := default + 2) instLawfulHasSchemaBoundedString (lo hi : Nat) :
+    LawfulHasSchema (BoundedString lo hi) :=
+  ⟨rfl, (instLawfulHasAtomBoundedString lo hi).ofScalar_toScalar⟩
+
+instance (priority := default + 2) instHasSchemaNoNulString : HasSchema NoNulString :=
+  hasSchemaFromAtom instHasAtomNoNulString
+
+instance (priority := default + 2) instLawfulHasSchemaNoNulString :
+    LawfulHasSchema NoNulString :=
+  ⟨rfl, instLawfulHasAtomNoNulString.ofScalar_toScalar⟩
 
 /-- `HasSchema` instance for canonical key-sorted string maps (`JsonMap α`). -/
 instance {α : Type} [inst : HasSchema α] : HasSchema (JsonMap α) where

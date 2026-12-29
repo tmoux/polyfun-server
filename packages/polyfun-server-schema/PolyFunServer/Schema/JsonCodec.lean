@@ -91,7 +91,7 @@ mutual
     | .record fields, v => Json.obj (fields.encodeRecordMapWith opts v)
     | .tagged vars, v => vars.encodeTaggedWith opts v
     | .dynamic _, v => v.toJson
-    | .named _ _ body, v => body.encodeJsonWith opts v
+    | .named _ _ body _, v => body.encodeJsonWith opts v
 
   /-- Encode a record entry spine right-to-left into a `Std.TreeMap.Raw` using `opts`. -/
   def Entries.encodeRecordMapWith (opts : JsonEncodingOptions) :
@@ -157,7 +157,7 @@ mutual
         | some tj => .error (.parseError "string tag" tj.compress)
     | .tagged _, j => .error (.parseError "tagged union object" j.compress)
     | .dynamic _, j => JsonVal.ofJson j
-    | .named _ _ body, j => body.decodeJsonWith opts j
+    | .named _ _ body _, j => body.decodeJsonWith opts j
 
   /-- Decode a record entry spine from a JSON object map using `opts`. -/
   def Entries.decodeRecordMapWith (opts : JsonEncodingOptions) :

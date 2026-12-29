@@ -354,7 +354,7 @@ theorem Schema.encodeJsonWith_ne_null_of_not_canBeNull (opts : JsonEncodingOptio
     by simp [Schema.encodeJsonWith, Scalar.encodeJson]
   | .array _, _, _ | .dict _, _, _ | .record _, _, _ => by simp [Schema.encodeJsonWith]
   | .tagged vars, _, v => encodeTaggedWith_ne_null opts vars v
-  | .named _ _ body, h, v => Schema.encodeJsonWith_ne_null_of_not_canBeNull opts body h v
+  | .named _ _ body _, h, v => Schema.encodeJsonWith_ne_null_of_not_canBeNull opts body h v
 
 private theorem decodeRecordMapWith_encodeRecordMapWith (opts : JsonEncodingOptions) :
     ∀ (fs : Entries),
@@ -420,7 +420,7 @@ private theorem internal_unwrap_decode_ok (opts : JsonEncodingOptions) (tf vtag 
           m.WF ∧ m.get? tf = none ∧
           s.encodeJsonWith opts vs = Json.obj m ∧
           s.decodeJsonWith opts (Json.obj (m.insert tf (Json.str vtag))) = .ok vs
-  | .named _ _ b, hrec, ho, hw, vs =>
+  | .named _ _ b _, hrec, ho, hw, vs =>
     internal_unwrap_decode_ok opts tf vtag b (fun g hg ↦ hrec g (by simp_wf; omega)) ho hw vs
   | .record fs, hrec, ho, hw, vs => by
     simp only [Schema.internalTagVariantOK, Schema.unwrapNamed, Bool.not_eq_true'] at ho
@@ -555,7 +555,7 @@ theorem Schema.decodeJsonWith_encodeJsonWith (opts : JsonEncodingOptions) :
       (fun p _ hpwf vp ↦ Schema.decodeJsonWith_encodeJsonWith opts p hpwf vp)
       hwf.1.1 hwf.1.2 hwf.2 v
   | .dynamic _, _, v => JsonVal.ofJson_toJson v
-  | .named _ _ body, hwf, v => Schema.decodeJsonWith_encodeJsonWith opts body hwf v
+  | .named _ _ body _, hwf, v => Schema.decodeJsonWith_encodeJsonWith opts body hwf v
 termination_by s _ _ => sizeOf s
 decreasing_by
   all_goals simp_wf
