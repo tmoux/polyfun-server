@@ -173,6 +173,18 @@ abbrev BoundedString (min max : Nat) : Type := { s : String // min ≤ s.length 
 /-- String containing no NUL (`'\x00'`) character, validated on wire decode. -/
 abbrev NoNulString : Type := { s : String // s.contains '\x00' = false }
 
+/-- Validate `s` as a `NonEmptyString`. -/
+def NonEmptyString.ofString? (s : String) : Option NonEmptyString :=
+  if h : s.isEmpty = false then some ⟨s, h⟩ else none
+
+/-- Validate `s` as a `BoundedString lo hi`. -/
+def BoundedString.ofString? {lo hi : Nat} (s : String) : Option (BoundedString lo hi) :=
+  if h : lo ≤ s.length ∧ s.length ≤ hi then some ⟨s, h⟩ else none
+
+/-- Validate `s` as a `NoNulString`. -/
+def NoNulString.ofString? (s : String) : Option NoNulString :=
+  if h : s.contains '\x00' = false then some ⟨s, h⟩ else none
+
 /-! ## Primitive and refined `HasAtom` instances -/
 
 instance : HasAtom Unit := ⟨.unit, {}, id, .ok⟩

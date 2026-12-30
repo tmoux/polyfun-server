@@ -466,7 +466,7 @@ private def verifyPoolConcurrency : IO Unit := do
     verifyAcquireTimeouts clientCfg enteredRef releaseRef
     verifyCloseWakeup clientCfg stats enteredRef releaseRef
 
-private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
+private def verifyCodecAndTimeoutRegressions : IO Unit := do
   let smallSrvCfg := ServerConfig.loopbackEphemeral (maxBodyBytes := 1024)
   checkEq "effectiveHttpConfig maxBodySize bounded"
     smallSrvCfg.effectiveHttpConfig.maxBodySize (1024 + 4096)
@@ -494,6 +494,8 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
   match ← Std.Async.Async.block (resolveTarget (ClientConfig.forHost "localhost" 8080)) with
   | .ok addrs => if addrs.isEmpty then throw (IO.userError "expected localhost DNS addresses")
   | .error e => throw (IO.userError s!"DNS resolve localhost failed: {e}")
+
+private def verifyHostRetryAndApp : IO Unit := do
   let app :=
     (HttpApp.ofApi testApi testHandlers)
       |>.withStaticJsonRoute ["meta", "spec"] (Lean.Json.mkObj [("ok", true)])
@@ -521,6 +523,8 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
   checkEq "parseRetryAfterSeconds? underscore" (parseRetryAfterSeconds? "1_0") none
   checkEq "parseRetryAfterSeconds? http-date"
     (parseRetryAfterSeconds? "Wed, 21 Oct 2015 07:28:00 GMT") none
+
+private def verifyStub429AndOpenApi : IO Unit := do
   let stub429 (hdrs : List (String × String)) : HttpClient :=
     HttpClient.ofHandler ⟨fun _ ↦ pure ⟨.tooManyRequests, hdrs, .empty⟩⟩
   let h429Date := (stub429 [("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")]).toTypedWireHandler
@@ -542,8 +546,7 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
   let pingApi : ApiSpec PUnit PUnit := .ep ("ping" :> Get PlainText)
   let pingVerified : VerifiedApi PUnit PUnit := { api := pingApi }
   let pingApp := (HttpApp.ofApi pingApi (return ⟨"pong"⟩)).withMaxBodySize 16
-  let pingCli ← pingVerified.testClient pingApp
-  match ← pingCli with
+  match ← (← pingVerified.testClient pingApp) with
   | .ok body => checkEq "VerifiedApi.testClient pong" body.text "pong"
   | .error e => throw (IO.userError s!"VerifiedApi.testClient error: {repr e}")
   let openApiSvc : VerifiedService := { init := PUnit.unit, publicApi := pingApi }
@@ -559,10 +562,14 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
       match r.body with
       | .json j =>
         checkEq s!"OpenAPI {path} version" (j.getObjValAs? String "openapi") (.ok "3.1.0")
-        for k in keys do
-          checkEq s!"OpenAPI {path} has {k}" (j.getObjVal? k).isOk true
+        for k in keys do checkEq s!"OpenAPI {path} has {k}" (j.getObjVal? k).isOk true
       | other => throw (IO.userError s!"expected JSON for {path}, got {repr other}")
     | .error e => throw (IO.userError s!"OpenAPI {path} error: {e}")
+
+private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
+  verifyCodecAndTimeoutRegressions
+  verifyHostRetryAndApp
+  verifyStub429AndOpenApi
 
 private def verifyTypedClientRoutes (clientCfg : ClientConfig) : IO Unit := do
   let client := (HttpClient.ofConfig clientCfg).apiStatelessClient testApi
@@ -737,44 +744,54 @@ private def verifyLoopbackIntegration : IO Unit := do
   | .error (.connectFailed _) => pure ()
   | other => throw (IO.userError s!"expected connectFailed, got {repr other}")
 
-routes TodoRoutes where
-  health : GET "health" => PlainText
-    | noRateLimit
-  create : POST "todos" [Body String] => Created String
-    | rateCost 3
-  get : GET "todos" / :id : Nat => String
-    | refine fun id s ↦ id > 0 && !s.isEmpty
-  remove : DELETE "todos" / :id : Nat => NoContent
+structure Todo where
+  id : Nat
+  title : NonEmptyString
+  deriving DecidableEq, Repr, Wire
 
-private def verifyTodoArchetype : IO Unit := do
-  let api := HasApiSpec.toApiSpec TodoRoutes.routes
-  let matcher := api.metaRateMatcher [] (some 1)
-  let mkReq (m : Std.Http.Method) (p : List String) : HttpRequest HttpBody :=
-    ⟨m, p, [], [], .empty, none⟩
-  checkEq "TodoRoutes health rateCost" (matcher.lookup (mkReq .get ["health"])) (some none)
-  checkEq "TodoRoutes create rateCost" (matcher.lookup (mkReq .post ["todos"])) (some (some 3))
-  checkEq "TodoRoutes remove rateCost"
-    (matcher.lookup (mkReq .delete ["todos", "1"])) (some (some 1))
-  checkEq "TodoRoutes missing rateCost" (matcher.lookup (mkReq .get ["missing"])) none
-  let items ← IO.mkRef ([] : List (Nat × String))
-  let srv : ApiGroup.Server IO TodoRoutes.routes :=
-    { health := return "ok"
+inductive TodoErr where
+  | notFound
+  deriving DecidableEq, Repr, Wire, HttpError
+
+routes TodoApi where
+  health : GET "health" => PlainText | noRateLimit
+  list   : GET "todos" => Array Todo
+  create : POST "todos" [Body NonEmptyString] => Created Todo | rateCost 3
+  get    : GET "todos" / :id : Nat => Except TodoErr Todo | refine fun id t ↦ t.id = id
+  delete : DELETE "todos" / :id : Nat => Except TodoErr NoContent
+
+private def mkTodoApp (items : IO.Ref (Array Todo)) : HttpApp :=
+  HttpApp.ofRoutes TodoApi
+    { health := pure "ok"
+      list := items.get
       create := fun title ↦ do
         let rows ← items.get
-        let id := rows.length + 1
-        items.set ((id, title) :: rows)
-        pure title
+        let t : Todo := ⟨rows.size + 1, title⟩
+        items.set (rows.push t); pure t
       get := fun id ↦ do
-        match (← items.get).lookup id with
-        | some title =>
-          if h : (id > 0 && !title.isEmpty) = true then pure ⟨title, h⟩
-          else throw (IO.userError "invalid todo")
-        | none => throw (IO.userError "missing todo")
-      remove := fun id ↦ do items.modify (·.filter (·.1 != id)) }
-  let app :=
-    (HttpApp.ofRoutes TodoRoutes.routes srv)
-      |>.withMaxBodySize 128
-      |>.withOpenApi "Todo" "1.0" api ["openapi.json"]
+        match (← items.get).find? (·.id == id) with
+        | some t =>
+          if h : t.id = id then pure (.ok ⟨t, h⟩) else throw (IO.userError "bad id")
+        | none => pure (.error .notFound)
+      delete := fun id ↦ do
+        let rows ← items.get
+        let next := rows.filter (·.id != id)
+        if next.size == rows.size then pure (.error .notFound)
+        else items.set next; pure (.ok ()) }
+    |>.withMaxBodySize 128
+    |>.withOpenApi "Todo" "1.0" TodoApi.api ["openapi.json"]
+    |>.withSecurityHeaders
+
+private def verifyTodoArchetype : IO Unit := do
+  let matcher := TodoApi.api.metaRateMatcher [] (some 1)
+  let mkReq (m : Std.Http.Method) (p : List String) : HttpRequest HttpBody :=
+    ⟨m, p, [], [], .empty, none⟩
+  checkEq "TodoApi health rateCost" (matcher.lookup (mkReq .get ["health"])) (some none)
+  checkEq "TodoApi create rateCost" (matcher.lookup (mkReq .post ["todos"])) (some (some 3))
+  checkEq "TodoApi delete rateCost"
+    (matcher.lookup (mkReq .delete ["todos", "1"])) (some (some 1))
+  let items ← IO.mkRef (#[] : Array Todo)
+  let app := mkTodoApp items
   let tc ← testClient app
   match ← tc.send (mkReq .get ["openapi.json"]) with
   | .ok r =>
@@ -787,19 +804,23 @@ private def verifyTodoArchetype : IO Unit := do
   match ← tc.send ⟨.post, ["todos"], [], [], .raw "application/json" over, none⟩ with
   | .ok r => checkEq "Todo maxBodySize 413" r.status.toCode 413
   | .error e => throw (IO.userError s!"Todo 413 error: {e}")
-  let cli := tc.client TodoRoutes.routes
+  let cli ← TodoApi.testClient app
   match ← cli.health with
-  | .ok h => checkEq "Todo health" h.text "ok"
-  | .error e => throw (IO.userError s!"Todo health error: {repr e}")
-  match ← cli.create "buy milk" with
-  | .ok t => checkEq "Todo create" t "buy milk"
-  | .error e => throw (IO.userError s!"Todo create error: {repr e}")
+  | .ok h => checkEq "Todo health" h.text "ok" | .error e => throw (IO.userError (reprStr e))
+  let some title := NonEmptyString.ofString? "buy milk"
+    | throw (IO.userError "non-empty literal failed")
+  match ← cli.create title with
+  | .ok t => checkEq "Todo create" t.title.val "buy milk"
+  | .error e => throw (IO.userError (reprStr e))
+  match ← cli.list with
+  | .ok ts => checkEq "Todo list size" ts.size 1 | .error e => throw (IO.userError (reprStr e))
   match ← cli.get 1 with
-  | .ok ⟨t, _⟩ => checkEq "Todo get refined" t "buy milk"
-  | .error e => throw (IO.userError s!"Todo get error: {repr e}")
-  match ← cli.remove 1 with
-  | .ok () => checkEq "Todo removed" (← items.get) []
-  | .error e => throw (IO.userError s!"Todo remove error: {repr e}")
+  | .ok (.ok ⟨t, _⟩) => checkEq "Todo get refined" t.title.val "buy milk"
+  | .ok (.error e) => throw (IO.userError s!"Todo get domain error: {repr e}")
+  | .error e => throw (IO.userError s!"Todo get client error: {repr e}")
+  match ← cli.delete 1 with
+  | .ok (.ok ()) => checkEq "Todo deleted" (← items.get) #[]
+  | other => throw (IO.userError s!"Todo delete error: {repr other}")
 
 private def loopbackSpec : Spec :=
   describe "Loopback HTTP/1.1 and Pool" do

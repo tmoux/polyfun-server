@@ -144,34 +144,49 @@ private def policySpec : Spec :=
         cfg.retryAfterHeader 0 == "1" && cfg.retryAfterHeader 5 == "5" &&
         cfg.message == "throttled" && pol.window.limit == 10 && pol.window.windowEnd 0 == 60000)
 
+open PolyFunServer.Schema PolyFunServer.Http
 open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
 
-private def rateTestApi : ApiSpec PUnit PUnit :=
-  .alt (.ep (("health" :> Get PlainText).withMeta fun m ↦ { m with rateCost? := some none }))
-    (.alt (.ep (("login" :> Post PlainText).withMeta fun m ↦ { m with tags := ["auth"] }))
-      (.ep (("heavy" :> Post PlainText).withMeta fun m ↦ { m with rateCost? := some (some 3) })))
+private structure Todo where
+  id : Nat
+  title : NonEmptyString
+  deriving DecidableEq, Repr, Wire
+
+private inductive TodoErr where
+  | notFound
+  deriving DecidableEq, Repr, Wire, HttpError
+
+private routes TodoApi where
+  health : GET "health" => PlainText | noRateLimit
+  list   : GET "todos" => Array Todo
+  create : POST "todos" [Body NonEmptyString] => Created Todo | tag "write"
+  delete : DELETE "todos" / :id : Nat => Except TodoErr NoContent | rateCost 3
+
+private def mkTodoBase : HttpApp :=
+  let item : Todo := ⟨1, ⟨"buy milk", by decide⟩⟩
+  HttpApp.ofRoutes TodoApi
+    { health := pure "ok", list := pure #[item]
+      create := fun t ↦ pure ⟨1, t⟩, delete := fun _ ↦ pure (.ok ()) }
 
 private def withRateLimitSpec : Spec :=
   describe "HttpApp.withRateLimit (HasRateMatcher)" do
-    it "honors inline noRateLimit, tag costs, and explicit rateCost" do
-      let app :=
-        (PolyFunServer.Http.HttpApp.ofApi rateTestApi
-          ⟨pure "ok", ⟨pure "auth-ok", pure "heavy-ok"⟩⟩)
-          |>.withRateLimit rateTestApi { rateLimitPerWindow := 4, rateLimitWindowMs := 10000 }
-            (tagCosts := [("auth", some 2)]) (clock := pure 100)
-      let tc ← PolyFunServer.Http.testClient app
-      let mk (m : Std.Http.Method) (p : List String) : HttpRequest HttpBody :=
-        ⟨m, p, [], [], .empty, some "127.0.0.1:9000"⟩
-      let sendCode (m : Std.Http.Method) (p : List String) : IO UInt16 := do
-        match ← tc.send (mk m p) with
-        | .ok r => pure r.status.toCode
-        | .error e => throw (IO.userError s!"send failed: {e}")
-      for _ in [0:6] do
-        shouldBe (← sendCode .get ["health"]) 200
-      shouldBe (← sendCode .post ["login"]) 200 -- used 2 / 4
-      shouldBe (← sendCode .post ["heavy"]) 429 -- 2 + 3 > 4
-      shouldBe (← sendCode .post ["login"]) 200 -- used 4 / 4
-      shouldBe (← sendCode .post ["login"]) 429 -- 4 + 2 > 4
+    it "honors inline noRateLimit, tag costs, rateCost, and withRateLimitFor on TodoApi" do
+      let cfg : RateLimitConfig := { rateLimitPerWindow := 4, rateLimitWindowMs := 10000 }
+      let app := mkTodoBase.withRateLimit cfg (tagCosts := [("write", some 2)]) (clock := pure 100)
+      let cli ← TodoApi.testClient app
+      match NonEmptyString.ofString? "buy milk" with
+      | none => fail "non-empty literal failed"
+      | some title =>
+        for _ in [0:6] do
+          expect ((← cli.health) matches .ok ⟨"ok"⟩)
+        expect ((← cli.create title) matches .ok _)   -- used 2 / 4
+        expect ((← cli.delete 1) matches .error (.rateLimited _)) -- 2 + 3 > 4
+        expect ((← cli.create title) matches .ok _)   -- used 4 / 4
+        expect ((← cli.create title) matches .error (.rateLimited _)) -- 4 + 2 > 4
+        let appFor := mkTodoBase.withRateLimitFor TodoApi.verified
+          { rateLimitPerWindow := 2, rateLimitWindowMs := 10000 } (clock := pure 100)
+        let cliFor ← TodoApi.testClient appFor
+        expect ((← cliFor.delete 1) matches .error (.rateLimited _))
 
 /-- `LSpec` suite for `PolyFunServer.Throttle.Http`. -/
 def spec : Spec :=

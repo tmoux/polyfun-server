@@ -282,6 +282,16 @@ class TokenTextCodec.Lawful {Tok : Type} (codec : TokenTextCodec Tok) : Prop whe
 
 attribute [simp] TokenTextCodec.Lawful.ofText_toText
 
+/-- Bounded lawfulness: `ofText` inverts `toText` on tokens satisfying `Valid`. -/
+class TokenTextCodec.BoundedLawful {Tok : Type} (codec : TokenTextCodec Tok)
+    (Valid : Tok → Prop) : Prop where
+  /-- Parsing a serialized valid token recovers it. -/
+  ofText_toText : ∀ t, Valid t → codec.ofText (codec.toText t) = .ok t
+
+instance {Tok : Type} (codec : TokenTextCodec Tok) [codec.Lawful] :
+    codec.BoundedLawful (fun _ ↦ True) where
+  ofText_toText t _ := TokenTextCodec.Lawful.ofText_toText t
+
 /-- Canonical text codec for `SealedToken`. -/
 def TokenTextCodec.sealedToken : TokenTextCodec SealedToken where
   toText := SealedToken.toText

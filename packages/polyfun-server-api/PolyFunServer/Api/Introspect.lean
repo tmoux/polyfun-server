@@ -270,7 +270,7 @@ for tagged unions (`tagStyle`) and optional values (`optionStyle`). Assumes `Rec
 def RecSchema.toJsonSchema (r : RecSchema) (opts : JsonEncodingOptions := {}) : Json :=
   match r with
   | .any => Json.bool true
-  | .scalar s => Scalar.toJsonSchema s
+  | .scalar s c => Scalar.toJsonSchema s c
   | .option inner =>
     let innerJs := RecSchema.toJsonSchema inner opts
     let wraps := match opts.optionStyle with

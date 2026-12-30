@@ -1,5 +1,7 @@
 module
 
+public import PolyFunServer.Schema
+public import PolyFunServer.Api
 public import PolyFunServer.Http.Config
 public import PolyFunServer.Http.Clock
 public import PolyFunServer.Http.Codec

@@ -361,6 +361,10 @@ private def maxTokenBytesSpec : Spec :=
         .ok ⟨_, some _⟩)
       expect (decodeBearerResponse cfgNone TokenTextCodec.sealedToken resp matches
         .ok ⟨_, some _⟩)
+      let hugeKid := String.ofList (List.replicate 300 'k')
+      let hugeReq : HttpRequest HttpBody :=
+        ⟨.get, [], [], [(bearerCfg.authHeader, s!"Bearer {hugeKid}.AA.AA")], .empty, none⟩
+      expect (parseBearerRequest cfgNone TokenTextCodec.keyedToken hugeReq matches .error _)
 
 private def recoverySpec : Spec :=
   describe "Token recovery and refinement" do
@@ -486,7 +490,7 @@ service CustomThreeStateService (CustomPhase, .start) where
 private def verifyAtomicSessionStore : IO (Option String) := do
   let tag := PolyFunServer.Schema.base64UrlEncode (← IO.getRandomBytes 8)
   let path : System.FilePath := s!"/tmp/polyfun-auth-tok-{tag}"
-  let store := SessionStore.atomicFile path TokenTextCodec.keyedTokenBounded
+  let store := SessionStore.atomicFile path TokenTextCodec.keyedToken
   try
     if (← store.load).isSome then return some "expected none for missing token file"
     store.clear -- idempotent on missing file
@@ -522,7 +526,7 @@ private def storedSessionSpec : Spec :=
       let app := PolyFunServer.Http.HttpApp.ofService CustomThreeStateService srv
         (SessionAuth.hmacKeyRing (AuthConfig.constTtl 60) kr ts (pure 10) bearerCfg)
       let store ← SessionStore.memory (Tok := KeyedToken)
-      let client ← CustomThreeStateService.testSessionClient TokenTextCodec.keyedTokenBounded
+      let client ← CustomThreeStateService.testSessionClient TokenTextCodec.keyedToken
         store app bearerCfg
       shouldBe (← pruned.get) 1
       match ← client.begin "alice" with
@@ -545,7 +549,7 @@ private def storedSessionSpec : Spec :=
         let resp ← rawApp req
         pure (if req.path == ["finish"] then { resp with body := .raw "text/plain" "bad".toUTF8 }
               else resp)⟩
-      let corruptCli := CustomThreeStateService.sessionClient TokenTextCodec.keyedTokenBounded
+      let corruptCli := CustomThreeStateService.sessionClient TokenTextCodec.keyedToken
         store (PolyFunServer.Http.HttpClient.ofHandler corruptHandler) bearerCfg
       let tokBeforeFinish ← store.load
       match ← corruptCli.finish with

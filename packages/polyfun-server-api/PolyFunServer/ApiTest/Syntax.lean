@@ -326,7 +326,8 @@ def badSlotApi : ApiSpec :=
 
 /--
 error: api_wf failed:
-  - GET /: conflicting request slots PolyFunServer.Api.ReqSlot.header "x-a" and PolyFunServer.Api.ReqSlot.header "x-a"
+  - GET /: conflicting request slots
+    PolyFunServer.Api.ReqSlot.header "x-a" and PolyFunServer.Api.ReqSlot.header "x-a"
 -/
 #guard_msgs in
 example : badSlotApi.WellFormedAt PUnit.unit = true := by
@@ -350,7 +351,8 @@ def unsafeBorrowApi : ApiSpec SvcState :=
 
 /--
 error: api_borrow_safe failed:
-  - GET /oops: `.borrow` endpoint inside unlawful `ApiSpec.focus` (use `focusBorrow` / `focusOptic` or make it `.consume` / `.spawn`)
+  - GET /oops: `.borrow` endpoint inside unlawful `ApiSpec.focus`
+    (use `focusBorrow` / `focusOptic` or make it `.consume` / `.spawn`)
 -/
 #guard_msgs in
 example : unsafeBorrowApi.borrowSafe = true := by
@@ -358,7 +360,8 @@ example : unsafeBorrowApi.borrowSafe = true := by
   api_borrow_safe
 
 /--
-error: deriving ApiGroup: field 'bad' of type 'True' does not live in `Type 1` (expected `Endpoint`, `ApiSpec`, or `ApiGroup`)
+error: deriving ApiGroup: field 'bad' of type 'True' does not live in `Type 1`
+  (expected `Endpoint`, `ApiSpec`, or `ApiGroup`)
 -/
 #guard_msgs in
 structure BadPropGroup : Type 1 where
@@ -502,6 +505,94 @@ error: invalid path literal "a//b": empty path segment
 routes BadEmptySegRoutes where
   bad : GET "a//b" => String
 
+private inductive CohesiveErr where
+  | notFound
+  | invalidCredentials
+  | versionConflict
+  | invalidInput (msg : String)
+  deriving DecidableEq, Repr, Wire, HttpError
+
+private routes SubItemsRoutes (String) where
+  list : GET => String
+
+private service CohesiveSvc (SvcState, .anon) where
+  /-- Service health check. -/
+  public health : GET "health" => PlainText | noRateLimit
+  group auth at "auth" where
+    login : POST "login" => Except CohesiveErr PlainText
+      | when .anon
+      | consumeOnOk fun r ↦ .active r.text
+    logout : POST "logout" => NoContent
+      | when .active _ | .locked _
+      | consume .closed
+  mount items at "items" | when .active u => u => SubItemsRoutes
+  ping : GET "ping" => PlainText
+    | when .active _ | .locked _
+  touch : POST "touch" / :id : Nat => PlainText
+    | when .active _
+    | consumeWithParams fun id r ↦ .locked s!"{id}:{r.text}"
+
+/--
+error: could not synthesize default value for parameter 'hwf' using tactics
+---
+error: api_wf failed:
+  - route collision: GET /items overlaps with GET /items
+-/
+#guard_msgs in
+routes CollidingStatelessRoutes where
+  a : GET "items" => String
+  b : GET "items" => Nat
+
+private def policyMatcherSpec : Spec :=
+  it "matches policies with PolicyMatcher and orElse" do
+    shouldBe (combinedMatcher.lookup
+      (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
+    shouldBe (combinedMatcher.lookup
+      (⟨.post, ["echo"], [], [], "hi", none⟩ : HttpRequest String)) (some 5)
+    shouldBe (combinedMatcher.lookup
+      (⟨.post, ["auth", "login"], [], [], (), none⟩ : HttpRequest Unit)) (some 10)
+    shouldBe (combinedMatcher.lookup
+      (⟨.delete, ["v1", "items", "42"], [], [], (), none⟩ : HttpRequest Unit)) (some 4)
+    shouldBe (combinedMatcher.lookup
+      (⟨.get, ["unknown"], [], [], (), none⟩ : HttpRequest Unit)) none
+    shouldBe (pubMatcher.lookup
+      (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
+    shouldBe (primaryMatcher.orElse fallbackMatcher
+      (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 100)
+    shouldBe ((PolicyMatcher.ofEntries
+      [((.get, [.capture "id"]), 100), ((.get, [.lit "fixed"]), 1)]).lookup
+      (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 1)
+    let mm := AppService.metaRateMatcher (tagCosts := [("auth", some 7), ("meta", some 2)])
+    shouldBe (mm.lookup (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some none)
+    shouldBe (mm.lookup (⟨.get, [], [], [], (), none⟩ : HttpRequest Unit)) (some (some 2))
+    shouldBe (mm.lookup (⟨.get, ["auth", "public-keys"], [], [], (), none⟩ : HttpRequest Unit))
+      (some (some 7))
+    shouldBe (mm.lookup (⟨.post, ["echo"], [], [], (), none⟩ : HttpRequest Unit)) (some (some 5))
+    shouldBe InlineDualService.describe.length 2
+    shouldBe InlinePubService.describe.length 2
+    shouldBe InlineSessService.describe.length 1
+    shouldBe NestedDslRoutes.verified.describe.length 7
+    shouldBe (inlineDualPol.status, inlineDualPol.whoami) (0, 3)
+    let idm := InlineDualService.policyMatcher inlineDualPol
+    shouldBe (idm.lookup (⟨.get, ["status"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
+    shouldBe (idm.lookup (⟨.get, ["me"], [], [], (), none⟩ : HttpRequest Unit)) (some 3)
+
+private def cohesiveDslSpec : Spec :=
+  it "supports deriving HttpError, PUnit-elided when, and cohesive services" do
+    shouldBe (ErrorStatus.toStatus CohesiveErr.notFound) .notFound
+    shouldBe (ErrorStatus.toStatus CohesiveErr.invalidCredentials) .unauthorized
+    shouldBe (ErrorStatus.toStatus CohesiveErr.versionConflict) .conflict
+    shouldBe (ErrorStatus.toStatus (CohesiveErr.invalidInput "x")) .badRequest
+    shouldBe CohesiveSvc.describe.length 6
+    let _ : CohesiveSvc.Server Id :=
+      { health := ⟨"ok"⟩
+        auth := { login := .ok ⟨"alice"⟩, logout := () }
+        items := { list := fun u ↦ u }
+        ping := ⟨"pong"⟩
+        touch := fun _ ↦ ⟨"touched"⟩ }
+    expect ((RouteTrie.compile CohesiveSvc.sessionApi).matchRequestAt (.active "alice")
+      ⟨.get, ["ping"], [], [], .empty, none⟩ |>.toExcept.isOk)
+
 /-- `LSpec` suite for `routes`/`service` DSL, `PolicyMatcher`, and guards. -/
 def spec : Spec :=
   describe "Syntax" do
@@ -523,38 +614,8 @@ def spec : Spec :=
       shouldBe (HasApiSpec.toApiSpec ({} : ParamNamedV String)).describe.length 1
       expect OpticWrap.api.borrowSafe
       shouldBe PolyFunServerApiRootTest.api.describe.length 1
-    it "matches policies with PolicyMatcher and orElse" do
-      shouldBe (combinedMatcher.lookup
-        (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
-      shouldBe (combinedMatcher.lookup
-        (⟨.post, ["echo"], [], [], "hi", none⟩ : HttpRequest String)) (some 5)
-      shouldBe (combinedMatcher.lookup
-        (⟨.post, ["auth", "login"], [], [], (), none⟩ : HttpRequest Unit)) (some 10)
-      shouldBe (combinedMatcher.lookup
-        (⟨.delete, ["v1", "items", "42"], [], [], (), none⟩ : HttpRequest Unit)) (some 4)
-      shouldBe (combinedMatcher.lookup
-        (⟨.get, ["unknown"], [], [], (), none⟩ : HttpRequest Unit)) none
-      shouldBe (pubMatcher.lookup
-        (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
-      shouldBe (primaryMatcher.orElse fallbackMatcher
-        (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 100)
-      shouldBe ((PolicyMatcher.ofEntries
-        [((.get, [.capture "id"]), 100), ((.get, [.lit "fixed"]), 1)]).lookup
-        (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 1)
-      let mm := AppService.metaRateMatcher (tagCosts := [("auth", some 7), ("meta", some 2)])
-      shouldBe (mm.lookup (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some none)
-      shouldBe (mm.lookup (⟨.get, [], [], [], (), none⟩ : HttpRequest Unit)) (some (some 2))
-      shouldBe (mm.lookup (⟨.get, ["auth", "public-keys"], [], [], (), none⟩ : HttpRequest Unit))
-        (some (some 7))
-      shouldBe (mm.lookup (⟨.post, ["echo"], [], [], (), none⟩ : HttpRequest Unit)) (some (some 5))
-      shouldBe InlineDualService.describe.length 2
-      shouldBe InlinePubService.describe.length 2
-      shouldBe InlineSessService.describe.length 1
-      shouldBe NestedDslRoutes.verified.describe.length 7
-      shouldBe (inlineDualPol.status, inlineDualPol.whoami) (0, 3)
-      let idm := InlineDualService.policyMatcher inlineDualPol
-      shouldBe (idm.lookup (⟨.get, ["status"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
-      shouldBe (idm.lookup (⟨.get, ["me"], [], [], (), none⟩ : HttpRequest Unit)) (some 3)
+    policyMatcherSpec
+    cohesiveDslSpec
 
 /--
 error: `session` clause requires a stateful `service Name (S, init)` header

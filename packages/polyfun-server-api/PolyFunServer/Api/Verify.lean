@@ -57,6 +57,60 @@ instance instLawfulVerifiedApi {S_in S_out : Type} (v : VerifiedApi S_in S_out) 
     v.api.Lawful :=
   v.lawful
 
+/-- A route-group value bundled with kernel-checked lawfulness, state-local well-formedness, and
+borrow-safety proofs. -/
+structure VerifiedApiGroup (G : Type 1) (S_in : Type := PUnit) (S_out : Type := S_in)
+    [HasApiSpec G S_in S_out] : Type 1 where
+  /-- Underlying route-group value. -/
+  routes : G
+  /-- All request-part and response codecs are lawful. -/
+  lawful : (HasApiSpec.toApiSpec routes).Lawful := by api_lawful
+  /-- Routes are well-formed and pairwise disjoint in every input state. -/
+  wf : ∀ s : S_in, (HasApiSpec.toApiSpec routes).WellFormedAt s = true := by api_wf
+  /-- Every `.borrow` endpoint leaves outer state unchanged. -/
+  borrowSafe : (HasApiSpec.toApiSpec routes).borrowSafe = true := by api_borrow_safe
+
+namespace VerifiedApiGroup
+
+/-- Construct a `VerifiedApiGroup` from a named `ApiGroup` value. -/
+def ofGroup {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] (g : G)
+    (hl : (HasApiSpec.toApiSpec g).Lawful := by api_lawful)
+    (hwf : ∀ s : S_in, (HasApiSpec.toApiSpec g).WellFormedAt s = true := by api_wf)
+    (hb : (HasApiSpec.toApiSpec g).borrowSafe = true := by api_borrow_safe) :
+    VerifiedApiGroup G S_in S_out :=
+  { routes := g, lawful := hl, wf := hwf, borrowSafe := hb }
+
+/-- Compiled `ApiSpec` for a `VerifiedApiGroup`. -/
+@[reducible] def api {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out]
+    (v : VerifiedApiGroup G S_in S_out) : ApiSpec S_in S_out :=
+  HasApiSpec.toApiSpec v.routes
+
+/-- Forget the route-group index, yielding a plain `VerifiedApi`. -/
+def toVerifiedApi {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out]
+    (v : VerifiedApiGroup G S_in S_out) : VerifiedApi S_in S_out :=
+  { api := HasApiSpec.toApiSpec v.routes, lawful := v.lawful
+    wf := v.wf, borrowSafe := v.borrowSafe }
+
+instance {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] :
+    CoeOut (VerifiedApiGroup G S_in S_out) (VerifiedApi S_in S_out) :=
+  ⟨toVerifiedApi⟩
+
+/-- Emit static route metadata for every endpoint in a `VerifiedApiGroup`. -/
+def describe {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out]
+    (v : VerifiedApiGroup G S_in S_out) : List EndpointDoc :=
+  v.api.describe
+
+end VerifiedApiGroup
+
+/-- Associates a route-group type `G` with its canonical instance and kernel-verified
+`VerifiedApiGroup`. -/
+class VerifiedRoutes (G : Type 1) (S_in : outParam Type) (S_out : outParam Type)
+    [HasApiSpec G S_in S_out] : Type 1 where
+  /-- Canonical route-group instance for `G`. -/
+  routes : G
+  /-- Kernel-verified bundle for `routes`. -/
+  verified : VerifiedApiGroup G S_in S_out
+
 namespace VerifiedApi
 
 /-- Construct a `VerifiedApi` from a named `ApiGroup`. -/
@@ -568,7 +622,8 @@ private def diagnosePairs {α : Type} (f : α → α → Option String) : List �
 /-- Diagnose conflicting `ReqSlot` entries within one route without partial indexing. -/
 private def diagnoseSlots (label : String) : List ReqSlot → List String :=
   diagnosePairs fun a b ↦
-    if !a.disjoint b then some s!"{label}: conflicting request slots {repr a} and {repr b}"
+    if !a.disjoint b then
+      some s!"{label}: conflicting request slots\n    {repr a} and {repr b}"
     else none
 
 /-- Diagnose pairwise route collisions within a single route list without partial indexing. -/
@@ -600,7 +655,7 @@ private def diagnoseDisjoint (rs1 rs2 : List ExtractedRoute) : List String :=
 private def diagnoseBorrowSafe (routes : List ExtractedRoute) : List String :=
   routes.filterMap fun r ↦
     if r.isBorrow && r.inUnlawfulFocus then
-      some s!"{routeLabel r}: `.borrow` endpoint inside unlawful `ApiSpec.focus` \
+      some s!"{routeLabel r}: `.borrow` endpoint inside unlawful `ApiSpec.focus`\n    \
         (use `focusBorrow` / `focusOptic` or make it `.consume` / `.spawn`)"
     else none
 

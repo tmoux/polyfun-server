@@ -194,6 +194,10 @@ instance : HasRateMatcher.{0} (PolicyMatcher (Option Nat)) where
 instance {S_in S_out : Type} : HasRateMatcher.{1} (VerifiedApi S_in S_out) where
   toRateMatcher v tags dflt := v.api.metaRateMatcher tags dflt
 
+instance {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] :
+    HasRateMatcher.{1} (VerifiedApiGroup G S_in S_out) where
+  toRateMatcher v tags dflt := v.api.metaRateMatcher tags dflt
+
 instance {S : Type} : HasRateMatcher.{1} (VerifiedService S) where
   toRateMatcher svc tags dflt := svc.metaRateMatcher tags dflt
 
@@ -206,15 +210,34 @@ instance (priority := low) {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S
     HasRateMatcher.{1} G where
   toRateMatcher g tags dflt := (HasApiSpec.toApiSpec g).metaRateMatcher tags dflt
 
-/-- Attach zero-table per-IP fixed-window rate limiting driven by inline route metadata (`| tag`,
-`| rateCost`, `| noRateLimit`). -/
-def _root_.PolyFunServer.Http.HttpApp.withRateLimit.{u} {α : Type u} [HasRateMatcher α]
+/-- Attach zero-table per-IP fixed-window rate limiting driven by inline route metadata on an
+explicit `spec` (`| tag`, `| rateCost`, `| noRateLimit`). -/
+def _root_.PolyFunServer.Http.HttpApp.withRateLimitFor.{u} {α : Type u} [HasRateMatcher α]
     (app : PolyFunServer.Http.HttpApp) (spec : α) (cfg : RateLimitConfig := {})
     (tagCosts : List (String × Option Nat) := []) (defaultCost : Option Nat := some 1)
     (unmatchedCost : Nat := 1) (clock : IO Nat := PolyFunServer.Http.monotonicMillisClock) :
     PolyFunServer.Http.HttpApp :=
   app.withThrottle (cfg.toPolicy (HasRateMatcher.toRateMatcher spec tagCosts defaultCost)
     unmatchedCost) clock
+
+/-- Attach zero-table per-IP fixed-window rate limiting using the route metadata captured on `app`
+by `HttpApp.ofApi`, `HttpApp.ofGroup`, `HttpApp.ofRoutes`, or `HttpApp.ofService`. Unmatched routes
+(such as static JSON routes added via `withStaticJsonRoute` / `withOpenApi`) are charged
+`unmatchedCost`. When `app.rateMatcher? = none` (e.g. `HttpApp.ofHandler`), `tagCosts` are unused
+and `defaultCost` (`some c` → cost `c`, `none` → exempt) applies uniformly; use `withRateLimitFor`
+when route/tag matching is needed on a raw handler app. -/
+def _root_.PolyFunServer.Http.HttpApp.withRateLimit
+    (app : PolyFunServer.Http.HttpApp) (cfg : RateLimitConfig := {})
+    (tagCosts : List (String × Option Nat) := []) (defaultCost : Option Nat := some 1)
+    (unmatchedCost : Nat := 1) (clock : IO Nat := PolyFunServer.Http.monotonicMillisClock) :
+    PolyFunServer.Http.HttpApp :=
+  let policy := match app.rateMatcher? with
+    | some mkM => cfg.toPolicy (mkM tagCosts defaultCost) unmatchedCost
+    | none =>
+      let (ex, cost) := match defaultCost with | some c => (false, c) | none => (true, 0)
+      ThrottlePolicy.perIp cfg.rateLimitPerWindow cfg.rateLimitWindowMs
+        (exempt := fun _ ↦ ex) (cost := fun _ ↦ cost) cfg.maxRateLimitKeys
+  app.withThrottle policy clock
 
 section Laws
 

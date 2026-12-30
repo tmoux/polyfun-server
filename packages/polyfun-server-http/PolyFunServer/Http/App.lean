@@ -1,5 +1,6 @@
 module
 
+public meta import Lean
 public import PolyFunServer.Api.Group
 public import PolyFunServer.Api.Verify
 public import PolyFunServer.Http.Server
@@ -41,6 +42,37 @@ structure ObservabilityConfig where
 structure HttpApp where
   /-- Deferred initializer constructing the middleware-wrapped wire handler. -/
   build : IO (Handler IO (HttpWire HttpBody))
+  /-- Optional route-metadata rate-limit matcher builder captured at construction time. -/
+  rateMatcher? : Option (List (String × Option Nat) → Option Nat → PolicyMatcher (Option Nat)) :=
+    none
+
+/-- Evidence that `x` is a kernel-verified stateless route-group type (`TodoApi`) or instance
+(`TodoApi.routes`). -/
+class HasStatelessRoutes.{u} {α : Type u} (x : α) where
+  /-- Underlying `ApiGroup` type. -/
+  Group : Type 1
+  /-- `ApiGroup` instance for `Group`. -/
+  apiGroup : ApiGroup.{0} Group PUnit PUnit
+  /-- Canonical route-group instance. -/
+  routes : Group
+  /-- Kernel-verified route proofs for `Group`. -/
+  verified : VerifiedRoutes Group PUnit PUnit
+
+@[reducible] instance instHasStatelessRoutesType {G : Type 1}
+    [inst : ApiGroup.{0} G PUnit PUnit] [vr : VerifiedRoutes G PUnit PUnit] :
+    HasStatelessRoutes.{2} G where
+  Group := G
+  apiGroup := inst
+  routes := vr.routes
+  verified := vr
+
+@[reducible] instance instHasStatelessRoutesVal {G : Type 1}
+    [inst : ApiGroup.{0} G PUnit PUnit] (g : G) [vr : VerifiedRoutes G PUnit PUnit] :
+    HasStatelessRoutes.{1} g where
+  Group := G
+  apiGroup := inst
+  routes := g
+  verified := vr
 
 namespace HttpApp
 
@@ -49,27 +81,35 @@ def ofHandler (handler : Handler IO (HttpWire HttpBody)) : HttpApp where
   build := pure handler
 
 /-- Build an `HttpApp` from a stateless `ApiSpec` and its `ServerT IO` handlers. -/
-def ofApi (api : ApiSpec PUnit PUnit) (srv : api.ServerT IO) : HttpApp :=
-  ofHandler ((httpServer api).apply srv.toPFunctorHandler)
+def ofApi (api : ApiSpec PUnit PUnit) (srv : api.ServerT IO) : HttpApp where
+  build := pure ((httpServer api).apply srv.toPFunctorHandler)
+  rateMatcher? := some (fun tags dflt ↦ api.metaRateMatcher tags dflt)
 
 /-- Build an `HttpApp` from a named stateless `ApiGroup` and its `ApiGroup.Server`. -/
 def ofGroup {G : Type 1} [ApiGroup.{0} G PUnit PUnit] {g : G}
-    (srv : ApiGroup.Server IO g) : HttpApp :=
-  ofHandler ((httpServer (HasApiSpec.toApiSpec g)).apply (ApiGroup.toPFunctorHandler srv))
+    (srv : ApiGroup.Server IO g) : HttpApp where
+  build := pure ((httpServer (HasApiSpec.toApiSpec g)).apply (ApiGroup.toPFunctorHandler srv))
+  rateMatcher? := some (fun tags dflt ↦ (HasApiSpec.toApiSpec g).metaRateMatcher tags dflt)
 
-/-- Build an `HttpApp` from an explicit stateless route group `g` and its `ApiGroup.Server`. -/
-def ofRoutes {G : Type 1} [ApiGroup.{0} G PUnit PUnit] (g : G)
-    (srv : ApiGroup.Server IO g) : HttpApp :=
-  ofGroup (g := g) srv
+/-- Underlying builder for `HttpApp.ofRoutes`. -/
+def ofRoutesAux.{u} {α : Type u} (r : α) [hr : HasStatelessRoutes r]
+    (srv : @ApiGroup.Server hr.Group PUnit PUnit hr.apiGroup IO hr.routes) : HttpApp :=
+  @ofGroup hr.Group hr.apiGroup hr.routes srv
+
+/-- Build an `HttpApp` from a kernel-verified stateless route-group type (`TodoApi`) or instance
+(`TodoApi.routes`) and its `ApiGroup.Server`. -/
+def ofRoutes.{u} {α : Type u} (r : α) [hr : HasStatelessRoutes r]
+    (srv : @ApiGroup.Server hr.Group PUnit PUnit hr.apiGroup IO hr.routes) : HttpApp :=
+  @ofRoutesAux α r hr srv
 
 /-- Wrap `app` with a pure `Middleware (HttpWire HttpBody) (HttpWire HttpBody)`. -/
-def use (mw : Middleware (HttpWire HttpBody) (HttpWire HttpBody)) (app : HttpApp) : HttpApp where
-  build := do return mw.apply (← app.build)
+def use (mw : Middleware (HttpWire HttpBody) (HttpWire HttpBody)) (app : HttpApp) : HttpApp :=
+  { app with build := do return mw.apply (← app.build) }
 
 /-- Wrap `app` with an `IO`-initialized handler transformer. -/
 def useIO (f : Handler IO (HttpWire HttpBody) → IO (Handler IO (HttpWire HttpBody)))
-    (app : HttpApp) : HttpApp where
-  build := do f (← app.build)
+    (app : HttpApp) : HttpApp :=
+  { app with build := do f (← app.build) }
 
 /-- Run a startup `IO` action immediately after `app.build` constructs the handler. -/
 def onStartup (app : HttpApp) (act : IO Unit) : HttpApp :=
@@ -133,14 +173,14 @@ def withObservability (app : HttpApp) (cfg : ObservabilityConfig) : HttpApp :=
   | none => app
 
 /-- Mount a static `GET` route returning a precomputed `Lean.Json` document (e.g. OpenAPI). -/
-def withStaticJsonRoute (app : HttpApp) (path : List String) (doc : Lean.Json) : HttpApp where
-  build := do
-    let inner ← app.build
-    return ⟨fun req ↦
-      if req.method == .get && req.path == path then
-        pure { status := .ok, headers := [], body := .json doc }
-      else
-        inner req⟩
+def withStaticJsonRoute (app : HttpApp) (path : List String) (doc : Lean.Json) : HttpApp :=
+  { app with build := do
+      let inner ← app.build
+      return ⟨fun req ↦
+        if req.method == .get && req.path == path then
+          pure { status := .ok, headers := [], body := .json doc }
+        else
+          inner req⟩ }
 
 /-- Build the handler and serve blocking over TCP until shutdown. -/
 def serve (app : HttpApp) (config : ServerConfig := {}) : IO Unit := do
@@ -311,4 +351,75 @@ def _root_.PolyFunServer.Api.VerifiedApi.testClient (v : VerifiedApi PUnit PUnit
     IO (v.api.ServerT (fun β ↦ IO (Except StatelessClientError β))) := do
   pure (v.client (← HttpClient.ofApp app) hff)
 
+/-- Derive a flat stateless named-record client over `http` for a `VerifiedApiGroup`. -/
+def _root_.PolyFunServer.Api.VerifiedApiGroup.client {G : Type 1}
+    [ApiGroup.{0} G PUnit PUnit] (v : VerifiedApiGroup G PUnit PUnit) (http : HttpClient)
+    (hff : (HasApiSpec.toApiSpec v.routes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) : StatelessClient v.routes :=
+  http.client v.routes hff
+
+/-- Derive a flat stateless loopback named-record client targeting `127.0.0.1:port`. -/
+def _root_.PolyFunServer.Api.VerifiedApiGroup.loopbackClient {G : Type 1}
+    [ApiGroup.{0} G PUnit PUnit] (v : VerifiedApiGroup G PUnit PUnit) (port : UInt16)
+    (hff : (HasApiSpec.toApiSpec v.routes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) : StatelessClient v.routes :=
+  v.client (HttpClient.loopback port) hff
+
+/-- Build `app` and return a zero-socket in-memory named-record client for `v`. -/
+def _root_.PolyFunServer.Api.VerifiedApiGroup.testClient {G : Type 1}
+    [ApiGroup.{0} G PUnit PUnit] (v : VerifiedApiGroup G PUnit PUnit) (app : HttpApp)
+    (hff : (HasApiSpec.toApiSpec v.routes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) : IO (StatelessClient v.routes) :=
+  v.client (hff := hff) <$> HttpClient.ofApp app
+
 end PolyFunServer.Http
+
+end
+
+public section
+
+namespace PolyFunServer.Http
+
+/-- Build an `HttpApp` from a kernel-verified stateless route-group type (`TodoApi`) or instance
+(`TodoApi.routes`) and its `ApiGroup.Server`, synthesizing `HasStatelessRoutes` before `{ ... }`. -/
+syntax (name := httpAppOfRoutesTerm) "HttpApp.ofRoutes" term:max term:max : term
+
+end PolyFunServer.Http
+
+end
+
+public meta section
+
+namespace PolyFunServer.Http
+
+open Lean Meta Elab Term
+
+/-- Elaborate `HttpApp.ofRoutes r srv` by synthesizing `HasStatelessRoutes r` first so `{ ... }`
+record literals for `srv` see the concrete `ApiGroup.Record` expected type. -/
+@[term_elab PolyFunServer.Http.httpAppOfRoutesTerm]
+def elabHttpAppOfRoutes : TermElab := fun stx expectedType? => do
+  match stx with
+  | `(HttpApp.ofRoutes $r:term $srv:term) =>
+    let lamStx ← `(fun s ↦ PolyFunServer.Http.HttpApp.ofRoutesAux $r s)
+    let fExpr ← instantiateMVars (← withSynthesize <| elabTerm lamStx none)
+    let domTy ← match fExpr with
+      | .lam _ d _ _ => pure d
+      | _ =>
+        match ← whnf (← inferType fExpr) with
+        | .forallE _ d _ _ => pure d
+        | t => throwErrorAt stx "HttpApp.ofRoutes: expected function type, got {t}"
+    let domTy ← Meta.transform domTy fun e ↦ do
+      if e.isAppOf ``HasStatelessRoutes.Group || e.isAppOf ``HasStatelessRoutes.apiGroup ||
+         e.isAppOf ``HasStatelessRoutes.routes then
+        return .visit (← whnf e)
+      return .continue
+    let srvExpr ← elabTermEnsuringType srv (some domTy)
+    let res := match fExpr with
+      | .lam _ _ body _ => body.instantiate1 srvExpr
+      | _ => mkApp fExpr srvExpr
+    ensureHasType expectedType? res
+  | _ => throwUnsupportedSyntax
+
+end PolyFunServer.Http
+
+end

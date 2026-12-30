@@ -570,4 +570,20 @@ def _root_.PolyFunServer.Api.VerifiedServiceGroup.testSessionClient
     IO (StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes) := do
   pure (svc.sessionClient tokCodec store (← HttpClient.ofApp app) bearer)
 
+/-- Flat or paired typed client type for a `VerifiedServiceGroup`. -/
+abbrev _root_.PolyFunServer.Api.VerifiedServiceGroup.Client
+    {S : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (_svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (Tok : Type) (m : Type → Type := IO) (err : Type := AuthClientError) : Type :=
+  ServiceClient m Tok err pubRoutes sessRoutes
+
+/-- Flat or paired `SessionStore`-backed client type for a `VerifiedServiceGroup`. -/
+abbrev _root_.PolyFunServer.Api.VerifiedServiceGroup.SessionClient
+    {S : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (_svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (Tok : Type) (m : Type → Type := IO) (err : Type := AuthClientError) : Type :=
+  StoredServiceClient m Tok err pubRoutes sessRoutes
+
 end PolyFunServer.Auth

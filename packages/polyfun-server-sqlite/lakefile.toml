@@ -1,10 +1,10 @@
 name = "polyfun-server-sqlite"
-defaultTargets = ["PolyFunServer.Sqlite"]
+defaultTargets = ["PolyFunServer.Sqlite", "PolyFunServer.Sqlite.Auth"]
 packagesDir = "../../.lake/packages"
 buildDir = "../../.lake/build"
 testDriver = "sqlite_test"
 lintDriver = "batteries/runLinter"
-lintDriverArgs = ["PolyFunServer.Sqlite"]
+lintDriverArgs = ["PolyFunServer.Sqlite", "PolyFunServer.Sqlite.Auth"]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -39,7 +39,12 @@ rev = "5a5b03a3918164b14ecb7c172c8109e4a73500ac"
 [[lean_lib]]
 name = "PolyFunServer.Sqlite"
 roots = ["PolyFunServer.Sqlite"]
-globs = ["PolyFunServer.Sqlite", "PolyFunServer.Sqlite.+"]
+globs = ["PolyFunServer.Sqlite", "PolyFunServer.Sqlite.Store"]
+
+[[lean_lib]]
+name = "PolyFunServer.Sqlite.Auth"
+roots = ["PolyFunServer.Sqlite.Auth"]
+globs = ["PolyFunServer.Sqlite.Auth"]
 
 [[lean_exe]]
 name = "sqlite_test"

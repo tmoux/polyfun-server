@@ -29,28 +29,6 @@ and `internalTagVariantOK tf` for `.internal`).
 
 namespace PolyFunServer.Schema
 
-/-- Optional JSON Schema validation keywords carried transparently by `Schema.named` and
-`HasAtom`. Ignored by wire codecs; emitted by JSON Schema / OpenAPI exporters. -/
-structure ScalarConstraints where
-  /-- Minimum string length in Unicode code points (`minLength`). -/
-  minLength? : Option Nat := none
-  /-- Maximum string length in Unicode code points (`maxLength`). -/
-  maxLength? : Option Nat := none
-  /-- Inclusive numeric minimum (`minimum`). -/
-  minimum? : Option Int := none
-  /-- Inclusive numeric maximum (`maximum`). -/
-  maximum? : Option Int := none
-  /-- Regular-expression pattern constraint (`pattern`). -/
-  pattern? : Option String := none
-  deriving Repr, DecidableEq
-
-instance : Inhabited ScalarConstraints := ⟨{}⟩
-
-/-- Returns `true` when no constraint keywords are set. -/
-def ScalarConstraints.isEmpty (c : ScalarConstraints) : Bool :=
-  c.minLength?.isNone && c.maxLength?.isNone && c.minimum?.isNone &&
-    c.maximum?.isNone && c.pattern?.isNone
-
 mutual
   /-- Closed `Type 0` universe describing structured wire payloads. -/
   inductive Schema : Type where

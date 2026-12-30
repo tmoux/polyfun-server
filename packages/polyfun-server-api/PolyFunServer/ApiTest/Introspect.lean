@@ -334,6 +334,10 @@ private def constraintsSpec : Spec :=
         (HasSchema.decodeJson (α := BoundedString 2 4) (.str "abc") |>.toOption.map (·.val)) ==
           some "abc" &&
         (HasSchema.decodeJson (α := NoNulString) (.str "a\x00b") matches .error _))
+      let recStr := RecSchema.toJsonSchema
+        (.scalar .string { minLength? := some 1, maxLength? := some 32 })
+      expect (recStr.getObjValAs? Nat "minLength" == .ok 1 &&
+        recStr.getObjValAs? Nat "maxLength" == .ok 32)
 
 private def recEncodingOptionsSpec : Spec :=
   describe "Nested constraints and RecSchema encoding options" do

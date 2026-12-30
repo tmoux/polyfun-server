@@ -181,7 +181,7 @@ def hmac {S Id Time : Type} [LE Time] [DecidableLE Time]
     (issue : Handler IO (IssueE S Time KeyedToken))
     (sealer : Sealer (TokenClaims S Id Time) KeyedToken Unit (SealError DecodeError))
     (bearer : BearerConfig := {})
-    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedTokenBounded)
+    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedToken)
     (onStartup : IO Unit := pure ()) :
     SessionAuth svc where
   bearer := bearer
@@ -202,7 +202,7 @@ def hmacKeyRing {S : Type} [HasSchema S] {svc : VerifiedService S}
     (authCfg : AuthConfig S Nat) (keyRing : KeyRing) (store : TokenStore IO Nat Nat)
     (clock : IO Nat := PolyFunServer.Http.systemSecondsClock)
     (bearer : BearerConfig := {})
-    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedTokenBounded) :
+    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedToken) :
     SessionAuth svc :=
   let sealer := Sealer.hmacKeyRing keyRing (ByteCodec.binary (TokenClaims S Nat Nat))
   SessionAuth.hmac authCfg clock store.nullifier (store.issueHandler sealer (fun _ ↦ pure ()))
@@ -224,5 +224,6 @@ def _root_.PolyFunServer.Http.HttpApp.ofService {S : Type} {G₁ G₂ : Type 1}
     let sess ← auth.buildSession (ApiGroup.toServer (svc.sessServer handlers))
     auth.onStartup
     pure (mountPublicAndSession svc.publicApi svc.sessionApi pub sess auth.bearer)
+  rateMatcher? := some (fun tags dflt ↦ svc.metaRateMatcher tags dflt)
 
 end PolyFunServer.Auth

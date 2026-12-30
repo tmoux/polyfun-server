@@ -32,6 +32,11 @@ in `some (...)` and automatically appending `| _ => none` when the arms are not 
 syntax (name := prismGuard) "prism%" withPosition((colGe "| " sepBy1(term, " | ") " => " term)+) :
   term
 
+/-- Apply a transition builder `fn` (`consume`, `consumeOnOkWith`, `spawn`, `spawnOnOkWith`)
+under a 0-capture `| when` guard, synthesizing `ep`'s response typeclass first so `cb` gets
+a concrete expected type whether written 1-arg (`fun r ↦ ...`), 0-arg (`.closed`), or 2-arg. -/
+syntax (name := unitTransTerm) "unitTrans%" ident term:max term:max term : term
+
 end PolyFunServer.Api
 
 end
@@ -72,7 +77,7 @@ private def elabWithFallbackM (primary : Term) (fallback : TermElabM Expr)
   let savedLog ← Core.getMessageLog
   Core.resetMessageLog
   try
-    let e ← withoutErrToSorry <| withSynthesize <| elabTerm primary expectedType?
+    let e ← withoutErrToSorry <| withSynthesize <| elabTermEnsuringType primary expectedType?
     let e ← instantiateMVars e
     let specLog ← Core.getMessageLog
     if !specLog.hasErrors && !e.hasSorry && !e.hasExprMVar then
@@ -152,6 +157,38 @@ def elabWhenAutoGuard : TermElab := fun stx expectedType? => do
   | `(whenAuto% $t:term) =>
     let (withoutCA, withCA) ← mkWhenGuardTerms #[t]
     elabWithFallbackM t (elabWithFallback withoutCA withCA expectedType?) expectedType?
+  | _ => throwUnsupportedSyntax
+
+/-- Term elaborator for `unitTrans% fn ep sOut cb`: synthesizes `ep`'s response typeclass first
+so `cb` receives a concrete expected type for 1-arg (`fun r ↦ ...`), 0-arg (`.closed`), or 2-arg. -/
+@[term_elab PolyFunServer.Api.unitTransTerm]
+def elabUnitTrans : TermElab := fun stx expectedType? => do
+  match stx with
+  | `(unitTrans% $fn:ident $ep:term $sOut:term $cb:term) =>
+    let lamStx ← `(fun cb ↦
+      $fn (S_in := PUnit) (S_out := PUnit) (S_out' := $sOut)
+        ($ep : PolyFunServer.Api.Endpoint PUnit PUnit) cb)
+    let fExpr ← instantiateMVars (← withoutErrToSorry <| withSynthesize <| elabTerm lamStx none)
+    let cbTy ← match fExpr with
+      | .lam _ d _ _ => pure d
+      | _ =>
+        match ← whnf (← inferType fExpr) with
+        | .forallE _ d _ _ => pure d
+        | t => throwErrorAt stx "unitTrans%: expected function type, got {t}"
+    let oneArg ← `(fun (_ : PUnit) ↦ $cb)
+    let zeroArg ← `(fun (_ : PUnit) _ ↦ $cb)
+    let zeroArg3 ← `(fun (_ : PUnit) _ _ ↦ $cb)
+    let cbExpr ←
+      if cb.raw.isOfKind ``Lean.Parser.Term.fun then
+        elabWithFallback cb oneArg (some cbTy)
+      else
+        elabWithFallbackM oneArg
+          (elabWithFallbackM zeroArg (elabWithFallback zeroArg3 cb (some cbTy)) (some cbTy))
+          (some cbTy)
+    let res := match fExpr with
+      | .lam _ _ body _ => body.instantiate1 cbExpr
+      | _ => mkApp fExpr cbExpr
+    ensureHasType expectedType? res
   | _ => throwUnsupportedSyntax
 
 /-- Term elaborator for `prism% | pat => rhs ...` prism state functions (`S → Option C`). -/
@@ -321,7 +358,7 @@ private def inferGroupStates (structName : Name) (fieldNames : Array Name) (ctor
       let fSort ← inferType fType
       if !(← isDefEq fSort (mkSort (Level.succ Level.one))) then
         throwError "deriving ApiGroup: field '{fieldNames[i]!}' of type '{fType}' does not live \
-          in `Type 1` (expected `Endpoint`, `ApiSpec`, or `ApiGroup`)"
+          in `Type 1`\n  (expected `Endpoint`, `ApiSpec`, or `ApiGroup`)"
       let cls := mkApp3 (Lean.mkConst ``PolyFunServer.Api.ApiGroup [Level.zero]) fType sIn sOut
       try
         let _ ← synthInstance cls
@@ -379,6 +416,50 @@ private def mkApiGroupCmds (indVal : InductiveVal) (levelNames : List Name) :
         targetTy, gId, fId, rId, xId, vId, pId
       }
 
+/-- Map an error constructor leaf name to a conventional 4xx/5xx `Std.Http.Status` name. -/
+private def inferErrorStatusCtor (raw : String) : Name :=
+  let s := raw.toLower
+  let has (sub : String) : Bool := (s.splitOn sub).length > 1
+  if s == "notfound" || has "notfound" then `notFound
+  else if has "unauthorized" || has "unauthenticated" || has "invalidcredentials" ||
+      has "invalidmfa" || has "expired" || has "revoked" then `unauthorized
+  else if has "forbidden" || has "denied" then `forbidden
+  else if has "exists" || has "conflict" then `conflict
+  else if has "toolarge" then `payloadTooLarge
+  else if has "toomanyrequests" || has "ratelimited" then `tooManyRequests
+  else if has "unprocessable" then `unprocessableContent
+  else if has "unavailable" then `serviceUnavailable
+  else if has "timeout" || has "timedout" then `gatewayTimeout
+  else if has "internal" || has "servererror" then `internalServerError
+  else `badRequest
+
+/-- Build `instance : ErrorStatus T` mapping constructor names to 4xx/5xx statuses. -/
+private def mkErrorStatusCmd (indVal : InductiveVal) : TermElabM Command := do
+  if indVal.numIndices != 0 || !indVal.levelParams.isEmpty then
+    throwError "deriving ErrorStatus: '{indVal.name}' must be non-indexed and monomorphic"
+  if indVal.ctors.isEmpty then
+    throwError "deriving ErrorStatus: '{indVal.name}' has no constructors"
+  let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+  for ctorName in indVal.ctors do
+    let ci ← getConstInfoCtor ctorName
+    let ctorId := mkIdent (Name.mkSimple (nameLeafStr ctorName ""))
+    let stId := mkIdent (inferErrorStatusCtor (nameLeafStr ctorName ""))
+    let wilds : Array Term := Array.replicate ci.numFields (← `(_))
+    let pat ← if wilds.isEmpty then `(.$ctorId) else `(.$ctorId $wilds*)
+    alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $pat => .$stId))
+  let vis? ← mkOptVis (isPrivateName indVal.name)
+  let tyId := mkCIdent indVal.name
+  `($[$vis?:visibility]? instance : PolyFunServer.Api.ErrorStatus $tyId where
+      toStatus := fun e ↦ match e with $alts:matchAlt*)
+
+/-- Deriving handler for `ErrorStatus` (and `HttpError` alias). -/
+def mkErrorStatusHandler (declNames : Array Name) : CommandElabM Bool := do
+  if declNames.size != 1 then return false
+  let some (.inductInfo indVal) := (← getEnv).find? declNames[0]! | return false
+  let cmd ← liftTermElabM (mkErrorStatusCmd indVal)
+  elabCommand cmd
+  return true
+
 /-- Deriving handler for `PolyFunServer.Api.ApiGroup`. -/
 def mkApiGroupHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size != 1 then return false
@@ -390,5 +471,7 @@ def mkApiGroupHandler (declNames : Array Name) : CommandElabM Bool := do
 
 initialize
   registerDerivingHandler ``PolyFunServer.Api.ApiGroup mkApiGroupHandler
+  registerDerivingHandler ``PolyFunServer.Api.ErrorStatus mkErrorStatusHandler
+  registerDerivingHandler ``PolyFunServer.Api.HttpError mkErrorStatusHandler
 
 end PolyFunServer.Api.Deriving

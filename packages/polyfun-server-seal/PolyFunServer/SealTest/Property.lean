@@ -30,13 +30,13 @@ private def checkTokenFuzz (s : String) : Bool :=
     | .error _ => true
     | .ok tok => (SealedToken.ofText tok.toText).toOption == some tok
   let keyedOk :=
-    match KeyedToken.ofTextBounded s with
+    match KeyedToken.ofText s with
     | .error _ => true
     | .ok tok =>
       !s.contains '=' &&
       s.utf8ByteSize ≤ KeyedToken.defaultMaxTokenBytes &&
       tok.kid.utf8ByteSize ≤ KeyedToken.defaultMaxKidBytes &&
-      (KeyedToken.ofTextBounded tok.toText).toOption == some tok
+      (KeyedToken.ofText tok.toText).toOption == some tok
   sealedOk && keyedOk
 
 private def tokenRoundTripSpec : Spec :=
@@ -47,17 +47,17 @@ private def tokenRoundTripSpec : Spec :=
           let tok : SealedToken := ⟨⟨p.toArray⟩, ⟨t.toArray⟩⟩
           (SealedToken.ofText tok.toText).toOption == some tok)
         (seed := 2001) (numInst := 200) (maxSize := 48)
-    it "round-trips arbitrary KeyedToken values through ofText and ofTextBounded" do
+    it "round-trips arbitrary KeyedToken values through ofTextUnbounded and bounded ofText" do
       checkPlausible
         (∀ (kid : String) (p t : List UInt8),
           let tok : KeyedToken := ⟨kid, ⟨p.toArray⟩, ⟨t.toArray⟩⟩
           let txt := tok.toText
-          let okUnbounded := (KeyedToken.ofText txt).toOption == some tok
+          let okUnbounded := (KeyedToken.ofTextUnbounded txt).toOption == some tok
           let okBounded :=
             if txt.utf8ByteSize ≤ KeyedToken.defaultMaxTokenBytes &&
                 kid.utf8ByteSize ≤ KeyedToken.defaultMaxKidBytes then
-              (KeyedToken.ofTextBounded txt).toOption == some tok
-            else (KeyedToken.ofTextBounded txt).toOption.isNone
+              (KeyedToken.ofText txt).toOption == some tok
+            else (KeyedToken.ofText txt).toOption.isNone
           okUnbounded && okBounded = true)
         (seed := 2002) (numInst := 200) (maxSize := 40)
     it "ensures accepted arbitrary token strings obey bounds and round-trip" do

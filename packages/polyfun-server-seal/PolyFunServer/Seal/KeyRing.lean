@@ -275,14 +275,15 @@ def ofTextWith (bounds? : Option (Nat × Nat)) (s : String) :
   pure ⟨kid, ← base64UrlDecode (String.ofList payloadEnc),
     ← base64UrlDecode (String.ofList tagEnc)⟩
 
-/-- Parse the compact dot-separated text form of a `KeyedToken`, rejecting extra `.` chars. -/
-def ofText (s : String) : Except DecodeError KeyedToken := ofTextWith none s
-
 /-- Parse a `KeyedToken` from untrusted text enforcing raw token length and `kid` bounds before
 decoding `kid` or verifying the MAC. -/
-def ofTextBounded (s : String) (maxKidBytes : Nat := defaultMaxKidBytes)
+def ofText (s : String) (maxKidBytes : Nat := defaultMaxKidBytes)
     (maxTokenBytes : Nat := defaultMaxTokenBytes) : Except DecodeError KeyedToken :=
   ofTextWith (some (maxKidBytes, maxTokenBytes)) s
+
+/-- Parse a `KeyedToken` without length limits (internal/testing only; never use on untrusted
+headers). -/
+def ofTextUnbounded (s : String) : Except DecodeError KeyedToken := ofTextWith none s
 
 private theorem length_base64UrlEncodeBytes_le :
     ∀ xs : List UInt8, (base64UrlEncodeBytes xs).length ≤ ((xs.length + 2) / 3) * 4
@@ -333,36 +334,44 @@ private theorem ofTextWith_toText (t : KeyedToken) (bounds? : Option (Nat × Nat
       hutf8, bind, Except.bind, pure, Except.pure]
     exact hkid
 
-/-- Kernel-verified round-trip soundness for `KeyedToken.ofText ∘ KeyedToken.toText`. -/
-@[simp] theorem ofText_toText (t : KeyedToken) : ofText t.toText = .ok t :=
+/-- Kernel-verified round-trip soundness for `KeyedToken.ofTextUnbounded`. -/
+@[simp] theorem ofTextUnbounded_toText (t : KeyedToken) : ofTextUnbounded t.toText = .ok t :=
   ofTextWith_toText t none (by simp)
 
-/-- Kernel-verified round-trip soundness for `KeyedToken.ofTextBounded` whenever the serialized
-token and UTF-8 `kid` satisfy the configured byte limits. -/
-theorem ofTextBounded_toText (t : KeyedToken) (maxKidBytes maxTokenBytes : Nat)
+/-- Kernel-verified round-trip soundness for `KeyedToken.ofText` whenever the serialized token and
+UTF-8 `kid` satisfy the configured byte limits. -/
+theorem ofText_toText (t : KeyedToken)
+    (maxKidBytes : Nat := defaultMaxKidBytes) (maxTokenBytes : Nat := defaultMaxTokenBytes)
     (htok : t.toText.utf8ByteSize ≤ maxTokenBytes)
     (hkid : t.kid.toUTF8.size ≤ maxKidBytes) :
-    ofTextBounded t.toText maxKidBytes maxTokenBytes = .ok t :=
+    ofText t.toText maxKidBytes maxTokenBytes = .ok t :=
   ofTextWith_toText t (some (maxKidBytes, maxTokenBytes)) fun _ _ h ↦ by
     cases h; exact ⟨htok, hkid⟩
 
 end KeyedToken
 
-/-- Canonical text codec for key-ID-tagged `KeyedToken`. -/
-def TokenTextCodec.keyedToken : TokenTextCodec KeyedToken where
-  toText := KeyedToken.toText
-  ofText s := (KeyedToken.ofText s).mapError reprStr
-
-instance : TokenTextCodec.keyedToken.Lawful where
-  ofText_toText t := by
-    simp [TokenTextCodec.keyedToken, KeyedToken.ofText_toText, Except.mapError]
-
-/-- Bounded text codec for untrusted `KeyedToken` headers enforcing raw token and `kid` limits
-before decoding `kid` or verifying the MAC. -/
-def TokenTextCodec.keyedTokenBounded (maxKidBytes : Nat := KeyedToken.defaultMaxKidBytes)
+/-- Bounded-by-default text codec for key-ID-tagged `KeyedToken`, enforcing raw token and `kid`
+limits before decoding `kid` or verifying the MAC. -/
+def TokenTextCodec.keyedToken (maxKidBytes : Nat := KeyedToken.defaultMaxKidBytes)
     (maxTokenBytes : Nat := KeyedToken.defaultMaxTokenBytes) : TokenTextCodec KeyedToken where
   toText := KeyedToken.toText
-  ofText s := (KeyedToken.ofTextBounded s maxKidBytes maxTokenBytes).mapError reprStr
+  ofText s := (KeyedToken.ofText s maxKidBytes maxTokenBytes).mapError reprStr
+
+instance (maxKidBytes maxTokenBytes : Nat) :
+    (TokenTextCodec.keyedToken maxKidBytes maxTokenBytes).BoundedLawful
+      (fun t ↦ t.toText.utf8ByteSize ≤ maxTokenBytes ∧ t.kid.toUTF8.size ≤ maxKidBytes) where
+  ofText_toText t h := by
+    simp [TokenTextCodec.keyedToken, KeyedToken.ofText_toText t maxKidBytes maxTokenBytes h.1 h.2,
+      Except.mapError]
+
+/-- Unbounded text codec for `KeyedToken` (internal/testing only; never use on untrusted input). -/
+def TokenTextCodec.keyedTokenUnbounded : TokenTextCodec KeyedToken where
+  toText := KeyedToken.toText
+  ofText s := (KeyedToken.ofTextUnbounded s).mapError reprStr
+
+instance : TokenTextCodec.keyedTokenUnbounded.Lawful where
+  ofText_toText t := by
+    simp [TokenTextCodec.keyedTokenUnbounded, KeyedToken.ofTextUnbounded_toText, Except.mapError]
 
 namespace Sealer
 

@@ -129,11 +129,12 @@ private def sealerSpec : Spec :=
       let hugeTok := String.ofList (List.replicate (KeyedToken.defaultMaxTokenBytes + 1) 'a')
       let okTok : KeyedToken := { kid := "k1", payload := utf8 "p", tag := utf8 "t" }
       expect (KeyedToken.ofText s!"{badOuter}.AA.AA").toOption.isNone
-      expect (KeyedToken.ofTextBounded s!"{badOuter}.AA.AA").toOption.isNone
-      expect (KeyedToken.ofTextBounded s!"{badInner}.AA.AA").toOption.isNone
-      expect (KeyedToken.ofTextBounded s!"{hugeKid}.AA.AA").toOption.isNone
-      expect (KeyedToken.ofTextBounded hugeTok).toOption.isNone
-      expect ((KeyedToken.ofTextBounded okTok.toText).toOption == some okTok)
+      expect (KeyedToken.ofText s!"{badInner}.AA.AA").toOption.isNone
+      expect (KeyedToken.ofText s!"{hugeKid}.AA.AA").toOption.isNone
+      expect (KeyedToken.ofText hugeTok).toOption.isNone
+      expect (TokenTextCodec.keyedToken.ofText s!"{hugeKid}.AA.AA").toOption.isNone
+      expect (TokenTextCodec.keyedToken.ofText hugeTok).toOption.isNone
+      expect ((KeyedToken.ofText okTok.toText).toOption == some okTok)
     it "supports KeyRing rotation, kid binding, and malformed rejection" do
       expect (binSealer1.verify t1 matches .ok (10, 20))
       expect (binSealer2.verify t1 matches .ok (10, 20))
@@ -202,8 +203,8 @@ example {k1 k2 : String} {p1 p2 : ByteArray}
     (h : KeyedToken.macInput k1 p1 = KeyedToken.macInput k2 p2) : k1 = k2 ∧ p1 = p2 :=
   KeyedToken.macInput_injective h
 
-example (t : KeyedToken) : KeyedToken.ofText t.toText = .ok t :=
-  KeyedToken.ofText_toText t
+example (t : KeyedToken) : KeyedToken.ofTextUnbounded t.toText = .ok t :=
+  KeyedToken.ofTextUnbounded_toText t
 
 example (c : Nat × Nat) :
     (Sealer.hmacKeyRing (kr1.rotate "k2" (utf8 "secret-key-two"))
