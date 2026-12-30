@@ -88,29 +88,33 @@ polyfun-server-core
     error codecs (`ErrorStatus`, `HttpResponseCodec`,
     `LawfulHttpResponseCodec`, `WithHeader`, `WithSetCookie`, `StatusTag`
     (`UnwrapStatus`/`UnwrapStatusFamily`), `Created`, `Accepted`, `NoContent`,
-    `WithStatus`, `PlainText` with `Coe String PlainText`, `HttpError`,
+    `WithStatus`, `PlainText` with `Coe String PlainText`, `HttpError` (with `deriving ErrorStatus` / `HttpError`),
     `RouteError.unauthorized` / `.forbidden`), modular first-class combinator DSL
     (`Wire`, `Error`, `Cookie`, `Form`, `Multipart`, `Response`, `Negotiation`,
     `Parts`, `Request`, `Endpoint`, `Spec`, `Syntax`, `Verify`), `ApiM`,
-    curried `refine`, `EndpointMeta`, inline `when`/`prism`/`rateCost`/
+    curried `refine`, `EndpointMeta`, inline `when`/`guard`/`rateCost`/
     `noRateLimit`/`tag`, `when%` / `prism%`, `:>` / `:<|>`, slash-delimited
     mount paths, unified `SlotKind`/`FromSlot`/`MultiSlot` request slots,
     `RespFamily` (`.const` / `.dep`) with `LawfulRespCodec`, `ApiSpec.focus` /
     `focusOptic` / `focusBorrow`, `borrowSafe` / `allBorrow` / `hasBorrow`,
-    `routes` / `service` emitting `VerifiedServiceGroup` (paired with
-    `ServiceHandlers` and `ServicePolicies`, exposing `.Server`, `.Policies`,
-    `.policyMatcher`, `.metaRateMatcher`, and `.allBorrow`), deterministic
-    `RouteTrie` (`httpServer`, `httpServerExcept`, `httpClient`,
+    `routes` / `service` emitting `VerifiedApiGroup` / `VerifiedRoutes` /
+    `VerifiedServiceGroup` (paired with `ServiceHandlers` and `ServicePolicies`,
+    exposing `.Server`, `.Policies`, `.policyMatcher`, `.metaRateMatcher`,
+    `.allBorrow`, and stateless `.client`/`.loopbackClient`/`.testClient`),
+    deterministic `RouteTrie` (`httpServer`, `httpServerExcept`, `httpClient`,
     `ApiSpec.WellFormedAt`, `ApiSpec.toProtocol`), `Lawful` typeclass with
     `api_lawful` tactic, opt-in static introspection
     (`PolyFunServer.Api.Introspect`: `formatRouteTable`, Draft 2020-12 JSON
     Schema, manifest, DOT/Mermaid export), and split soundness modules
     (`Soundness.Parts`, `Soundness.Route`, `Soundness.Middleware`).
 - `packages/polyfun-server-http` (`PolyFunServer.Http`, `PolyFunServer.Http.OpenApi`):
+  - Re-exports `PolyFunServer.Schema` and `PolyFunServer.Api`.
   - Real async HTTP/1.1 TCP server and client built on Lean 4.37's `Std.Http`
     (`startServer`, `serveBlocking`, `withServer`, `sendHttpRequest`,
     `tcpHttpClient`, `apiStatelessClient`, `HttpClient.client`, `HttpClient.ofApp`,
-    `HttpApp.ofRoutes`, `HttpClientError`, `VerifiedApi.{client,loopbackClient,testClient}`),
+    `HttpApp.ofRoutes`, `HasStatelessRoutes`, `HttpClientError`,
+    `VerifiedApi.{client,loopbackClient,testClient}`,
+    `VerifiedApiGroup.{client,loopbackClient,testClient}`),
     composable `HttpApp` (`withMaxBodySize`, `withSecurityHeaders`, `withCors`),
     `ServerConfig` and `ClientConfig` (`parseHostAddr`), thread-safe keep-alive
     `HttpPool` (`PoolConfig`, `maxInFlight`, `acquireTimeoutMs`, stale-socket
@@ -135,12 +139,13 @@ polyfun-server-core
     `ideal_run_safe`).
   - `PolyFunServer.Auth.Http` (split into `Codec`, `Bearer`, `Client`, `Mount`):
     bridges stateful `ApiSpec S S` onto `ProtocolCodec` (`ApiSpec.toProtocolCodec`,
-    `toProtocolCodec_lawful`), `TokenTextCodec.{sealedToken,keyedToken,keyedTokenBounded}`,
+    `toProtocolCodec_lawful`), bounded-by-default `TokenTextCodec.{sealedToken,keyedToken}`,
     RFC 9110 `Authorization: Bearer` server/client middleware
     (`bearerServerMiddleware`, `bearerClientMiddleware`,
     `bearerClient_apply_bearerServer_apply`), flat `RespFamily`- and
     `Transition`-driven `ServiceClient` / `StoredServiceClient` with
-    `AuthClientError`, `SessionStore` (`memory`, `0600` `atomicFile`),
+    `AuthClientError`, `VerifiedServiceGroup.Client` / `.SessionClient`,
+    `SessionStore` (`memory`, `0600` `atomicFile`),
     `HttpClient.toTypedWireHandler`, `Endpoint.callSession`,
     `VerifiedServiceGroup.{client,loopbackClient,withLoopbackClient,testClient}`
     and `{sessionClient,loopbackSessionClient,withLoopbackSessionClient,testSessionClient}`,
@@ -157,32 +162,38 @@ polyfun-server-core
     `runTrace_keyMonotone_admittedCost_le`, `runTrace_monotone_admittedCost_le`).
   - `PolyFunServer.Throttle.Http`: HTTP adapter (`HttpThrottleConfig`,
     `RateLimitConfig`, `HasRateMatcher`, `HttpApp.withRateLimit`,
+    `HttpApp.withRateLimitFor`,
     `ThrottlePolicy.ofMatcher`, `HttpApp.withThrottle`, `httpThrottle`,
     `httpThrottle_withinCharge`), RFC 9110 `Retry-After` helpers,
     `extractClientIp`, and bounded evicting `Std.Mutex`-backed
     `mkConcurrentFixedWindow` (`BoundedWindowState`, `stepBounded`,
     `stepBounded_size_le`, fail-closed `maxKeys` bound).
-- `packages/polyfun-server-sqlite` (`PolyFunServer.Sqlite`):
+- `packages/polyfun-server-sqlite` (`PolyFunServer.Sqlite`, `PolyFunServer.Sqlite.Auth`):
   - Persistent WAL-mode SQLite infrastructure (`leansqlite`) providing
     `SqliteStore`, `tokenStore`, `withDb`, `withTx`, exception-safe `withStmt`,
     owner-only `restrictOwnerOnly` (`0600`), input validators (`natToInt64?`,
     `hasNoNul`, `isValidIdentifier`), atomic monotonic `nextTokenId`,
     fail-closed `pruneExpiredNullifiers`, and `nullifierHandler` /
     `revocationCheckHandler` / `issueHandler`.
+  - Opt-in `PolyFunServer.Sqlite.Auth`: `SqliteStore.hmacAuth` turnkey HMAC
+    `KeyRing` session adapter (excluded from the base `PolyFunServer.Sqlite`
+    umbrella).
 - `examples/password-manager/` (`password-manager` — `PasswordManager`,
   `vault_server`, `vault_cli`, `password_manager_test`):
   - End-to-end persistent concurrent password manager built on
-    `PolyFunServer.Sqlite.SqliteStore`, `PolyFunServer.Crypto.Sodium` Argon2id
-    password hashing, RFC 6238 TOTP-SHA256 MFA with atomic replay protection,
-    `deriving Wire`, declarative `routes` / `service` DSL (`VaultService`) with
-    inline `| noRateLimit` / `| tag "auth"` metadata, ownership-refined dependent
-    response types (`OwnedEntry`, `OwnedEntries`, `OwnedExport`), unified
-    `VaultService.Server IO`, `ServiceRuntimeConfig` / `RateLimitConfig`,
-    `HttpApp.ofService` + `SessionAuth.hmacKeyRing` + `HttpApp.withRateLimit`,
-    key-rotating `KeyRing` + `KeyedToken` + `ByteCodec.binary` (`Sealer.Lawful`),
-    `SessionStore.atomicFile` + `VaultService.loopbackSessionClient` in `vault_cli`,
-    `VaultService.{client,loopbackClient,withLoopbackClient,testClient}` in tests,
-    `Cli`-based executables, and live TCP + SQLite integration tests.
+    `PolyFunServer.Sqlite.SqliteStore`, `PolyFunServer.Sqlite.Auth`,
+    `PolyFunServer.Crypto.Sodium` Argon2id password hashing, RFC 6238
+    TOTP-SHA256 MFA with atomic replay protection, `BoundedString` DTOs,
+    `deriving Wire, HttpError`, cohesive `service` DSL (`VaultService`) with
+    inline `| noRateLimit` / `| tag "auth"` metadata and `PUnit`-elided
+    `| when` transitions, ownership-refined dependent response types
+    (`OwnedEntry`, `OwnedEntries`, `OwnedExport`), flat `VaultService.Server IO`,
+    `ServiceRuntimeConfig` / `RateLimitConfig`, `HttpApp.ofService` +
+    `store.sql.hmacAuth` + zero-repeat `HttpApp.withRateLimit`, key-rotating
+    `KeyRing` + `KeyedToken` + `ByteCodec.binary` (`Sealer.Lawful`),
+    `SessionStore.atomicFile` + `VaultService.loopbackSessionClient` in
+    `vault_cli`, `VaultService.{client,loopbackClient,withLoopbackClient,testClient}`
+    in tests, `Cli`-based executables, and live TCP + SQLite integration tests.
 - `examples/biscuit-docs/` (`biscuit-docs` — `BiscuitDocs`, `docshare_server`,
   `docshare_cli`, `biscuit_docs_test`):
   - Complete zero-trust document workspace demonstrating **Eclipse Biscuit**
@@ -193,13 +204,15 @@ polyfun-server-core
     cascading revocation on `.borrow` calls, a split-key public-key-only
     verifier microservice (`--verifier-only`, proven via
     `VerifiedServiceGroup.allBorrow` as `DocsVerifierService.allBorrow`),
-    `deriving Wire`, inline `| noRateLimit` / `| tag "auth"` metadata, unified
-    `DocShareService.Server IO` & `DocsVerifierService.Server IO`,
-    `HttpApp.ofService` + `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier` +
-    `HttpApp.withRateLimit`, `SqliteStore` + Argon2id, `SessionStore.atomicFile` +
-    `DocShareService.sessionClient` in `docshare_cli`, `Cli`-based executables,
-    ownership-refined `OwnedDoc` / `OwnedDocList`, zero-socket `testClient`
-    checks, and live TCP integration tests.
+    `BoundedString` DTOs, `deriving Wire, HttpError`, inline `| noRateLimit` /
+    `| tag "auth"` metadata, cohesive `DocShareService` & `DocsVerifierService`
+    blocks with flat `.Server IO` handlers, `HttpApp.ofService` +
+    `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier` + zero-repeat
+    `HttpApp.withRateLimit`, `SqliteStore` + Argon2id,
+    `SessionStore.atomicFile` + `DocShareService.sessionClient` in
+    `docshare_cli`, `Cli`-based executables, ownership-refined `OwnedDoc` /
+    `OwnedDocList`, zero-socket `testClient` checks, and live TCP integration
+    tests.
     See [examples/biscuit-docs/README.md](examples/biscuit-docs/README.md).
 
 ## Security & Trust Boundaries

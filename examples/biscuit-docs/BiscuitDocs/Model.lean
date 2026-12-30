@@ -78,15 +78,7 @@ inductive DocError where
   | notFound
   /-- Optimistic concurrency mismatch during document update. -/
   | versionConflict (currentVersion : Nat)
-  deriving DecidableEq, Repr, Wire
-
-instance : ErrorStatus DocError where
-  toStatus
-    | .invalidInput _ => .badRequest
-    | .userExists => .conflict
-    | .invalidCredentials => .unauthorized
-    | .notFound => .notFound
-    | .versionConflict _ => .conflict
+  deriving DecidableEq, Repr, Wire, HttpError
 
 /-! ## Wire request and response records -/
 
@@ -109,9 +101,9 @@ structure PublicKeyRingResp where
 /-- Request body for `POST /auth/register`. Accounts always receive `.member` role. -/
 structure RegisterReq where
   /-- Desired unique username. -/
-  username : String
+  username : BoundedString 1 128
   /-- Account password. -/
-  password : String
+  password : BoundedString 1 1024
   deriving DecidableEq, Repr, Wire
 
 /-- Response body for `POST /auth/register`. -/
@@ -125,9 +117,9 @@ structure RegisterResp where
 /-- Request body for `POST /auth/login`. -/
 structure LoginReq where
   /-- Account username. -/
-  username : String
+  username : BoundedString 1 128
   /-- Account password. -/
-  password : String
+  password : BoundedString 1 1024
   deriving DecidableEq, Repr, Wire
 
 /-- Response body for `POST /auth/login`. -/
@@ -175,17 +167,17 @@ structure DocRecord where
 /-- Request body for `POST /docs`. -/
 structure CreateDocReq where
   /-- Document title. -/
-  title : String
+  title : BoundedString 1 256
   /-- Initial document text body. -/
-  body : String
+  body : BoundedString 0 65536
   deriving DecidableEq, Repr, Wire
 
 /-- Request body for `PUT /docs/:id`. -/
 structure UpdateDocReq where
   /-- Updated document title. -/
-  title : String
+  title : BoundedString 1 256
   /-- Updated document text body. -/
-  body : String
+  body : BoundedString 0 65536
   /-- Expected current version for optimistic concurrency control. -/
   expectedVersion : Nat
   deriving DecidableEq, Repr, Wire

@@ -43,11 +43,11 @@ inductive SessionState where
 /-- Registration payload for creating a new vault account. -/
 structure RegisterReq where
   /-- Unique username. -/
-  username : String
+  username : BoundedString 1 128
   /-- Master password (hashed with per-user salt before storage). -/
-  masterPassword : String
+  masterPassword : BoundedString 1 1024
   /-- Shared MFA secret used to derive 6-digit verification codes. -/
-  mfaSecret : String
+  mfaSecret : BoundedString 1 512
   deriving DecidableEq, Repr, Wire
 
 /-- Response returned upon successful user registration. -/
@@ -59,9 +59,9 @@ structure RegisterResp where
 /-- Login credentials submitted to `/auth/login`. -/
 structure LoginReq where
   /-- Account username. -/
-  username : String
+  username : BoundedString 1 128
   /-- Master password. -/
-  masterPassword : String
+  masterPassword : BoundedString 1 1024
   deriving DecidableEq, Repr, Wire
 
 /-- Response returned upon successful password verification (advances to `mfaPending`). -/
@@ -75,7 +75,7 @@ structure LoginResp where
 /-- MFA verification request submitted to `/auth/mfa`. -/
 structure MfaReq where
   /-- 6-digit MFA code derived from the user's shared secret. -/
-  code : String
+  code : BoundedString 1 32
   deriving DecidableEq, Repr, Wire
 
 /-- Response returned upon successful MFA verification. -/
@@ -87,7 +87,7 @@ structure MfaResp where
 /-- Password re-authentication payload for `/vault/unlock` and `/vault/step-up`. -/
 structure UnlockReq where
   /-- Master password for re-verification. -/
-  masterPassword : String
+  masterPassword : BoundedString 1 1024
   deriving DecidableEq, Repr, Wire
 
 /-- Stored vault credential entry (client-encrypted ciphertext with optimistic concurrency
@@ -110,21 +110,21 @@ structure VaultEntry where
 /-- Payload for creating a new vault entry (`POST /vault/entries`). -/
 structure CreateEntryReq where
   /-- Entry title. -/
-  title : String
+  title : BoundedString 1 512
   /-- Account username for this entry. -/
-  username : String
+  username : BoundedString 0 512
   /-- Client-encrypted secret ciphertext. -/
-  ciphertext : String
+  ciphertext : BoundedString 0 65536
   deriving DecidableEq, Repr, Wire
 
 /-- Payload for updating a vault entry with optimistic concurrency (`PUT /vault/entries/:id`). -/
 structure UpdateEntryReq where
   /-- Updated entry title. -/
-  title : String
+  title : BoundedString 1 512
   /-- Updated account username. -/
-  username : String
+  username : BoundedString 0 512
   /-- Updated client-encrypted ciphertext. -/
-  ciphertext : String
+  ciphertext : BoundedString 0 65536
   /-- Expected current version; mismatch returns `409 Conflict` (`VaultError.versionConflict`). -/
   expectedVersion : Nat
   deriving DecidableEq, Repr, Wire
@@ -167,19 +167,6 @@ inductive VaultError where
   | versionConflict
   /-- Request field failed domain validation (`400 Bad Request`). -/
   | invalidInput (detail : String)
-  deriving DecidableEq, Repr, Wire
-
-namespace VaultError
-
-instance : ErrorStatus VaultError where
-  toStatus
-    | .userExists => .conflict
-    | .invalidCredentials => .unauthorized
-    | .invalidMfa => .unauthorized
-    | .notFound => .notFound
-    | .versionConflict => .conflict
-    | .invalidInput _ => .badRequest
-
-end VaultError
+  deriving DecidableEq, Repr, Wire, HttpError
 
 end PasswordManager

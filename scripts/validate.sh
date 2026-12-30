@@ -29,6 +29,23 @@ fi
 
 ORIG_LIBRARY_PATH="${LIBRARY_PATH-}"
 ORIG_LIBRARY_PATH_SET="${LIBRARY_PATH+1}"
+if [[ -z "${IN_NIX_SHELL:-}" ]] && command -v nix >/dev/null 2>&1; then
+  if ! (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsodium libssl libcrypto); then
+    echo "==> Entering nix develop shell for native dependencies"
+    if [[ -n "$ORIG_LIBRARY_PATH_SET" ]]; then
+      export LIBRARY_PATH="$ORIG_LIBRARY_PATH"
+    else
+      unset LIBRARY_PATH
+    fi
+    if [[ "$STRICT" -eq 1 ]]; then
+      exec nix --extra-experimental-features 'nix-command flakes' develop "$REPO_ROOT" \
+        --command bash "$0" --strict
+    else
+      exec nix --extra-experimental-features 'nix-command flakes' develop "$REPO_ROOT" \
+        --command bash "$0"
+    fi
+  fi
+fi
 # When using Lean's bundled clang outside Nix, stage static native archives on LIBRARY_PATH
 # so linker flags avoid system shared-library glibc skew.
 if [[ -z "${IN_NIX_SHELL:-}" ]] && command -v pkg-config >/dev/null 2>&1; then
@@ -154,19 +171,21 @@ change_re = re.compile(
 )
 legacy_re = re.compile(
     r"\b(StatusSpec|PartDoc|PathTrie|TreeIn|freezeAux|StateGuards|toJsonManifest"
-    r"|toHashMap|ofHashMap|decodeKid|callFlatCore|vaultSealer(?:_lawful)?)\b"
+    r"|toHashMap|ofHashMap|decodeKid|callFlatCore|vaultSealer(?:_lawful)?"
+    r"|ofTextBounded|keyedTokenBounded|activeUserPreview"
+    r"|VaultLifecycleRoutes|DocsVerifierRoutes|VerifierPublicRoutes)\b"
     r"|consumeOnOk\?|spawnOnOk\?"
 )
 decl_start_re = re.compile(
-    r"^(?:  )?(?:@\[[^\]]*\]\s*)*"
+    r"^(?:  )?(?:/--[^\n]*-/\s*)?(?:@\[[^\]]*\]\s*)*"
     r"(?:(?:private|protected|noncomputable|partial|meta|unsafe|public)\s+)*"
     r"(?:def|abbrev|theorem|lemma|instance|structure|inductive|class|macro_rules|elab)\b"
 )
 boundary_re = re.compile(
-    r"^(?:  )?(?:@\[[^\]]*\]\s*)*"
+    r"^(?:  )?(?:/--[^\n]*-/\s*)?(?:@\[[^\]]*\]\s*)*"
     r"(?:(?:private|protected|noncomputable|partial|meta|unsafe|public)\s+)*"
     r"(?:def|abbrev|theorem|lemma|instance|structure|inductive|class|macro_rules|elab"
-    r"|mutual|end|section|namespace|variable|open|import|attribute|syntax|scoped|notation|infix|prefix)\b"
+    r"|example|mutual|end|section|namespace|variable|open|import|attribute|syntax|scoped|notation|infix|prefix)\b"
     r"|^  /--|^/-!|^/--|^#eval|^#check"
 )
 
@@ -206,11 +225,7 @@ for p in lean_files:
             errors.append(f"legacy symbol '{m.group(0)}': {rel}:{ln}: {raw_l.strip()}")
         if m := leak_re.search(raw_l):
             errors.append(f"leaked term '{m.group(0)}': {rel}:{ln}: {raw_l.strip()}")
-    is_prod = (
-        not any(part.endswith("Test") or part.endswith("Tests") for part in p.parts)
-        and p.name != "lakefile.lean"
-    )
-    if is_prod:
+    if p.name != "lakefile.lean":
         raw_lines = raw.splitlines()
         for ln, l in enumerate(raw_lines, 1):
             if len(l) > 100:
@@ -364,17 +379,6 @@ run_native_pkg() {
   elif [[ -n "${IN_NIX_SHELL:-}" ]]; then
     echo "ERROR: $label requires $pc_libs inside nix shell." >&2
     exit 1
-  elif command -v nix >/dev/null 2>&1; then
-    echo "==> Building, testing, and linting $label (via nix develop)"
-    (
-      if [[ -n "$ORIG_LIBRARY_PATH_SET" ]]; then
-        export LIBRARY_PATH="$ORIG_LIBRARY_PATH"
-      else
-        unset LIBRARY_PATH
-      fi
-      nix --extra-experimental-features 'nix-command flakes' develop "$REPO_ROOT" --command \
-        bash -c 'cd "$1" && lake build && lake test && lake lint' _ "$pkg_dir"
-    )
   elif [[ "$STRICT" -eq 1 ]]; then
     echo "ERROR: --strict set and $label requires missing native libraries ($pc_libs)." >&2
     exit 1
@@ -391,6 +395,8 @@ run_native_pkg "$REPO_ROOT/packages/polyfun-server-biscuit" \
   "polyfun-server-biscuit" "libsodium libcrypto"
 
 run_pkg "$REPO_ROOT/packages/polyfun-server-sqlite" "polyfun-server-sqlite"
+check_axioms "$REPO_ROOT/packages/polyfun-server-sqlite" "polyfun-server-sqlite" \
+  PolyFunServer.Sqlite PolyFunServer.Sqlite.Auth
 run_native_pkg "$REPO_ROOT/examples/password-manager" \
   "examples/password-manager" "libsodium"
 run_native_pkg "$REPO_ROOT/examples/biscuit-docs" "examples/biscuit-docs" "libsodium libcrypto"

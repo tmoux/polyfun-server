@@ -177,23 +177,22 @@ Layers from innermost to outermost:
 
 ## Codebase Map
 
-- [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState`, `DocError`, wire
-  records (`deriving Wire`), `OwnedDoc`/`OwnedDocList`, and validation delegating to
-  `PolyFunServer.Sqlite`.
+- [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState`, `DocError`
+  (`deriving Wire, HttpError`), `BoundedString` request DTOs, `OwnedDoc`/`OwnedDocList`, and
+  validation delegating to `PolyFunServer.Sqlite`.
 - [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): `PublicKeyRingResp` parsing/validation,
   `docShareBiscuitConfig`, and offline attenuate/seal/inspect wrappers (reusing
   `PolyFunServer.Biscuit` key helpers).
-- [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): declarative `routes` and `service` specs
-  (`PublicRoutes`, `VerifierPublicRoutes`, `AuthRoutes`, `DocsRoutes`, `DocShareRoutes`,
-  `DocsVerifierRoutes`, `DocShareService`, `DocsVerifierService`) with inline `| noRateLimit` and
-  `| tag "auth"` metadata.
+- [BiscuitDocs/Api.lean](BiscuitDocs/Api.lean): declarative `routes` and cohesive `service` specs
+  (`DocsRoutes`, `DocShareService`, `DocsVerifierService`) with inline `| noRateLimit`,
+  `| tag "auth"`, `| when ... => ...` mount guards, and `PUnit`-elided transitions.
 - [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): `DocStore` built on shared
   `PolyFunServer.Sqlite.SqliteStore` (using `store.sql.tokenStore` and
   `store.sql.revocationCheckHandler` directly) with Argon2id PHC password hashes, exception-safe
   `withStmt` queries, and out-of-band `setUserRole`.
 - [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): `CommonServerConfig` + `HttpApp.ofService`
-  assembly (`docShareApp`, `docsVerifierApp`) sharing `docsHandlers`, `HttpApp.withRateLimit`,
-  and `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier`.
+  assembly (`docShareApp`, `docsVerifierApp`) sharing `docsHandlers`, zero-repeat
+  `HttpApp.withRateLimit`, and `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier`.
 - [BiscuitDocs/ServerMain.lean](BiscuitDocs/ServerMain.lean): `docshare_server` CLI on `Cli`
   (full and `--verifier-only` modes, `--print-routes`, `--print-mermaid`, reusing
   `ClientConfig.parseHostAddr`).

@@ -71,9 +71,9 @@ def readEntryRow (stmt : SQLite.Stmt) : IO VaultEntry := do
   pure ⟨(← stmt.columnInt64 0).toNatClampNeg, ← stmt.columnText 1, ← stmt.columnText 2,
     ← stmt.columnText 3, ← stmt.columnText 4, (← stmt.columnInt64 5).toNatClampNeg⟩
 
-/-- Validate vault entry fields against emptiness, NUL bytes, and size limits. -/
+/-- Validate vault entry fields against NUL bytes and UTF-8 byte-size limits. -/
 def validateEntryFields (title username ciphertext : String) : Except VaultError Unit :=
-  if title.isEmpty || title.utf8ByteSize > maxFieldBytes || !hasNoNul title then
+  if title.utf8ByteSize > maxFieldBytes || !hasNoNul title then
     .error (.invalidInput "title must be 1..512 bytes without NUL")
   else if username.utf8ByteSize > maxFieldBytes || !hasNoNul username then
     .error (.invalidInput "entry username must be at most 512 bytes without NUL")
@@ -85,25 +85,24 @@ def validateEntryFields (title username ciphertext : String) : Except VaultError
 /-- Register a new user with an Argon2id password hash. -/
 def registerUser (store : VaultStore) (req : RegisterReq) :
     IO (Except VaultError RegisterResp) := do
-  if !isValidIdentifier req.username maxUsernameBytes then
+  let (user, pass, mfa) := (req.username.val, req.masterPassword.val, req.mfaSecret.val)
+  if !isValidIdentifier user maxUsernameBytes then
     return .error (.invalidInput
       "username must be 1..128 bytes with no whitespace or control characters")
-  if req.masterPassword.isEmpty || req.masterPassword.utf8ByteSize > maxPasswordBytes ||
-      !hasNoNul req.masterPassword then
+  if pass.utf8ByteSize > maxPasswordBytes || !hasNoNul pass then
     return .error (.invalidInput "masterPassword must be 1..1024 bytes without NUL")
-  if req.mfaSecret.isEmpty || req.mfaSecret.utf8ByteSize > maxFieldBytes ||
-      !hasNoNul req.mfaSecret then
+  if mfa.utf8ByteSize > maxFieldBytes || !hasNoNul mfa then
     return .error (.invalidInput "mfaSecret must be 1..512 bytes without NUL")
-  let hash ← Sodium.hashPassword req.masterPassword store.argon2
+  let hash ← Sodium.hashPassword pass store.argon2
   store.sql.withDb fun db ↦
     withStmt db
       "INSERT OR IGNORE INTO users (username, password_hash, mfa_secret) VALUES (?1, ?2, ?3)"
       fun stmt ↦ do
-      stmt.bindText 1 req.username
+      stmt.bindText 1 user
       stmt.bindText 2 hash
-      stmt.bindText 3 req.mfaSecret
+      stmt.bindText 3 mfa
       stmt.exec
-      pure (if (← db.changes) == 0 then .error .userExists else .ok ⟨req.username⟩)
+      pure (if (← db.changes) == 0 then .error .userExists else .ok ⟨user⟩)
 
 /-- Look up a user record by username. -/
 def findUser (store : VaultStore) (username : String) : IO (Option UserRecord) := do
@@ -171,7 +170,8 @@ def listEntries (store : VaultStore) (uid : String) : IO (OwnedEntries uid) :=
 /-- Create a new vault entry owned by `uid` (initial version `1`). -/
 def createEntry (store : VaultStore) (uid : String) (req : CreateEntryReq) :
     IO (Except VaultError (OwnedEntry uid)) := do
-  match validateEntryFields req.title req.username req.ciphertext with
+  let (title, uname, ct) := (req.title.val, req.username.val, req.ciphertext.val)
+  match validateEntryFields title uname ct with
   | .error e => return .error e
   | .ok () =>
     store.sql.withTx fun db ↦
@@ -179,12 +179,11 @@ def createEntry (store : VaultStore) (uid : String) (req : CreateEntryReq) :
         "INSERT INTO vault_entries (owner, title, username, ciphertext, version)
          VALUES (?1, ?2, ?3, ?4, 1)" fun stmt ↦ do
         stmt.bindText 1 uid
-        stmt.bindText 2 req.title
-        stmt.bindText 3 req.username
-        stmt.bindText 4 req.ciphertext
+        stmt.bindText 2 title
+        stmt.bindText 3 uname
+        stmt.bindText 4 ct
         stmt.exec
-        let entry : VaultEntry :=
-          ⟨(← db.lastInsertRowId).toNatClampNeg, uid, req.title, req.username, req.ciphertext, 1⟩
+        let entry : VaultEntry := ⟨(← db.lastInsertRowId).toNatClampNeg, uid, title, uname, ct, 1⟩
         pure (.ok ⟨entry, rfl⟩)
 
 /-- Fetch a single vault entry owned by `uid` by `entryId`. -/
@@ -208,7 +207,8 @@ def getEntry (store : VaultStore) (uid : String) (entryId : Nat) :
 /-- Update a vault entry owned by `uid` with optimistic concurrency (`expectedVersion`). -/
 def updateEntry (store : VaultStore) (uid : String) (entryId : Nat) (req : UpdateEntryReq) :
     IO (Except VaultError (OwnedEntry uid)) := do
-  match validateEntryFields req.title req.username req.ciphertext with
+  let (title, uname, ct) := (req.title.val, req.username.val, req.ciphertext.val)
+  match validateEntryFields title uname ct with
   | .error e => return .error e
   | .ok () =>
     let some id64 := natToInt64? entryId | return .error .notFound
@@ -220,9 +220,9 @@ def updateEntry (store : VaultStore) (uid : String) (entryId : Nat) (req : Updat
         "UPDATE vault_entries
          SET title = ?1, username = ?2, ciphertext = ?3, version = version + 1
          WHERE id = ?4 AND owner = ?5 AND version = ?6" fun upd ↦ do
-          upd.bindText 1 req.title
-          upd.bindText 2 req.username
-          upd.bindText 3 req.ciphertext
+          upd.bindText 1 title
+          upd.bindText 2 uname
+          upd.bindText 3 ct
           upd.bindInt64 4 id64
           upd.bindText 5 uid
           upd.bindInt64 6 ver64
@@ -233,8 +233,7 @@ def updateEntry (store : VaultStore) (uid : String) (entryId : Nat) (req : Updat
           "SELECT 1 FROM vault_entries WHERE id = ?1 AND owner = ?2" fun chk ↦ do
             chk.bindInt64 1 id64; chk.bindText 2 uid; chk.step
         return .error (if existsRow then .versionConflict else .notFound)
-      let entry : VaultEntry :=
-        ⟨entryId, uid, req.title, req.username, req.ciphertext, req.expectedVersion + 1⟩
+      let entry : VaultEntry := ⟨entryId, uid, title, uname, ct, req.expectedVersion + 1⟩
       pure (.ok ⟨entry, rfl⟩)
 
 /-- Delete a vault entry owned by `uid`. -/
