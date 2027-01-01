@@ -86,11 +86,11 @@ polyfun-server-core
   - Pure typed HTTP wire model (`HttpBody`, `HttpRequest`, `HttpResponse`,
     `HttpWire`) over `Std.Http.Method` and `Std.Http.Status`, typed response &
     error codecs (`ErrorStatus`, `HttpResponseCodec`,
-    `LawfulHttpResponseCodec`, `WithHeader`, `WithSetCookie`, `StatusTag`
+    `LawfulHttpResponseCodec`, `WithHeader`, `StatusTag`
     (`UnwrapStatus`/`UnwrapStatusFamily`), `Created`, `Accepted`, `NoContent`,
     `WithStatus`, `PlainText` with `Coe String PlainText`, `HttpError` (with `deriving ErrorStatus` / `HttpError`),
     `RouteError.unauthorized` / `.forbidden`), modular first-class combinator DSL
-    (`Wire`, `Error`, `Cookie`, `Form`, `Multipart`, `Response`, `Negotiation`,
+    (`Wire`, `Error`, `Form`, `Multipart`, `Response`, `Negotiation`,
     `Parts`, `Request`, `Endpoint`, `Spec`, `Syntax`, `Verify`), `ApiM`,
     curried `refine`, `EndpointMeta`, inline `when`/`guard`/`rateCost`/
     `noRateLimit`/`tag`, `when%` / `prism%`, `:>` / `:<|>`, slash-delimited
@@ -105,7 +105,7 @@ polyfun-server-core
     `ApiSpec.WellFormedAt`, `ApiSpec.toProtocol`), `Lawful` typeclass with
     `api_lawful` tactic, opt-in static introspection
     (`PolyFunServer.Api.Introspect`: `formatRouteTable`, Draft 2020-12 JSON
-    Schema, manifest, DOT/Mermaid export), and split soundness modules
+    Schema, `OpenApiSecurity`, manifest, DOT/Mermaid export), and split soundness modules
     (`Soundness.Parts`, `Soundness.Route`, `Soundness.Middleware`).
 - `packages/polyfun-server-http` (`PolyFunServer.Http`, `PolyFunServer.Http.OpenApi`):
   - Re-exports `PolyFunServer.Schema` and `PolyFunServer.Api`.
@@ -137,20 +137,25 @@ polyfun-server-core
     `runRemoteVal_compile`, and ideal-world adversarial safety theorems
     (`ideal_step_safe`, `ideal_step_minted`, `ideal_step_error_unchanged`,
     `ideal_run_safe`).
-  - `PolyFunServer.Auth.Http` (split into `Codec`, `Bearer`, `Client`, `Mount`):
+  - `PolyFunServer.Auth.Http` (split into `Codec`, `Bearer`, `Cookie`, `Client`, `Mount`):
     bridges stateful `ApiSpec S S` onto `ProtocolCodec` (`ApiSpec.toProtocolCodec`,
     `toProtocolCodec_lawful`), bounded-by-default `TokenTextCodec.{sealedToken,keyedToken}`,
-    RFC 9110 `Authorization: Bearer` server/client middleware
-    (`bearerServerMiddleware`, `bearerClientMiddleware`,
-    `bearerClient_apply_bearerServer_apply`), flat `RespFamily`- and
+    shared `TokenWireCodec` and `decodeAuthErrorHeader`, RFC 9110 `Authorization: Bearer`
+    middleware (`bearerServerMiddleware`, `bearerClientMiddleware`,
+    `bearerClient_apply_bearerServer_apply`), RFC 6265 session-cookie middleware
+    (`CookieConfig`, `SameSite`, `CookieAttrs`, `SetCookie`, `extractSessionCookie`,
+    `cookieServerMiddleware`, `cookieClientMiddleware`,
+    `cookieClient_apply_cookieServer_ok`), flat `RespFamily`- and
     `Transition`-driven `ServiceClient` / `StoredServiceClient` with
     `AuthClientError`, `VerifiedServiceGroup.Client` / `.SessionClient`,
     `SessionStore` (`memory`, `0600` `atomicFile`),
     `HttpClient.toTypedWireHandler`, `Endpoint.callSession`,
-    `VerifiedServiceGroup.{client,loopbackClient,withLoopbackClient,testClient}`
-    and `{sessionClient,loopbackSessionClient,withLoopbackSessionClient,testSessionClient}`,
+    `VerifiedServiceGroup.{client,loopbackClient,withLoopbackClient,testClient}`,
+    `{sessionClient,loopbackSessionClient,withLoopbackSessionClient,testSessionClient}`,
+    `{cookieClient,loopbackCookieClient,withLoopbackCookieClient,testCookieClient}`,
+    and `{cookieSessionClient,loopbackCookieSessionClient,withLoopbackCookieSessionClient,testCookieSessionClient}`,
     `SessionHandle Tok s` / `callHandleRecover`, `ServiceRuntimeConfig`,
-    `SessionAuth` / `SessionAuth.hmac` / `SessionAuth.hmacKeyRing` /
+    `SessionAuth` / `SessionAuth.{hmac,hmacKeyRing,hmacCookie,hmacKeyRingCookie}` /
     `HttpApp.ofService`, `ApiSpec.DisjointWith`, `mountPublicAndSession` (with
     merged `405 Allow` headers), and `Std.Mutex`-backed `TokenStore.concurrentRef` /
     `concurrentRefBackend` / `AuthInfra.concurrentRef`.
@@ -175,9 +180,9 @@ polyfun-server-core
     `hasNoNul`, `isValidIdentifier`), atomic monotonic `nextTokenId`,
     fail-closed `pruneExpiredNullifiers`, and `nullifierHandler` /
     `revocationCheckHandler` / `issueHandler`.
-  - Opt-in `PolyFunServer.Sqlite.Auth`: `SqliteStore.hmacAuth` turnkey HMAC
-    `KeyRing` session adapter (excluded from the base `PolyFunServer.Sqlite`
-    umbrella).
+  - Opt-in `PolyFunServer.Sqlite.Auth`: `SqliteStore.hmacAuth` and
+    `SqliteStore.hmacCookieAuth` turnkey HMAC `KeyRing` session adapters
+    (excluded from the base `PolyFunServer.Sqlite` umbrella).
 - `examples/password-manager/` (`password-manager` — `PasswordManager`,
   `vault_server`, `vault_cli`, `password_manager_test`):
   - End-to-end persistent concurrent password manager built on

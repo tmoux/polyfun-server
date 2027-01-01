@@ -225,7 +225,7 @@ private theorem encodeParts_emptyAt (method : Std.Http.Method) :
       (ParamsCons.snd (defaultOfNoParams rest) p)
     cases s with
     | body => trivial
-    | query _ | header _ | cookie _ => exact Eq.trans hsame hempty
+    | query _ | header _ => exact Eq.trans hsame hempty
 
 /-- Well-formed parts have a well-formed static path pattern. -/
 theorem partsWF_pathPatternWF {parts : List RoutePart} (hwf : partsWF parts = true) :

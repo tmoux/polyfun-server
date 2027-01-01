@@ -39,7 +39,7 @@ private theorem body_frame {s : ReqSlot} {b : HttpBody} {req : HttpRequest HttpB
   have hne := hd .body rfl
   cases s with
   | body => exact absurd hne (by decide)
-  | query _ | header _ | cookie _ => rfl
+  | query _ | header _ => rfl
 
 /-! ## Path combinators (`lit`, `Capture`, `CaptureAll`) -/
 
@@ -117,7 +117,7 @@ instance instLawfulCaptureAll (name : String) (α : Type) [c : HasAtom α] [hl :
 
 /-! ## Unified non-body HTTP slots (`Query`, `Header`) -/
 
-/-- Kind of non-body HTTP request slot (`Query` or `Header`; cookies live in `Api.Cookie`). -/
+/-- Kind of non-body HTTP request slot (`Query` or `Header`). -/
 inductive SlotKind : Type where
   /-- URL query parameter. -/
   | query
@@ -191,7 +191,7 @@ private theorem put_frame (k : SlotKind) (n v : String) {s : ReqSlot} {req : Htt
     | query q =>
       simp only [slot, ReqSlot.disjoint, bne_iff_ne, ne_eq, ReqSlot.query.injEq] at hd
       exact lookupQueryAll_cons_of_ne _ _ hd
-    | header _ | cookie _ | body => rfl
+    | header _ | body => rfl
   | header =>
     cases s with
     | query _ | body => rfl
@@ -200,10 +200,6 @@ private theorem put_frame (k : SlotKind) (n v : String) {s : ReqSlot} {req : Htt
       have hqn : normalizeHeaderName q = q := by simpa [ReqSlot.isNorm] using hsn
       exact lookupHeaderAll_cons_of_ne v req.headers
         (by simpa [normalizeHeaderName, asciiToLower_idem, hqn] using hd)
-    | cookie _ =>
-      simp only [ReqSlot.disjoint, bne_iff_ne] at hd
-      exact lookupCookie_cons_nonCookie v req.headers
-        (by simpa [normalizeHeaderName, asciiToLower_idem] using hd)
 
 private theorem putList_method (k : SlotKind) (n : String) (vs : List String)
     (req : HttpRequest HttpBody) : (k.putList n vs req).method = req.method := by
@@ -406,7 +402,7 @@ instance (priority := high) instLawfulFromSlotQueryBool : LawfulFromSlot .query 
     | query q =>
       simp only [SlotKind.slot, ReqSlot.disjoint, bne_iff_ne, ne_eq, ReqSlot.query.injEq] at hd
       cases v <;> [rfl; exact lookupQueryAll_cons_of_ne _ _ hd]
-    | header _ | cookie _ | body => cases v <;> rfl
+    | header _ | body => cases v <;> rfl
   decode_encode n v rr req _ hs he := by
     have hq : lookupQuery req.query n =
         lookupQuery (instFromSlotQueryBool.encodeSlot n v rr).query n := by

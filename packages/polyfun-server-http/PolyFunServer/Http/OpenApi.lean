@@ -25,11 +25,11 @@ def withOpenApi {S_in S_out : Type} (app : HttpApp) (title version : String)
   app.withStaticJsonRoute path (api.toOpenApi title version opts)
 
 /-- Mount a static `GET` OpenAPI 3.1.0 document for a `VerifiedService`, marking session routes
-with `bearerAuth` security. Mount before outer guards (`withThrottle`, `withCors`,
-`withSecurityHeaders`) so they wrap this route. -/
+with the configured `OpenApiSecurity` scheme (default `bearerAuth`). Mount before outer guards
+(`withThrottle`, `withCors`, `withSecurityHeaders`) so they wrap this route. -/
 def withServiceOpenApi {S : Type} (app : HttpApp) (title version : String)
     (svc : VerifiedService S) (path : List String := ["openapi.json"])
-    (opts : JsonEncodingOptions := {}) : HttpApp :=
-  app.withStaticJsonRoute path (svc.toOpenApi title version opts)
+    (opts : JsonEncodingOptions := {}) (security : OpenApiSecurity := .bearer) : HttpApp :=
+  app.withStaticJsonRoute path (svc.toOpenApi title version opts security)
 
 end PolyFunServer.Http.HttpApp

@@ -212,7 +212,7 @@ Defaults to stateless (`S_in := PUnit`, `S_out := S_in`). -/
 structure Endpoint (S_in : Type := PUnit) (S_out : Type := S_in) : Type 1 where
   /-- Whether handlers elide (`PUnit`) or receive `s : S_in`. -/
   ctxPass : CtxPass S_in := .pass
-  /-- Ordered request parts (path segments, captures, query, headers, cookies, body). -/
+  /-- Ordered request parts (path segments, captures, query, headers, body). -/
   parts : List RoutePart := []
   /-- HTTP verb matched by this endpoint. -/
   method : Std.Http.Method
@@ -316,7 +316,7 @@ inner parameters. -/
   ep.withMeta fun m ↦ { m with rateCost? := some none }
 
 /-- Refine an endpoint's response with a curried predicate (eliding `PUnit` state when stateless
-and refining directly inside `Except E Ok` / `WithHeader` / `WithSetCookie`), keeping the static
+and refining directly inside `Except E Ok` / `WithHeader`), keeping the static
 wire `respSchema` unchanged and validating automatically on decode. -/
 @[reducible] def refine {S_in S_out : Type} (ep : Endpoint S_in S_out)
     {Payload : S_in → RequestSpec.Params ep.parts → Type}

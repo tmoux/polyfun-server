@@ -5,10 +5,8 @@ import PolyFunServer.Api
 # Tests for HTTP primitives (`PolyFunServer.Api`)
 
 Exercises:
-* `Cookie`, `WithSetCookie`, `SetCookie.encodeHeader`/`decodeHeader`,
-  multi-cookie and multi-header lookup, percent-encoding of special characters.
 * `CaptureAll` (0, 1, many segments, typed `Nat`), `pathPatternWF`, and `PathPattern.disjoint`.
-* `Query` and `Header` (multi-value, case-insensitive).
+* `Query` and `Header` (multi-value, case-insensitive) and `WithHeader`.
 * `Body UrlEncodedForm` (`UrlEncodedForm` empty, single, multi, `+`→space decoding, lookups, and
   kernel-verified `decodeFormUrlEncoded_encodeFormUrlEncoded`).
 * `Body MultipartForm` (`MultipartForm` empty, single, multi-part binary + filenames + content-type,
@@ -40,14 +38,9 @@ abbrev filesEp : Endpoint :=
 abbrev typedIdsEp : Endpoint :=
   "ids" :> CaptureAll "nums" Nat :> Get (List Nat)
 
-instance : ValidCookieName "session" := ⟨by decide⟩
-
 abbrev multiQueryHdrEp : Endpoint :=
   "search" :> Query "tag" (List String) :> Header "x-flag" (List String) :>
-    Get (WithSetCookie "session" String {} PlainText)
-
-abbrev cookieEp : Endpoint :=
-  "whoami" :> Cookie "sid" String :> Cookie "theme" (Option String) :> Get PlainText
+    Get (WithHeader "x-session" String PlainText)
 
 abbrev formEp : Endpoint :=
   "submit" :> Body UrlEncodedForm :> Post PlainText
@@ -59,8 +52,7 @@ abbrev negotiateEp : Endpoint :=
   "ping" :> Header "accept" (Option String) :> Get (JsonOrText Ping)
 
 abbrev primitivesApi : ApiSpec :=
-  filesEp :<|> typedIdsEp :<|> multiQueryHdrEp :<|> cookieEp :<|> formEp :<|>
-    negotiateEp
+  filesEp :<|> typedIdsEp :<|> multiQueryHdrEp :<|> formEp :<|> negotiateEp
 
 theorem primitivesApi_lawful : primitivesApi.Lawful := by api_lawful
 
@@ -71,11 +63,7 @@ example :
     RequestSpec.pathPatternWF (RequestSpec.pathPattern [CaptureAll "rest" String, .lit "end"]) =
       false := by decide
 
--- `partsWF` rejects combining `Cookie` with an explicit `cookie` header, slash in `.lit`,
--- invalid RFC 9110 header name, and duplicate capture names.
-example :
-    RequestSpec.partsWF [Cookie "sid" (Option String), Header "Cookie" (Option String)] = false :=
-  by decide
+-- `partsWF` rejects slash in `.lit`, invalid RFC 9110 header name, and duplicate capture names.
 example : RequestSpec.partsWF [.lit "a/b"] = false := by decide
 example : RequestSpec.partsWF [Header "bad header" (Option String)] = false := by decide
 example : RequestSpec.partsWF [Capture "id" Nat, Capture "id" String] = false := by decide
@@ -88,14 +76,10 @@ example :
     PathPattern.disjoint [.lit "files", .captureAll "p"] [.lit "files", .capture "id"] = false := by
   decide
 
-example : LawfulHasAtom CookieName := inferInstance
-example : LawfulHasSchema CookieName := inferInstance
-
 def primitivesHandlers : primitivesApi.ServerT Id :=
   (fun segs ↦ segs) :<|>
   (fun ids ↦ ids) :<|>
   (fun tags flags ↦ ⟨"tok=1;2", ⟨String.intercalate "," (tags ++ flags)⟩⟩) :<|>
-  (fun sid theme ↦ ⟨sid ++ ":" ++ theme.getD "light"⟩) :<|>
   (fun form ↦ ⟨form.lookup "name" |>.getD "anon"⟩) :<|>
   (fun accept? ↦
     match negotiateMediaType accept? ["application/json", "text/plain"] with
@@ -119,41 +103,6 @@ theorem primitives_roundtrip (req : primitivesApi.toPFunctor.A) :
       primitivesHandlers.toPFunctorHandler req =
       Except.ok <$> primitivesHandlers.toPFunctorHandler req :=
   httpClient_apply_httpServer primitivesApi primitivesApi_lawful primitivesApi_wf _ req
-
-private def cookieSpec : Spec :=
-  describe "Cookies and Set-Cookie" do
-    it "round-trips SetCookie with attributes and handles multi-cookie lookup" do
-      let sc : SetCookie :=
-        { name := "sid", value := "a=b; c d", attrs :=
-          { path := some "/app", domain := some "example.com", maxAge := some 3600,
-            httpOnly := true, secure := true, sameSite := some .strict } }
-      expect (match SetCookie.decodeHeader sc.encodeHeader with
-        | .ok decoded => decoded == sc
-        | .error _ => false)
-      let hdrs := [("Cookie", "a=1; sid=hello%20world"), ("cookie", "sid=second; b=2")]
-      shouldBe (lookupCookie hdrs "sid") (some "hello%20world")
-      shouldBe (lookupCookie hdrs "b") (some "2")
-      shouldBe (lookupCookie hdrs "missing") none
-    it "validates RFC 9110 cookie names and Set-Cookie attributes" do
-      expect (validCookieName "sid" && validCookieName "my_sid-1.0!")
-      for bad in ["bad=name", "bad;name", "bad name", "", "a\"b", "a:b", "a/b", "\x01"] do
-        expect (!validCookieName bad)
-      let badPath : SetCookie := { name := "sid", value := "v", attrs := { path := some "/; E=1" } }
-      let badDom : SetCookie :=
-        { name := "sid", value := "v", attrs := { domain := some "a\r\nb" } }
-      expect (badPath.encodeHeader?.toOption.isNone && badDom.encodeHeader?.toOption.isNone)
-      expect ((parseCookiePair? "bad name=1").isNone)
-      shouldBe (parseCookiePair? "good-name=1") (some ("good-name", "1"))
-    it "decodes reordered WithSetCookie response headers" do
-      let sc : SetCookie := { name := "session", value := "abc%3D1" }
-      let resp : HttpResponse HttpBody :=
-        { status := .ok
-          headers := [("set-cookie", "other=1; Path=/"), ("Set-Cookie", sc.encodeHeader)]
-          body := .raw "text/plain; charset=utf-8" "ok".toUTF8 }
-      expect (match HttpResponseCodec.decodeResp (status := .ok)
-          (resp := WithSetCookie "session" String {} PlainText) resp with
-        | .ok w => w.cookieVal == "abc%3D1" && w.body.text == "ok"
-        | .error _ => false)
 
 private def formAndMultipartSpec : Spec :=
   describe "UrlEncodedForm and MultipartForm" do
@@ -246,21 +195,19 @@ private def contentNegSpec : Spec :=
 
 private def endToEndSpec : Spec :=
   describe "Primitives end-to-end client/server" do
-    it "round-trips CaptureAll, cookies, forms, negotiation, and multipart" do
+    it "round-trips CaptureAll, headers, forms, negotiation, and multipart" do
       expect (match primitivesClient.left [] with | .ok xs => xs == [] | .error _ => false)
       expect (match primitivesClient.left ["a", "b", "c"] with
         | .ok xs => xs == ["a", "b", "c"] | .error _ => false)
       expect (match primitivesClient.right.left [10, 20] with
         | .ok xs => xs == [10, 20] | .error _ => false)
       expect (match primitivesClient.right.right.left ["t1", "t2"] ["f1"] with
-        | .ok w => w.cookieVal == "tok=1;2" && w.body.text == "t1,t2,f1" | .error _ => false)
-      expect (match primitivesClient.right.right.right.left "s=1;2" (some "dark") with
-        | .ok p => p.text == "s=1;2:dark" | .error _ => false)
-      expect (match primitivesClient.right.right.right.right.left ⟨[("name", "alice bob")]⟩ with
+        | .ok w => w.headerVal == "tok=1;2" && w.body.text == "t1,t2,f1" | .error _ => false)
+      expect (match primitivesClient.right.right.right.left ⟨[("name", "alice bob")]⟩ with
         | .ok p => p.text == "alice bob" | .error _ => false)
-      expect (match primitivesClient.right.right.right.right.right (some "text/plain") with
+      expect (match primitivesClient.right.right.right.right (some "text/plain") with
         | .ok (.text "pong") => true | _ => false)
-      expect (match primitivesClient.right.right.right.right.right none with
+      expect (match primitivesClient.right.right.right.right none with
         | .ok (.json ⟨"pong"⟩) => true | _ => false)
       let form : MultipartForm :=
         ⟨[{ name := "doc", filename := some "notes.txt", body := "abc".toUTF8 }]⟩
@@ -272,7 +219,6 @@ private def endToEndSpec : Spec :=
 /-- `LSpec` suite for HTTP primitives. -/
 def spec : Spec :=
   describe "Primitives" do
-    cookieSpec
     formAndMultipartSpec
     multipartEdgeSpec
     contentNegSpec

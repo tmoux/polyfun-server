@@ -7,7 +7,7 @@ public import PolyFunServer.Api.Response
 
 Defines:
 * `ReqSlot` and `HttpRequest.{SameAt, EmptyAt}` separation framing over query parameters,
-  normalized headers, cookies, and body payload.
+  normalized headers, and body payload.
 * `PathSeg` and `PartMeta` static route introspection descriptors.
 * `RoutePart` and `RoutePart.Lawful`: open request-component record with framing and round-trip
   laws.
@@ -28,8 +28,6 @@ inductive ReqSlot : Type where
   | query (name : String)
   /-- ASCII-lowercase HTTP header name. -/
   | header (normName : String)
-  /-- Exact cookie name inside `Cookie` header lines. -/
-  | cookie (name : String)
   /-- HTTP request body payload (at most one per endpoint). -/
   | body
   deriving DecidableEq, Repr
@@ -41,14 +39,12 @@ def isNorm : ReqSlot → Bool
   | .header k => normalizeHeaderName k == k
   | _ => true
 
-/-- Separation predicate between two request slots. Cookies share the wire `"cookie"` header. -/
-def disjoint : ReqSlot → ReqSlot → Bool
-  | .cookie _, .header h | .header h, .cookie _ => h != "cookie"
-  | a, b => a != b
+/-- Separation predicate between two request slots. -/
+def disjoint (a b : ReqSlot) : Bool := a != b
 
 /-- Symmetry of `ReqSlot.disjoint`. -/
-theorem disjoint_symm (a b : ReqSlot) : a.disjoint b = b.disjoint a := by
-  cases a <;> cases b <;> simp only [disjoint] <;> first | rfl | exact bne_comm
+theorem disjoint_symm (a b : ReqSlot) : a.disjoint b = b.disjoint a :=
+  bne_comm
 
 end ReqSlot
 
@@ -56,14 +52,12 @@ end ReqSlot
 def HttpRequest.SameAt : ReqSlot → HttpRequest HttpBody → HttpRequest HttpBody → Prop
   | .query name, r₁, r₂ => lookupQueryAll r₁.query name = lookupQueryAll r₂.query name
   | .header name, r₁, r₂ => lookupHeaderAll r₁.headers name = lookupHeaderAll r₂.headers name
-  | .cookie name, r₁, r₂ => lookupCookie r₁.headers name = lookupCookie r₂.headers name
   | .body, r₁, r₂ => r₁.body = r₂.body
 
 /-- A request carries no data at `slot` (vacuously true for `.body`). -/
 def HttpRequest.EmptyAt : ReqSlot → HttpRequest HttpBody → Prop
   | .query name, r => lookupQueryAll r.query name = []
   | .header name, r => lookupHeaderAll r.headers name = []
-  | .cookie name, r => lookupCookie r.headers name = none
   | .body, _ => True
 
 /-- `HttpRequest.SameAt` is reflexive. -/
@@ -107,11 +101,9 @@ inductive ParamLoc : Type where
   | query
   /-- HTTP request header. -/
   | header
-  /-- HTTP `Cookie` parameter. -/
-  | cookie
   deriving DecidableEq, BEq, Repr
 
-/-- Open metadata descriptor for a path, query, header, or cookie parameter extractor. -/
+/-- Open metadata descriptor for a path, query, or header parameter extractor. -/
 structure PartParamMeta where
   /-- Parameter wire location. -/
   loc : ParamLoc
@@ -146,7 +138,7 @@ structure PartBodyMeta where
 /-- Open introspection metadata attached to a `RoutePart`. Literal segments leave both fields
 `none`; custom extractors populate `param?` or `body?` without editing core introspection code. -/
 structure PartMeta where
-  /-- Optional parameter descriptor (path, query, header, or cookie). -/
+  /-- Optional parameter descriptor (path, query, or header). -/
   param? : Option PartParamMeta := none
   /-- Optional request-body descriptor. -/
   body? : Option PartBodyMeta := none
@@ -329,10 +321,6 @@ def queryNames (parts : List RoutePart) : List String :=
 /-- Extract declared normalized header names in order. -/
 def headerNames (parts : List RoutePart) : List String :=
   parts.filterMap fun p ↦ match p.slot? with | some (.header n) => some n | _ => none
-
-/-- Extract declared cookie names in order. -/
-def cookieNames (parts : List RoutePart) : List String :=
-  parts.filterMap fun p ↦ match p.slot? with | some (.cookie n) => some n | _ => none
 
 /-- Whether `parts` declares at least one request body extractor. -/
 def hasBody (parts : List RoutePart) : Bool :=

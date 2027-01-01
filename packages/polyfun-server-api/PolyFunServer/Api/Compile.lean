@@ -412,8 +412,6 @@ structure EndpointDoc where
   queryParams : List String
   /-- Declared normalized header names. -/
   headers : List String
-  /-- Declared cookie names. -/
-  cookies : List String := []
   /-- Whether the endpoint expects a request body. -/
   hasBody : Bool
   /-- Static response wire schema. -/
@@ -439,7 +437,6 @@ def describeParts {S_in S_out : Type} (ep : Endpoint S_in S_out)
   status := ep.status
   queryParams := RequestSpec.queryNames parts
   headers := RequestSpec.headerNames parts
-  cookies := RequestSpec.cookieNames parts
   hasBody := RequestSpec.hasBody parts
   response := ep.respSchema
   summary := ep.info.summary

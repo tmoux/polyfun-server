@@ -1,7 +1,7 @@
 module
 
 public import Std.Sync.Mutex
-public import PolyFunServer.Auth.Http.Bearer
+public import PolyFunServer.Auth.Http.Cookie
 public import PolyFunServer.Http.App
 
 /-!
@@ -186,7 +186,7 @@ end LowLevel
 @[reducible] def _root_.PolyFunServer.Api.Endpoint.ClientResp (Tok R : Type) : TokenUsage → Type
   | .borrow => R | .consume | .spawn => R × Tok
 
-/-- Normalize a `ClientTokIn` into an optional bearer token. -/
+/-- Normalize a `ClientTokIn` into an optional session token. -/
 def tokInToOption {Tok : Type} : (u : TokenUsage) → Endpoint.ClientTokIn Tok u → Option Tok
   | .borrow, t => some t | .consume, t? | .spawn, t? => t?
 
@@ -280,12 +280,14 @@ abbrev ServiceClient (m : Type → Type v) (Tok err : Type)
     (fun _ ep ↦ ep.HandlerT (fun β ↦ m (Except err β)))
     (Endpoint.FlatSessionClientT m Tok err)
 
-/-- Build a `ServiceClient` from named `ApiGroup`s and a wire handler in `ExceptT err m`. -/
-def ServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
+/-- Build a `ServiceClient` from named `ApiGroup`s, a transport middleware, and a wire handler. -/
+def ServiceClient.ofMiddleware {G₁ G₂ : Type 1} {S Tok err : Type}
     [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v} G₂ S S]
     [sj : ServiceJoin.{v} G₁ G₂ S]
     {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
-    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+    (mw : Middleware
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)
+      (HttpWire HttpBody))
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (wire : Handler (ExceptT err m) (HttpWire HttpBody))
@@ -295,7 +297,35 @@ def ServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
   sj.mkJoined
     (inst₁.ofAlt ((HasApiSpec.toApiSpec pubRoutes).toFlatPublicClientAux onDecode wire [] hff))
     (inst₂.ofAlt ((HasApiSpec.toApiSpec sessRoutes).toFlatSessionClientAux
-      onAuth onDecode ((bearerClientMiddleware cfg tokCodec).apply wire) id []))
+      onAuth onDecode (mw.apply wire) id []))
+
+/-- Build a `ServiceClient` from named `ApiGroup`s and a wire handler in `ExceptT err m`. -/
+def ServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [ServiceJoin.{v} G₁ G₂ S]
+    {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
+    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler (ExceptT err m) (HttpWire HttpBody))
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
+    ServiceClient m Tok err pubRoutes sessRoutes :=
+  ServiceClient.ofMiddleware pubRoutes sessRoutes (bearerClientMiddleware cfg tokCodec)
+    onAuth onDecode wire hff
+
+/-- Build a cookie-authenticated `ServiceClient` from named `ApiGroup`s and a wire handler. -/
+def ServiceClient.ofCookie {G₁ G₂ : Type 1} {S Tok err : Type}
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [ServiceJoin.{v} G₁ G₂ S]
+    {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
+    (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler (ExceptT err m) (HttpWire HttpBody))
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
+    ServiceClient m Tok err pubRoutes sessRoutes :=
+  ServiceClient.ofMiddleware pubRoutes sessRoutes (cookieClientMiddleware cfg tokCodec)
+    onAuth onDecode wire hff
 
 /-- Build a `ServiceClient` from a pure `Handler m (HttpWire HttpBody)`. -/
 def ServiceClient.ofPureWire {G₁ G₂ : Type 1} {S Tok : Type}
@@ -346,6 +376,44 @@ def _root_.PolyFunServer.Api.VerifiedServiceGroup.testClient
     (tokCodec : TokenTextCodec Tok) (app : HttpApp) (bearer : BearerConfig := {}) :
     IO (ServiceClient IO Tok AuthClientError pubRoutes sessRoutes) := do
   pure (svc.client tokCodec (← HttpClient.ofApp app) bearer)
+
+/-- Derive a cookie-authenticated `IO` `ServiceClient` over an `HttpClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.cookieClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (http : HttpClient) (cookie : CookieConfig := {}) :
+    ServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
+  ServiceClient.ofCookie pubRoutes sessRoutes cookie tokCodec
+    HttpClientError.auth HttpClientError.decode http.toTypedWireHandler svc.publicFocusFree
+
+/-- Derive a loopback cookie-authenticated `IO` `ServiceClient` targeting `127.0.0.1:port`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.loopbackCookieClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (port : UInt16) (cookie : CookieConfig := {}) :
+    ServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
+  svc.cookieClient tokCodec (HttpClient.loopback port) cookie
+
+/-- Bracket an `IO` action with a pooled loopback cookie-authenticated `ServiceClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.withLoopbackCookieClient
+    {α S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (port : UInt16)
+    (f : ServiceClient IO Tok AuthClientError pubRoutes sessRoutes → IO α)
+    (cookie : CookieConfig := {}) : IO α :=
+  HttpClient.withLoopbackPool port fun http ↦ f (svc.cookieClient tokCodec http cookie)
+
+/-- Build an `HttpApp` and return a zero-socket in-memory cookie `ServiceClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.testCookieClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (app : HttpApp) (cookie : CookieConfig := {}) :
+    IO (ServiceClient IO Tok AuthClientError pubRoutes sessRoutes) := do
+  pure (svc.cookieClient tokCodec (← HttpClient.ofApp app) cookie)
 
 /-! ## `SessionStore`-backed clients with automatic `.consume` rotation persistence -/
 
@@ -448,7 +516,7 @@ def callStoredSession {A B Tok err R : Type} {m : Type → Type v} [Monad m]
   | .error e => pure (.error e)
   | .ok (res, nextTok?) => pure (res.bind fun v ↦ pairStoredResult onAuth v nextTok? _)
 
-/-- Stored-session client endpoint type (loads bearer token from `SessionStore` automatically). -/
+/-- Stored-session client endpoint type (loads session token from `SessionStore` automatically). -/
 @[reducible] def _root_.PolyFunServer.Api.Endpoint.StoredSessionClientT
     (m : Type → Type v) (Tok err : Type) {S_in S_out A B : Type}
     (_ : StateOptic S_in S_out A B) (ep : Endpoint A B) : Type v :=
@@ -512,12 +580,16 @@ abbrev StoredServiceClient (m : Type → Type v) (Tok err : Type)
     (fun _ ep ↦ ep.HandlerT (fun β ↦ m (Except err β)))
     (Endpoint.StoredSessionClientT m Tok err)
 
-/-- Build a `StoredServiceClient` from named `ApiGroup`s, a `SessionStore`, and a wire handler. -/
-def StoredServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
+/-- Build a `StoredServiceClient` from named `ApiGroup`s, a middleware, a `SessionStore`, and a
+wire handler. -/
+def StoredServiceClient.ofMiddleware {G₁ G₂ : Type 1} {S Tok err : Type}
     [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v} G₂ S S]
     [sj : ServiceJoin.{v} G₁ G₂ S]
     {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
-    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) (store : SessionStore m Tok)
+    (mw : Middleware
+      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)
+      (HttpWire HttpBody))
+    (store : SessionStore m Tok)
     (onAuth : AuthError String RouteError → err)
     (onDecode : Std.Http.Status → DecodeError → err)
     (wire : Handler (ExceptT err m) (HttpWire HttpBody))
@@ -527,7 +599,35 @@ def StoredServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
   sj.mkJoined
     (inst₁.ofAlt ((HasApiSpec.toApiSpec pubRoutes).toFlatPublicClientAux onDecode wire [] hff))
     (inst₂.ofAlt ((HasApiSpec.toApiSpec sessRoutes).toStoredSessionClientAux
-      onAuth onDecode store ((bearerClientMiddleware cfg tokCodec).apply wire) id []))
+      onAuth onDecode store (mw.apply wire) id []))
+
+/-- Build a `StoredServiceClient` from named `ApiGroup`s, a `SessionStore`, and a wire handler. -/
+def StoredServiceClient.ofGroups {G₁ G₂ : Type 1} {S Tok err : Type}
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [ServiceJoin.{v} G₁ G₂ S]
+    {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
+    (cfg : BearerConfig) (tokCodec : TokenTextCodec Tok) (store : SessionStore m Tok)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler (ExceptT err m) (HttpWire HttpBody))
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
+    StoredServiceClient m Tok err pubRoutes sessRoutes :=
+  StoredServiceClient.ofMiddleware pubRoutes sessRoutes (bearerClientMiddleware cfg tokCodec)
+    store onAuth onDecode wire hff
+
+/-- Build a cookie-authenticated `StoredServiceClient` from named `ApiGroup`s and a store. -/
+def StoredServiceClient.ofCookie {G₁ G₂ : Type 1} {S Tok err : Type}
+    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [ServiceJoin.{v} G₁ G₂ S]
+    {m : Type → Type v} [Monad m] (pubRoutes : G₁) (sessRoutes : G₂)
+    (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) (store : SessionStore m Tok)
+    (onAuth : AuthError String RouteError → err)
+    (onDecode : Std.Http.Status → DecodeError → err)
+    (wire : Handler (ExceptT err m) (HttpWire HttpBody))
+    (hff : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
+      first | rfl | (try dsimp only [api_spec_simp]; decide)) :
+    StoredServiceClient m Tok err pubRoutes sessRoutes :=
+  StoredServiceClient.ofMiddleware pubRoutes sessRoutes (cookieClientMiddleware cfg tokCodec)
+    store onAuth onDecode wire hff
 
 /-- Derive an `IO` `StoredServiceClient` over an `HttpClient` and `SessionStore`. -/
 def _root_.PolyFunServer.Api.VerifiedServiceGroup.sessionClient
@@ -569,6 +669,48 @@ def _root_.PolyFunServer.Api.VerifiedServiceGroup.testSessionClient
     (app : HttpApp) (bearer : BearerConfig := {}) :
     IO (StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes) := do
   pure (svc.sessionClient tokCodec store (← HttpClient.ofApp app) bearer)
+
+/-- Derive a cookie-authenticated `IO` `StoredServiceClient` over an `HttpClient` and store. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.cookieSessionClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok)
+    (http : HttpClient) (cookie : CookieConfig := {}) :
+    StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
+  StoredServiceClient.ofCookie pubRoutes sessRoutes cookie tokCodec store
+    HttpClientError.auth HttpClientError.decode http.toTypedWireHandler svc.publicFocusFree
+
+/-- Derive a loopback cookie-authenticated `IO` `StoredServiceClient` targeting `127.0.0.1:port`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.loopbackCookieSessionClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok)
+    (port : UInt16) (cookie : CookieConfig := {}) :
+    StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes :=
+  svc.cookieSessionClient tokCodec store (HttpClient.loopback port) cookie
+
+/-- Bracket an `IO` action with a pooled loopback cookie `StoredServiceClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.withLoopbackCookieSessionClient
+    {α S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok) (port : UInt16)
+    (f : StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes → IO α)
+    (cookie : CookieConfig := {}) : IO α :=
+  HttpClient.withLoopbackPool port fun http ↦
+    f (svc.cookieSessionClient tokCodec store http cookie)
+
+/-- Build an `HttpApp` and return an in-memory cookie `StoredServiceClient`. -/
+def _root_.PolyFunServer.Api.VerifiedServiceGroup.testCookieSessionClient
+    {S Tok : Type} {G₁ G₂ : Type 1} [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S]
+    [ServiceJoin.{0} G₁ G₂ S] {pubRoutes : G₁} {sessRoutes : G₂}
+    (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+    (tokCodec : TokenTextCodec Tok) (store : SessionStore IO Tok)
+    (app : HttpApp) (cookie : CookieConfig := {}) :
+    IO (StoredServiceClient IO Tok AuthClientError pubRoutes sessRoutes) := do
+  pure (svc.cookieSessionClient tokCodec store (← HttpClient.ofApp app) cookie)
 
 /-- Flat or paired typed client type for a `VerifiedServiceGroup`. -/
 abbrev _root_.PolyFunServer.Api.VerifiedServiceGroup.Client

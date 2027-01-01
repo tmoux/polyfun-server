@@ -6,7 +6,6 @@ public import PolyFunServer.Api.Response
 public import PolyFunServer.Api.Negotiation
 public import PolyFunServer.Api.Parts
 public import PolyFunServer.Api.Request
-public import PolyFunServer.Api.Cookie
 public import PolyFunServer.Api.Form
 public import PolyFunServer.Api.Multipart
 public import PolyFunServer.Api.Endpoint

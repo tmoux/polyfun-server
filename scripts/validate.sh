@@ -173,7 +173,10 @@ legacy_re = re.compile(
     r"\b(StatusSpec|PartDoc|PathTrie|TreeIn|freezeAux|StateGuards|toJsonManifest"
     r"|toHashMap|ofHashMap|decodeKid|callFlatCore|vaultSealer(?:_lawful)?"
     r"|ofTextBounded|keyedTokenBounded|activeUserPreview"
-    r"|VaultLifecycleRoutes|DocsVerifierRoutes|VerifierPublicRoutes)\b"
+    r"|VaultLifecycleRoutes|DocsVerifierRoutes|VerifierPublicRoutes"
+    r"|WithSetCookie|withSetCookie|FromCookie|LawfulFromCookie"
+    r"|Api\.Cookie|CookieName|ValidCookieName|lookupCookie|parseCookieHeader"
+    r"|putCookie|getCookie\?|ReqSlot\.cookie|ParamLoc\.cookie)\b"
     r"|consumeOnOk\?|spawnOnOk\?"
 )
 decl_start_re = re.compile(

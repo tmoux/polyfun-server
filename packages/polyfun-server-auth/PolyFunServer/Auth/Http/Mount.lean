@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServer.Auth.Http.Bearer
+public import PolyFunServer.Auth.Http.Cookie
 public import PolyFunServer.Auth.Http.Codec
 public import PolyFunServer.Http.App
 public import PolyFunServer.Http.Clock
@@ -164,7 +164,7 @@ structure ServiceRuntimeConfig where
 /-- Pluggable session authentication strategy wiring a `VerifiedService`'s protocol server into
 an `IO` HTTP wire handler. -/
 structure SessionAuth {S : Type} (svc : VerifiedService S) where
-  /-- Bearer header configuration shared with `mountPublicAndSession`. -/
+  /-- Token transport error-header configuration shared with `mountPublicAndSession`. -/
   bearer : BearerConfig := {}
   /-- Optional startup hook run once when `HttpApp.ofService` builds (e.g. nullifier pruning). -/
   onStartup : IO Unit := pure ()
@@ -172,6 +172,27 @@ structure SessionAuth {S : Type} (svc : VerifiedService S) where
   buildSession : svc.protocol.Server IO → IO (Handler IO (HttpWire HttpBody))
 
 namespace SessionAuth
+
+/-- Shared HMAC/keyed-token `SessionAuth` builder parameterized over a `TokenWireCodec`. -/
+def hmacWith {S Id Time : Type} [LE Time] [DecidableLE Time]
+    {svc : VerifiedService S} (authCfg : AuthConfig S Time)
+    (clock : IO Time) (nullifier : Handler IO (NullifierE Id Time))
+    (issue : Handler IO (IssueE S Time KeyedToken))
+    (sealer : Sealer (TokenClaims S Id Time) KeyedToken Unit (SealError DecodeError))
+    (wireCodec : TokenWireCodec KeyedToken)
+    (onStartup : IO Unit := pure ()) :
+    SessionAuth svc where
+  bearer := wireCodec.errorCfg
+  onStartup := onStartup
+  buildSession srv := do
+    let infra : AuthInfra IO S Id Time KeyedToken (SealError DecodeError) :=
+      { clock := ⟨fun _ ↦ clock⟩
+        nullifier
+        issue
+        verify := ⟨fun tok ↦ pure (sealer.verify tok)⟩ }
+    let backend := infra.withServer srv
+    pure <| ((wireCodec.serverMiddleware svc.sessionApi).andThen
+      (compile authCfg svc.toProtocolCodec)).apply backend
 
 /-- Standard HMAC/keyed-token session backend wiring `AuthInfra`, `Auth.compile`, and
 `bearerServerMiddleware`. -/
@@ -183,18 +204,30 @@ def hmac {S Id Time : Type} [LE Time] [DecidableLE Time]
     (bearer : BearerConfig := {})
     (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedToken)
     (onStartup : IO Unit := pure ()) :
-    SessionAuth svc where
-  bearer := bearer
-  onStartup := onStartup
-  buildSession srv := do
-    let infra : AuthInfra IO S Id Time KeyedToken (SealError DecodeError) :=
-      { clock := ⟨fun _ ↦ clock⟩
-        nullifier
-        issue
-        verify := ⟨fun tok ↦ pure (sealer.verify tok)⟩ }
-    let backend := infra.withServer srv
-    pure <| ((bearerServerMiddleware svc.sessionApi bearer tokCodec).andThen
-      (compile authCfg svc.toProtocolCodec)).apply backend
+    SessionAuth svc :=
+  SessionAuth.hmacWith authCfg clock nullifier issue sealer (bearer.wireCodec tokCodec) onStartup
+
+/-- Standard HMAC/keyed-token session backend wiring `AuthInfra`, `Auth.compile`, and
+`cookieServerMiddleware` (`WWW-Authenticate` omitted on `401`). -/
+def hmacCookie {S Id Time : Type} [LE Time] [DecidableLE Time]
+    {svc : VerifiedService S} (authCfg : AuthConfig S Time)
+    (clock : IO Time) (nullifier : Handler IO (NullifierE Id Time))
+    (issue : Handler IO (IssueE S Time KeyedToken))
+    (sealer : Sealer (TokenClaims S Id Time) KeyedToken Unit (SealError DecodeError))
+    (cookie : CookieConfig := {})
+    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedToken)
+    (onStartup : IO Unit := pure ()) :
+    SessionAuth svc :=
+  SessionAuth.hmacWith authCfg clock nullifier issue sealer (cookie.wireCodec tokCodec) onStartup
+
+/-- Shared HMAC `KeyRing` backend builder constructing `Sealer.hmacKeyRing` and pruning expired
+nullifiers on startup. -/
+def hmacKeyRingWith {S : Type} [HasSchema S] {svc : VerifiedService S}
+    (authCfg : AuthConfig S Nat) (keyRing : KeyRing) (store : TokenStore IO Nat Nat)
+    (clock : IO Nat) (wireCodec : TokenWireCodec KeyedToken) : SessionAuth svc :=
+  let sealer := Sealer.hmacKeyRing keyRing (ByteCodec.binary (TokenClaims S Nat Nat))
+  SessionAuth.hmacWith authCfg clock store.nullifier (store.issueHandler sealer (fun _ ↦ pure ()))
+    sealer wireCodec (onStartup := do let _ ← store.pruneExpired (← clock))
 
 /-- Turnkey HMAC `KeyRing` session backend constructing `Sealer.hmacKeyRing` internally, wiring
 `store : TokenStore IO Nat Nat`, and pruning expired nullifiers on startup. -/
@@ -204,9 +237,17 @@ def hmacKeyRing {S : Type} [HasSchema S] {svc : VerifiedService S}
     (bearer : BearerConfig := {})
     (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedToken) :
     SessionAuth svc :=
-  let sealer := Sealer.hmacKeyRing keyRing (ByteCodec.binary (TokenClaims S Nat Nat))
-  SessionAuth.hmac authCfg clock store.nullifier (store.issueHandler sealer (fun _ ↦ pure ()))
-    sealer bearer tokCodec (onStartup := do let _ ← store.pruneExpired (← clock))
+  SessionAuth.hmacKeyRingWith authCfg keyRing store clock (bearer.wireCodec tokCodec)
+
+/-- Turnkey HMAC `KeyRing` session-cookie backend constructing `Sealer.hmacKeyRing` internally,
+wiring `store : TokenStore IO Nat Nat`, and pruning expired nullifiers on startup. -/
+def hmacKeyRingCookie {S : Type} [HasSchema S] {svc : VerifiedService S}
+    (authCfg : AuthConfig S Nat) (keyRing : KeyRing) (store : TokenStore IO Nat Nat)
+    (clock : IO Nat := PolyFunServer.Http.systemSecondsClock)
+    (cookie : CookieConfig := {})
+    (tokCodec : TokenTextCodec KeyedToken := TokenTextCodec.keyedToken) :
+    SessionAuth svc :=
+  SessionAuth.hmacKeyRingWith authCfg keyRing store clock (cookie.wireCodec tokCodec)
 
 end SessionAuth
 

@@ -521,7 +521,6 @@ private def decodeReqSlot? (e : Expr) : MetaM (Option ReqSlot) := do
     match slE.getAppFnArgs with
     | (``ReqSlot.query, #[s]) => return some (.query (← decodeStr s))
     | (``ReqSlot.header, #[s]) => return some (.header (← decodeStr s))
-    | (``ReqSlot.cookie, #[s]) => return some (.cookie (← decodeStr s))
     | (``ReqSlot.body, #[]) => return some .body
     | _ => return none
   | _ => return none
@@ -572,7 +571,6 @@ private def extractParts (partsE : Expr) (pfx : List String) (pfxBad : List Stri
         | some (.capture n), _ => s!"invalid capture name \"{n}\""
         | some (.captureAll n), _ => s!"invalid catch-all name \"{n}\""
         | _, some (.header n) => s!"invalid header name \"{n}\""
-        | _, some (.cookie n) => s!"invalid cookie name \"{n}\""
         | _, _ => "invalid route part"
       bad := bad.push desc
   return (pat.toList, slots.toList, bad.toList)

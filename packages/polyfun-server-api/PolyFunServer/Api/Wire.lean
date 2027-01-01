@@ -346,7 +346,7 @@ def stripAddressPort (addr : String) : Option String :=
       | _ => some s
     host?.bind fun h ↦ (parseIpAddr h).map toString
 
-/-! ## Shared delimiter splitting and `Cookie` request-header lookup -/
+/-! ## Shared delimiter splitting and percent-encoding lemmas -/
 
 /-- Split a character list at the first occurrence of `sep`. -/
 def splitFirstChar (sep : Char) : List Char → Option (List Char × List Char)
@@ -372,46 +372,6 @@ theorem splitFirstChar_eq_none_of_not_mem (sep : Char) :
     simp only [List.mem_cons, not_or] at h
     have hne : (c == sep) = false := beq_eq_false_iff_ne.mpr (Ne.symm h.1)
     simp [splitFirstChar, hne, splitFirstChar_eq_none_of_not_mem sep cs h.2]
-
-/-- Validate a cookie name: non-empty and consisting solely of RFC 9110 `tchar` characters. -/
-abbrev validCookieName : String → Bool :=
-  validHttpToken
-
-/-- Validated non-empty RFC 9110 `tchar` cookie name. Synthesizes lawful `HasAtom` and
-`HasSchema` instances automatically via the generic subtype instances. -/
-abbrev CookieName : Type :=
-  { s : String // validCookieName s = true }
-
-/-- Parse a single `name=value` cookie pair, trimming surrounding ASCII whitespace and enforcing
-`validCookieName name`. -/
-def parseCookiePair? (raw : String) : Option (String × String) :=
-  match splitFirstChar '=' (trimAsciiWs raw).toList with
-  | none => none
-  | some (k, v) =>
-    let name := trimAsciiWs (String.ofList k)
-    if validCookieName name then some (name, trimAsciiWs (String.ofList v))
-    else none
-
-/-- Parse a `Cookie` request header into `(name, rawValue)` pairs. -/
-def parseCookieHeader (raw : String) : List (String × String) :=
-  (PolyFunServer.Schema.splitOnChar ';' raw.toList).filterMap fun seg ↦
-    parseCookiePair? (String.ofList seg)
-
-/-- Look up the first cookie named `name` across all `Cookie` request headers. -/
-def lookupCookie (headers : List (String × String)) (name : String) : Option String :=
-  (lookupHeaderAll headers "cookie").findSome? fun raw ↦
-    ((parseCookieHeader raw).find? fun p ↦ p.1 == name).map Prod.snd
-
-/-- `"cookie"` is already a normalized lowercase header name. -/
-theorem norm_cookie : normalizeHeaderName "cookie" = "cookie" := by decide
-
-/-- Looking up a cookie skips any non-`cookie` header. -/
-theorem lookupCookie_cons_nonCookie {k name : String} (v : String)
-    (rest : List (String × String)) (hne : normalizeHeaderName k ≠ "cookie") :
-    lookupCookie ((k, v) :: rest) name = lookupCookie rest name := by
-  have hne' : normalizeHeaderName k ≠ normalizeHeaderName "cookie" := by
-    simpa [norm_cookie] using hne
-  simp [lookupCookie, lookupHeaderAll_cons_of_ne v rest hne']
 
 /-- Any non-unreserved ASCII character other than `'%'` and uppercase hex digits never occurs in
 `percentEncode s`. -/

@@ -203,8 +203,6 @@ def EndpointDoc.formatRow (doc : EndpointDoc) (methodWidth : Nat := 7)
       else [s!"query=[{String.intercalate "," doc.queryParams}]"]) ++
     (if doc.headers.isEmpty then []
       else [s!"headers=[{String.intercalate "," doc.headers}]"]) ++
-    (if doc.cookies.isEmpty then []
-      else [s!"cookies=[{String.intercalate "," doc.cookies}]"]) ++
     (if doc.hasBody then ["body"] else [])
   let metaPart := if extras.isEmpty then "" else "  " ++ String.intercalate " " extras
   let sumPart := match doc.summary with
@@ -240,7 +238,7 @@ def Scalar.toJsonSchema (s : Scalar) (c : ScalarConstraints := {}) : Json :=
   IntrospectInternal.applyScalarConstraints c base
 
 /-- Export a `Scalar` descriptor as used in text positions (path captures, query parameters,
-headers, and cookies), where `.unit` encodes to the empty string `""`. -/
+and headers), where `.unit` encodes to the empty string `""`. -/
 def Scalar.toTextJsonSchema (s : Scalar) (c : ScalarConstraints := {}) : Json :=
   match s with
   | .unit => IntrospectInternal.applyScalarConstraints c
@@ -382,11 +380,6 @@ def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOption
       [ ("kind", Json.str "withHeader"), ("header", Json.str name)
       , ("schema", Scalar.toTextJsonSchema atom constraints)
       , ("inner", ResponseSchema.toJsonSchema inner opts) ]
-  | .withSetCookie name atom inner constraints =>
-    Json.mkObj
-      [ ("kind", Json.str "withSetCookie"), ("cookie", Json.str name)
-      , ("schema", Scalar.toTextJsonSchema atom constraints)
-      , ("inner", ResponseSchema.toJsonSchema inner opts) ]
   | .negotiated jsonSchema =>
     Json.mkObj
       [ ("kind", Json.str "negotiated")
@@ -404,6 +397,16 @@ def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOption
 
 /-! ## OpenAPI 3.1.0 export -/
 
+/-- OpenAPI 3.1.0 security scheme descriptor for session-authenticated services. -/
+inductive OpenApiSecurity : Type where
+  /-- Emit no `securitySchemes`. -/
+  | none
+  /-- HTTP Bearer authentication (`type: "http", scheme: "bearer"`). -/
+  | bearer (schemeName : String := "bearerAuth")
+  /-- HTTP Cookie authentication (`type: "apiKey", in: "cookie"`). -/
+  | cookie (cookieName : String := "session") (schemeName : String := "cookieAuth")
+  deriving DecidableEq, Repr
+
 /-- Format a static `PathSeg` list as an OpenAPI 3.1 path template (e.g. `"/items/{id}"`). -/
 def formatOpenApiPath (segs : List PathSeg) : String :=
   "/" ++ String.intercalate "/" (segs.map fun
@@ -413,12 +416,28 @@ def formatOpenApiPath (segs : List PathSeg) : String :=
 
 namespace IntrospectInternal
 
+/-- Return the OpenAPI security scheme name, if enabled. -/
+def securitySchemeName? : OpenApiSecurity → Option String
+  | .none => none
+  | .bearer schemeName => some schemeName
+  | .cookie _ schemeName => some schemeName
+
+/-- Render an OpenAPI `components.securitySchemes` entry, if enabled. -/
+def securitySchemeEntry? : OpenApiSecurity → Option (String × Json)
+  | .none => none
+  | .bearer schemeName =>
+    some (schemeName, Json.mkObj [("type", Json.str "http"), ("scheme", Json.str "bearer")])
+  | .cookie cookieName schemeName =>
+    some (schemeName, Json.mkObj
+      [ ("type", Json.str "apiKey")
+      , ("in", Json.str "cookie")
+      , ("name", Json.str cookieName) ])
+
 /-- Convert a `ParamLoc` to its OpenAPI `"in"` value. -/
 def paramLocStr : ParamLoc → String
   | .path => "path"
   | .query => "query"
   | .header => "header"
-  | .cookie => "cookie"
 
 /-- Build an OpenAPI 3.1 parameter object from open `PartParamMeta`, preserving constraints. -/
 def openApiParam (p : PartParamMeta) : Json :=
@@ -446,46 +465,37 @@ def openApiRequestBody (b : PartBodyMeta) (opts : JsonEncodingOptions := {}) : J
     [ ("required", Json.bool b.required)
     , ("content", Json.mkObj [(b.contentType, Json.mkObj [("schema", schema)])]) ]
 
-/-- Peel response headers, cookie names, and error schemas into OpenAPI 3.1 response fields. -/
+/-- Peel response headers and error schemas into OpenAPI 3.1 response fields. -/
 def openApiRespParts (rs : ResponseSchema) (opts : JsonEncodingOptions := {}) :
-    List (String × Json) × List String × Option Json × List Json :=
+    List (String × Json) × Option Json × List Json :=
   match rs with
-  | .empty => ([], [], none, [])
+  | .empty => ([], none, [])
   | .json s =>
-    ([], [], some (Json.mkObj [("application/json",
+    ([], some (Json.mkObj [("application/json",
       Json.mkObj [("schema", Schema.toJsonSchema s opts)])]), [])
   | .plainText =>
-    ([], [], some (Json.mkObj [("text/plain; charset=utf-8",
+    ([], some (Json.mkObj [("text/plain; charset=utf-8",
       Json.mkObj [("schema", Scalar.toJsonSchema .string)])]), [])
   | .withHeader name atom inner c =>
-    let (hdrs, cookies, content?, errs) := openApiRespParts inner opts
+    let (hdrs, content?, errs) := openApiRespParts inner opts
     let hdrs' := if hdrs.any (·.1 == name) then hdrs
       else (name, Json.mkObj [("schema", Scalar.toTextJsonSchema atom c)]) :: hdrs
-    (hdrs', cookies, content?, errs)
-  | .withSetCookie name _ inner _ =>
-    let (hdrs, cookies, content?, errs) := openApiRespParts inner opts
-    (hdrs, name :: cookies, content?, errs)
+    (hdrs', content?, errs)
   | .negotiated js =>
-    ([], [], some (Json.mkObj
+    ([], some (Json.mkObj
       [ ("application/json", Json.mkObj [("schema", Schema.toJsonSchema js opts)])
       , ("text/plain; charset=utf-8", Json.mkObj [("schema", Scalar.toJsonSchema .string)]) ]),
       [])
   | .fallible errS okS =>
-    let (hdrs, cookies, content?, errs) := openApiRespParts okS opts
-    (hdrs, cookies, content?, Schema.toJsonSchema errS opts :: errs)
+    let (hdrs, content?, errs) := openApiRespParts okS opts
+    (hdrs, content?, Schema.toJsonSchema errS opts :: errs)
 
-/-- Build the OpenAPI 3.1 `responses` object for an endpoint, merging repeated `set-cookie`
-headers into a single string-typed header entry. -/
+/-- Build the OpenAPI 3.1 `responses` object for an endpoint. -/
 def openApiResponses (status : Std.Http.Status) (resp : ResponseSchema)
     (opts : JsonEncodingOptions := {}) : Json :=
-  let (hdrs, cookies, content?, errs) := openApiRespParts resp opts
-  let scHdr := if cookies.isEmpty then []
-    else [("set-cookie", Json.mkObj
-      [ ("description", Json.str ("Cookies: " ++ String.intercalate ", " cookies))
-      , ("schema", Scalar.toJsonSchema .string) ])]
-  let allHdrs := hdrs ++ scHdr
+  let (hdrs, content?, errs) := openApiRespParts resp opts
   let okFields := [("description", Json.str s!"HTTP {status.toCode}")] ++
-    (if allHdrs.isEmpty then [] else [("headers", Json.mkObj allHdrs)]) ++
+    (if hdrs.isEmpty then [] else [("headers", Json.mkObj hdrs)]) ++
     content?.toList.map fun c ↦ ("content", c)
   let errEntry := match errs with
     | [] => []
@@ -501,17 +511,20 @@ def openApiResponses (status : Std.Http.Status) (resp : ResponseSchema)
 
 /-- Build a single OpenAPI 3.1 operation object for a mounted endpoint. -/
 def openApiOperation (parts : List RoutePart) (status : Std.Http.Status)
-    (resp : ResponseSchema) (info : EndpointMeta) (secured : Bool)
+    (resp : ResponseSchema) (info : EndpointMeta) (security : OpenApiSecurity)
     (opts : JsonEncodingOptions := {}) : Json :=
   let params := (parts.filterMap fun p ↦ p.doc.param?.map openApiParam).toArray
   let body? := (parts.findSome? fun p ↦ p.doc.body?).map (openApiRequestBody · opts)
+  let secField := match securitySchemeName? security with
+    | some sn => [("security", Json.arr #[Json.mkObj [(sn, Json.arr #[])]])]
+    | none => []
   let fields :=
     [("responses", openApiResponses status resp opts)] ++
     info.summary.toList.map (fun s ↦ ("summary", Json.str s)) ++
     (if info.tags.isEmpty then [] else [("tags", Json.arr (info.tags.map Json.str).toArray)]) ++
     (if params.isEmpty then [] else [("parameters", Json.arr params)]) ++
     body?.toList.map (fun b ↦ ("requestBody", b)) ++
-    (if secured then [("security", Json.arr #[Json.mkObj [("bearerAuth", Json.arr #[])]])] else [])
+    secField
   Json.mkObj fields
 
 /-- Group `(path, methodLower, operation)` entries into an OpenAPI `paths` object, keeping the
@@ -527,13 +540,10 @@ def buildOpenApiPaths (ops : List (String × String × Json)) : Json :=
 
 /-- Assemble a complete OpenAPI 3.1.0 document from path operations. -/
 def assembleOpenApi (title version : String) (ops : List (String × String × Json))
-    (hasSecurity : Bool) : Json :=
-  let components :=
-    if hasSecurity then
-      [("components", Json.mkObj [("securitySchemes", Json.mkObj
-        [("bearerAuth", Json.mkObj
-          [ ("type", Json.str "http"), ("scheme", Json.str "bearer") ])])])]
-    else []
+    (security : OpenApiSecurity := .bearer) : Json :=
+  let components := match securitySchemeEntry? security with
+    | some entry => [("components", Json.mkObj [("securitySchemes", Json.mkObj [entry])])]
+    | none => []
   Json.mkObj
     ([ ("openapi", Json.str "3.1.0")
      , ("jsonSchemaDialect", Json.str "https://json-schema.org/draft/2020-12/schema")
@@ -542,11 +552,12 @@ def assembleOpenApi (title version : String) (ops : List (String × String × Js
 
 /-- Convert a list of mounted endpoints into OpenAPI `(path, method, operation)` triples. -/
 def mountedToOps {S_in S_out : Type} (eps : List (MountedEndpoint S_in S_out))
-    (secured : Bool) (opts : JsonEncodingOptions := {}) : List (String × String × Json) :=
+    (security : OpenApiSecurity := .bearer) (opts : JsonEncodingOptions := {}) :
+    List (String × String × Json) :=
   eps.map fun m ↦
     let p := formatOpenApiPath (RequestSpec.pathPattern m.parts)
     let meth := (toString m.ep.method).toLower
-    let op := openApiOperation m.parts m.ep.status m.ep.respSchema m.ep.info secured opts
+    let op := openApiOperation m.parts m.ep.status m.ep.respSchema m.ep.info security opts
     (p, meth, op)
 
 end IntrospectInternal
@@ -555,24 +566,26 @@ end IntrospectInternal
 def ApiSpec.toOpenApi {S_in S_out : Type} (title version : String)
     (api : ApiSpec S_in S_out) (opts : JsonEncodingOptions := {})
     (secured : Bool := false) : Json :=
+  let security : OpenApiSecurity := if secured then .bearer else .none
   IntrospectInternal.assembleOpenApi title version
-    (IntrospectInternal.mountedToOps api.endpoints secured opts) secured
+    (IntrospectInternal.mountedToOps api.endpoints security opts) security
 
 /-- Export a `VerifiedService` as a unified OpenAPI 3.1.0 document marking session routes with
-`bearerAuth` security. -/
+the configured `OpenApiSecurity` scheme (default `bearerAuth`). -/
 def VerifiedService.toOpenApi {S : Type} (title version : String)
-    (svc : VerifiedService S) (opts : JsonEncodingOptions := {}) : Json :=
-  let hasSec := !svc.sessionApi.endpoints.isEmpty
-  let ops := IntrospectInternal.mountedToOps svc.publicApi.endpoints false opts ++
-    IntrospectInternal.mountedToOps svc.sessionApi.endpoints true opts
-  IntrospectInternal.assembleOpenApi title version ops hasSec
+    (svc : VerifiedService S) (opts : JsonEncodingOptions := {})
+    (security : OpenApiSecurity := .bearer) : Json :=
+  let sec := if svc.sessionApi.endpoints.isEmpty then .none else security
+  let ops := IntrospectInternal.mountedToOps svc.publicApi.endpoints .none opts ++
+    IntrospectInternal.mountedToOps svc.sessionApi.endpoints sec opts
+  IntrospectInternal.assembleOpenApi title version ops sec
 
 /-- Export a `VerifiedServiceGroup` as a unified OpenAPI 3.1.0 document. -/
 def VerifiedServiceGroup.toOpenApi {S : Type} {G₁ G₂ : Type 1}
     [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
     (title version : String) (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
-    (opts : JsonEncodingOptions := {}) : Json :=
-  svc.toVerifiedService.toOpenApi title version opts
+    (opts : JsonEncodingOptions := {}) (security : OpenApiSecurity := .bearer) : Json :=
+  svc.toVerifiedService.toOpenApi title version opts security
 
 /-! ## State-machine graph exporters -/
 

@@ -36,9 +36,6 @@ inductive ResponseSchema : Type where
   /-- Response augmented with a typed header and optional scalar constraints. -/
   | withHeader (name : String) (atom : Scalar) (inner : ResponseSchema)
       (constraints : ScalarConstraints := {})
-  /-- Response augmented with a typed `Set-Cookie` header and optional scalar constraints. -/
-  | withSetCookie (name : String) (atom : Scalar) (inner : ResponseSchema)
-      (constraints : ScalarConstraints := {})
   /-- Negotiated response returning either JSON or plain text. -/
   | negotiated (jsonSchema : Schema)
   /-- Fallible response returning either a typed error schema (non-2xx) or `okSchema` (2xx). -/

@@ -44,21 +44,31 @@ private inductive Phase where
 
 private abbrev demoApi : ApiSpec Phase :=
   ApiSpec.when (fun | .anon => true | _ => false) (.ep <|
-    "login" :> Cookie "sid" (Option String) :> Body String :>
-      Post (WithSetCookie "sid" String {} PlainText)
+    "login" :> Body String :>
+      Post (WithHeader "x-session" String PlainText)
       |>.consume (fun _ _ ↦ .anon) |>.withSummary "Start session")
   :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
     "items" :> Capture "id" Nat :> Query "v" (Option Nat) :> Header "X-Req" (Option String) :>
       Get PlainText |>.consume (fun u _ ↦ .authed u) |>.withSummary "Fetch\nitem")
   :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
     "files" :> CaptureAll "rest" String :> Query "dl" Bool :> Query "tag" (List String) :>
-      Header "X-Key" String :> Header "X-Extra" (List String) :> Cookie "sid" String :>
+      Header "X-Key" String :> Header "X-Extra" (List String) :>
       Body UrlEncodedForm :> Post PlainText |>.consume (fun u _ ↦ .authed u))
   :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
     "upload" :> Body MultipartForm :> Post PlainText |>.consume (fun u _ ↦ .authed u))
   :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
     "raw" :> RawBody "application/octet-stream" :> Post PlainText
       |>.consume (fun u _ ↦ .authed u))
+
+private abbrev demoSvc : VerifiedService Phase :=
+  { init := .anon
+    publicApi := .ep ("health" :> Get PlainText)
+    sessionApi :=
+      ApiSpec.when (fun | .anon => true | _ => false) (.ep <|
+        "login" :> Body String :> Post (WithHeader "x-session" String PlainText)
+          |>.consume (fun _ _ ↦ .anon))
+      :<|> ApiSpec.guard (fun | .authed u => some u | _ => none) (.ep <|
+        "items" :> Capture "id" Nat :> Get PlainText |>.consume (fun u _ ↦ .authed u)) }
 
 private def internalUnionSchema : Schema :=
   .tagged <|
@@ -144,8 +154,6 @@ private def recordAndUnionSpec : Spec :=
         .ok "text/plain; charset=utf-8")
       expect ((ResponseSchema.toJsonSchema (.withHeader "x-id" .nat .empty)).getObjValAs?
         String "header" == .ok "x-id")
-      expect ((ResponseSchema.toJsonSchema (.withSetCookie "sid" .string .plainText)).getObjValAs?
-        String "cookie" == .ok "sid")
       expect (containsSubstr (ResponseSchema.toJsonSchema (.negotiated (.scalar .bool))).compress
         "\"variants\"")
       expect (containsSubstr
@@ -159,14 +167,10 @@ private def manifestAndTableSpec : Spec :=
       expect (containsSubstr emptyTbl "METHOD" && (emptyTbl.splitOn "\n").length == 1)
       let tbl := demoApi.formatRouteTable
       expect (containsSubstr tbl "POST" && containsSubstr tbl "/login" &&
-        containsSubstr tbl "cookies=[sid]" && containsSubstr tbl "body" &&
+        containsSubstr tbl "body" &&
         containsSubstr tbl "Start session" && containsSubstr tbl "Fetch item" &&
         containsSubstr tbl "/items/:id" && containsSubstr tbl "query=[v]" &&
         containsSubstr tbl "headers=[x-req]")
-      let cookiesOk := match demoApi.describe with
-        | loginDoc :: itemDoc :: _ => loginDoc.cookies == ["sid"] && itemDoc.cookies == []
-        | _ => false
-      expect cookiesOk
     it "exports OpenAPI 3.1.0 and activeRoutesFrom" do
       let m := demoApi.toOpenApi "demo" "1.0.0"
       let txt := m.compress
@@ -176,16 +180,22 @@ private def manifestAndTableSpec : Spec :=
         containsSubstr txt "https://json-schema.org/draft/2020-12/schema" &&
         containsSubstr txt "\"/items/{id}\"" && containsSubstr txt "\"/files/{rest}\"" &&
         containsSubstr txt "\"in\":\"header\"" && containsSubstr txt "\"x-req\"" &&
-        containsSubstr txt "\"in\":\"cookie\"" && containsSubstr txt "\"x-key\"" &&
+        containsSubstr txt "\"x-key\"" &&
         containsSubstr txt "\"application/x-www-form-urlencoded\"" &&
         containsSubstr txt "\"multipart/form-data\"" &&
         containsSubstr txt "\"contentMediaType\":\"application/octet-stream\"" &&
         containsSubstr txt "\"required\":false")
-      let scResp := IntrospectInternal.openApiResponses .ok
-        (.withSetCookie "a" .int (.withSetCookie "b" .string .empty) {})
-      expect (containsSubstr scResp.compress "\"set-cookie\"" &&
-        containsSubstr scResp.compress "Cookies: a, b" &&
-        containsSubstr scResp.compress "\"type\":\"string\"")
+      let cookieJson := demoSvc.toOpenApi "demo" "1.0.0" (security := .cookie "sid")
+      let cookieDoc := cookieJson.compress
+      let pubNoSec := match (cookieJson.getObjVal? "paths").bind (·.getObjVal? "/health")
+          |>.bind (·.getObjVal? "get") with
+        | .ok op => match op.getObjVal? "security" with | .error _ => true | .ok _ => false
+        | .error _ => false
+      expect (pubNoSec &&
+        containsSubstr cookieDoc "\"type\":\"apiKey\"" &&
+        containsSubstr cookieDoc "\"in\":\"cookie\"" &&
+        containsSubstr cookieDoc "\"name\":\"sid\"" &&
+        containsSubstr cookieDoc "\"cookieAuth\":[]")
       let nesSch := (inferInstance : HasResponseSchema .ok NonEmptyString).responseSchema
       expect (containsSubstr (nesSch.toJsonSchema.compress) "\"minLength\":1")
       let active := demoApi.activeRoutesFrom [("anon", .anon), ("authed", .authed 1)]

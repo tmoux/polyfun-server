@@ -8,7 +8,6 @@ import PolyFunServer.ApiTest.TrieRouter
 # Property-based tests for `PolyFunServer.Api`
 
 Exercises `Plausible.Testable.checkIO` with fixed CI seeds over:
-* `SetCookie` round-trips and arbitrary-string header fuzzing.
 * `UrlEncodedForm` and `MultipartForm` round-trips and arbitrary-byte fuzzing.
 * Content-negotiation (`parseQuality?`, `parseMediaRange?`, `negotiateMediaType`) fuzzing.
 * RFC 6901 / URI-fragment escaping (`escapeJsonPointerUri`).
@@ -34,19 +33,6 @@ private def checkPlausible (p : Prop) (seed : Nat) (numInst : Nat := 150) (maxSi
 
 private def safeAttrOf (raw : String) : String :=
   String.ofList (raw.toList.filter fun c ↦ c.toNat ≥ 0x20 && c.toNat < 0x7f && c != ';')
-
-private def safeCookieNameOf (xs : List Nat) : String :=
-  let pool : List Char := ['a', 'z', '0', '-', '_', '.', 'A']
-  match xs with
-  | [] => "sid"
-  | _ => String.ofList (xs.map fun i ↦ pool.getD (i % pool.length) 'a')
-
-private def sameSiteOf (n : Nat) : Option SameSite :=
-  match n % 4 with
-  | 0 => none
-  | 1 => some .strict
-  | 2 => some .lax
-  | _ => some .none
 
 private def buildMethod (n : Nat) : Std.Http.Method :=
   match n % 6 with
@@ -83,62 +69,6 @@ private def buildQuery (n : Nat) (s : String) : List (String × Option String) :
   | 0 => []
   | 1 => [("q", some s)]
   | _ => [("active", some "true")]
-
-private def checkSetCookieRt (nameIdx : List Nat) (val path dom : String) (age : Option Int)
-    (ho sec : Bool) (ss : Nat) : Bool :=
-  let p := safeAttrOf path
-  let d := safeAttrOf dom
-  let sc : SetCookie :=
-    { name := safeCookieNameOf nameIdx
-      value := val
-      attrs :=
-        { path := if p.isEmpty then none else some p
-          domain := if d.isEmpty then none else some d
-          maxAge := age
-          httpOnly := ho
-          secure := sec
-          sameSite := sameSiteOf ss } }
-  if !validCookieAttrValue p || !validCookieAttrValue d then
-    (sc.encodeHeader?).toOption.isNone
-  else
-    match sc.encodeHeader? with
-    | .error _ => false
-    | .ok hdr => (SetCookie.decodeHeader hdr).toOption == some sc
-
-private def checkCookieFuzz (raw : String) : Bool :=
-  let pairOk :=
-    match parseCookiePair? raw with
-    | none => true
-    | some (k, _) => validCookieName k
-  let hdrOk := (parseCookieHeader raw).all fun (k, _) ↦ validCookieName k
-  let setOk :=
-    match SetCookie.decodeHeader raw with
-    | .error _ => true
-    | .ok sc => validCookieName sc.name
-  pairOk && hdrOk && setOk
-
-private def cookiePropSpec : Spec :=
-  describe "Cookie properties" do
-    it "rejects leading and trailing whitespace in SetCookie attributes" do
-      let badPath : SetCookie := { name := "sid", value := "v", attrs := { path := some " /app" } }
-      let badDom : SetCookie :=
-        { name := "sid", value := "v", attrs := { domain := some "a.com " } }
-      let okPath : SetCookie := { name := "sid", value := "v", attrs := { path := some "/a b" } }
-      shouldBe badPath.encodeHeader?.toOption none
-      shouldBe badDom.encodeHeader?.toOption none
-      match okPath.encodeHeader? with
-      | .ok hdr => shouldBe (SetCookie.decodeHeader hdr).toOption (some okPath)
-      | .error e => fail s!"unexpected encodeHeader? error: {repr e}"
-    it "round-trips valid SetCookie headers" do
-      checkPlausible
-        (∀ (nameIdx : List Nat) (val path dom : String) (age : Option Int)
-            (ho sec : Bool) (ss : Nat),
-          checkSetCookieRt nameIdx val path dom age ho sec ss = true)
-        (seed := 3001) (numInst := 150) (maxSize := 24)
-    it "ensures parsed cookie names always satisfy validCookieName" do
-      checkPlausible
-        (∀ raw : String, checkCookieFuzz raw = true)
-        (seed := 3002) (numInst := 200) (maxSize := 48)
 
 private def checkFormFuzz (raw : List UInt8) : Bool :=
   match decodeFormUrlEncoded ⟨raw.toArray⟩ with
@@ -261,7 +191,6 @@ private def trieParityPropSpec : Spec :=
 /-- `LSpec` property-based test suite for `PolyFunServer.Api`. -/
 def spec : Spec :=
   describe "Api Properties" do
-    cookiePropSpec
     formPropSpec
     negAndPointerPropSpec
     trieParityPropSpec
