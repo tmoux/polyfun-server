@@ -5,8 +5,8 @@ import PolyFunServer.Throttle
 /-!
 # Property-based tests for `PolyFunServer.Throttle`
 
-Exercises `Plausible.Testable.checkIO` with fixed CI seeds over `stepBounded`, `runTraceBounded`,
-and their correspondence with the unbounded reference `step`.
+Exercises `Plausible.Testable.checkIO` with fixed CI seeds over `BoundedWindow.step`,
+`BoundedWindow.runTrace`, and their correspondence with `FixedWindow.step`.
 -/
 
 namespace PolyFunServer.ThrottleTest.Property
@@ -40,22 +40,23 @@ private def sortByWindow (reqs : List (Nat × Nat × Nat)) : List (Nat × String
 private def checkBoundedVsUnbounded (cfg : FixedWindowConfig Nat Nat) (maxKeys : Nat)
     (reqs : List (Nat × String × Nat)) : Bool :=
   let go := reqs.foldl
-    (fun (acc : Bool × BoundedWindowState String Nat × WindowState String Nat) (now, k, cost) ↦
+    (fun (acc : Bool × BoundedWindow.State String Nat × FixedWindow.State String Nat)
+         (now, k, cost) ↦
       let (ok, bs, ws) := acc
-      let (db, bs') := stepBounded cfg maxKeys now k cost bs
-      let (du, ws') := step cfg ws now k cost
+      let (db, bs') := BoundedWindow.step cfg maxKeys now k cost bs
+      let (du, ws') := FixedWindow.step cfg ws now k cost
       let eq := db == du
       (ok && eq && bs'.entries.size ≤ maxKeys, bs', ws'))
-    (true, {}, WindowState.empty)
+    (true, {}, FixedWindow.empty)
   go.1
 
 private def checkAdmittedBound (cfg : FixedWindowConfig Nat Nat) (maxKeys : Nat)
     (reqs : List (Nat × String × Nat)) : Bool :=
-  let (out, bs') := runTraceBounded cfg maxKeys {} reqs
+  let (out, bs') := BoundedWindow.runTrace cfg maxKeys {} reqs
   let keys := reqs.map (fun r ↦ r.2.1) |>.eraseDups
   let wins := reqs.map (fun r ↦ cfg.windowOf r.1) |>.eraseDups
   let allWithin := keys.all fun k ↦
-    wins.all fun w ↦ admittedCostInWindow cfg k w out ≤ cfg.limit
+    wins.all fun w ↦ FixedWindow.admittedCostInWindow cfg k w out ≤ cfg.limit
   allWithin && bs'.entries.size ≤ maxKeys
 
 private def boundedPropSpec : Spec :=
@@ -71,7 +72,7 @@ private def boundedPropSpec : Spec :=
         (∀ (lim : Nat) (maxK : Nat) (reqs : List (Nat × Nat × Nat)),
           let cfg := FixedWindowConfig.perMillis (lim % 8 + 1) 10
           let mk := maxK % 4
-          let (_, bs') := runTraceBounded cfg mk {} (sortByWindow reqs)
+          let (_, bs') := BoundedWindow.runTrace cfg mk {} (sortByWindow reqs)
           bs'.entries.size ≤ mk)
         (seed := 4002) (numInst := 200) (maxSize := 28)
     it "keeps admitted cost <= limit for every key and window on monotone traces" do

@@ -165,7 +165,7 @@ private def acquireSlotAsync {t : Type} (pool : TransportPool t) (deadlineMs? : 
       try pure (.ok (← Async.ofPurePromise (pure prom)))
       catch _ => pure (.error (.ioError "HTTP connection pool is closed"))
     let waitRes ←
-      try withTimeout eff? pTask
+      try raceAsyncTimeout eff? pTask
       catch err =>
         let _ ← (cancelWaiter pool wid prom .timedOut : IO _)
         throw err

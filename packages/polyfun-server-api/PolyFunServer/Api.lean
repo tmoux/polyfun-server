@@ -16,10 +16,10 @@ public import PolyFunServer.Api.Route
 public import PolyFunServer.Api.Soundness
 public import PolyFunServer.Api.TrieRouter
 public import PolyFunServer.Api.Policy
-public import PolyFunServer.Api.Middleware
+public import PolyFunServer.Api.WireBridge
 public import PolyFunServer.Api.Derive
 public import PolyFunServer.Api.Verify
-public import PolyFunServer.Api.Syntax
+public import PolyFunServer.Api.DSL
 
 /-!
 # `polyfun-server-api`

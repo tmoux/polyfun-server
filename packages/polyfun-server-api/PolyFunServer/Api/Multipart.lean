@@ -54,7 +54,7 @@ def lookupParts (form : MultipartForm) (name : String) : List MultipartPart :=
 end MultipartForm
 
 /-- Returns `true` iff a multipart header value contains no CR, LF, or NUL bytes. -/
-def validMultipartHeaderValue (s : String) : Bool :=
+def isValidMultipartHeaderValue (s : String) : Bool :=
   s.toList.all fun c ↦ c != '\r' && c != '\n' && c != '\x00'
 
 /-- Escape a string for inclusion inside an HTTP double-quoted parameter value, stripping CR, LF,
@@ -116,6 +116,8 @@ def extractMultipartBoundary (contentType : String) : Option String :=
     else
       params.findSome? fun seg ↦
         (parseQuotedParam? seg "boundary").filter fun u ↦ !u.isEmpty && u.length ≤ 70
+
+namespace MultipartInternal
 
 /-- Compare `needle` against the slice of `haystack` starting at `start` without allocating. -/
 def bytesEqualAt (haystack needle : ByteArray) (start : Nat) : Bool :=
@@ -185,14 +187,17 @@ decreasing_by
 def bytesContain (haystack needle : ByteArray) : Bool :=
   (findBytesAt haystack needle 0).isSome
 
+end MultipartInternal
+
 /-- Check whether a candidate boundary byte string is absent from every part of `form`. -/
-def boundaryFree (form : MultipartForm) (candidate : String) : Bool :=
+def isBoundaryFree (form : MultipartForm) (candidate : String) : Bool :=
   let needle := ("--" ++ candidate).toUTF8
   form.parts.all fun p ↦
-    !bytesContain p.body needle &&
-    !bytesContain (escapeHttpQuotedString p.name).toUTF8 needle &&
-    (p.filename.all fun f ↦ !bytesContain (escapeHttpQuotedString f).toUTF8 needle) &&
-    (p.contentType.all fun c ↦ !bytesContain c.toUTF8 needle)
+    !MultipartInternal.bytesContain p.body needle &&
+    !MultipartInternal.bytesContain (escapeHttpQuotedString p.name).toUTF8 needle &&
+    (p.filename.all fun f ↦
+      !MultipartInternal.bytesContain (escapeHttpQuotedString f).toUTF8 needle) &&
+    (p.contentType.all fun c ↦ !MultipartInternal.bytesContain c.toUTF8 needle)
 
 /-- Pick a short RFC 2046-compliant boundary (always ≤ 70 chars) absent from all part payloads
 and metadata. Scans deterministic candidates before falling back to a bounded prefix. -/
@@ -203,7 +208,7 @@ where
   go (n : Nat) : String :=
     let cand := if n == 0 then "pf-bound" else s!"pf-b{n}"
     if n ≥ 1024 then cand
-    else if boundaryFree form cand then cand
+    else if isBoundaryFree form cand then cand
     else go (n + 1)
   termination_by 1024 - n
   decreasing_by omega
@@ -237,12 +242,12 @@ def encodeMultipart (form : MultipartForm) : String × ByteArray :=
 `name` and `filename` values using `unquoteHttpString?` (preserving literal `%` sequences). -/
 def parseMultipartSection (raw : ByteArray) : Except DecodeError MultipartPart := do
   let sep := "\r\n\r\n".toUTF8
-  let some idx := findBytesAt raw sep 0
-    | .error (.parseError "multipart headers separator" "missing CRLFCRLF")
+  let some idx := MultipartInternal.findBytesAt raw sep 0
+    | .error (.parse "multipart headers separator" "missing CRLFCRLF")
   let hdrBytes := raw.extract 0 idx
   let body := raw.extract (idx + sep.size) raw.size
   let some hdrText := String.fromUTF8? hdrBytes
-    | .error (.parseError "UTF-8 multipart headers" "invalid UTF-8")
+    | .error (.parse "UTF-8 multipart headers" "invalid UTF-8")
   let mut name? : Option String := none
   let mut filename? : Option String := none
   let mut ct? : Option String := none
@@ -257,7 +262,7 @@ def parseMultipartSection (raw : ByteArray) : Except DecodeError MultipartPart :
           if let some n := parseQuotedParam? param "name" then name? := some n
           else if let some f := parseQuotedParam? param "filename" then filename? := some f
       else if hk == "content-type" then
-        if !validMultipartHeaderValue hv then
+        if !isValidMultipartHeaderValue hv then
           .error (.invalidValue "invalid Content-Type header in multipart part")
         ct? := some hv
   match name? with
@@ -267,12 +272,12 @@ def parseMultipartSection (raw : ByteArray) : Except DecodeError MultipartPart :
 /-- Parse CRLF-framed multipart sections until the closing `--<boundary>--` delimiter. -/
 def parseMultipartSections (dashDash crlf : ByteArray) :
     List ByteArray → List MultipartPart → Except DecodeError (List MultipartPart)
-  | [], _ => .error (.parseError "multipart body" "missing closing boundary")
+  | [], _ => .error (.parse "multipart body" "missing closing boundary")
   | sec :: more, acc => do
-    if sec.size ≥ 2 && bytesEqualAt sec dashDash 0 then pure acc.reverse
-    else if sec.size < 4 || !bytesEqualAt sec crlf 0 ||
-        !bytesEqualAt sec crlf (sec.size - 2) then
-      .error (.parseError "multipart framing" "part missing CRLF boundary framing")
+    if sec.size ≥ 2 && MultipartInternal.bytesEqualAt sec dashDash 0 then pure acc.reverse
+    else if sec.size < 4 || !MultipartInternal.bytesEqualAt sec crlf 0 ||
+        !MultipartInternal.bytesEqualAt sec crlf (sec.size - 2) then
+      .error (.parse "multipart framing" "part missing CRLF boundary framing")
     else
       let part ← parseMultipartSection (sec.extract 2 (sec.size - 2))
       parseMultipartSections dashDash crlf more (part :: acc)
@@ -283,19 +288,19 @@ non-closing part section. -/
 def decodeMultipart (contentType : String) (bytes : ByteArray) :
     Except DecodeError MultipartForm := do
   let some boundary := extractMultipartBoundary contentType
-    | .error (.parseError "multipart/form-data boundary" contentType)
-  let sections := splitBytes bytes ("--" ++ boundary).toUTF8 0 []
+    | .error (.parse "multipart/form-data boundary" contentType)
+  let sections := MultipartInternal.splitBytes bytes ("--" ++ boundary).toUTF8 0 []
   match sections with
-  | [] | [_] => .error (.parseError "multipart body" "missing opening boundary")
+  | [] | [_] => .error (.parse "multipart body" "missing opening boundary")
   | _preamble :: rest =>
     (parseMultipartSections "--".toUTF8 "\r\n".toUTF8 rest []).map MultipartForm.mk
 
-/-- `FromBody` instance for `multipart/form-data` bodies. -/
-instance (priority := high) instFromBodyMultipart : FromBody MultipartForm where
+/-- `BodyCodec` instance for `multipart/form-data` bodies. -/
+instance (priority := high) instBodyCodecMultipart : BodyCodec MultipartForm where
   encodeBody form := let (ct, bs) := encodeMultipart form; .raw ct bs
   decodeBody
     | .raw actualCt bs => decodeMultipart actualCt bs
-    | _ => .error (.parseError "multipart/form-data body" "non-raw")
-  doc := { body? := some { contentType := "multipart/form-data" } }
+    | _ => .error (.parse "multipart/form-data body" "non-raw")
+  partMeta := { body? := some { contentType := "multipart/form-data" } }
 
 end PolyFunServer.Api

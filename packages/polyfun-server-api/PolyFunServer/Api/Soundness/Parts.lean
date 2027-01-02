@@ -5,8 +5,8 @@ public import PolyFunServer.Api.Request
 /-!
 # Request-part lawfulness and path-matching soundness
 
-Proves disjointness symmetry, path-matching exclusion, `ReqSlot` separation framing, and
-cast-free `RequestSpec.decodeParts_encodeParts`.
+Proves disjointness symmetry, path-matching exclusion, `RequestSlot` separation framing, and
+cast-free `RequestParts.decodeParts_encodeParts`.
 -/
 
 @[expose] public section
@@ -17,39 +17,39 @@ open PolyFunServer.Schema
 
 /-! ## Request-part list lawfulness -/
 
-/-- Lawfulness of every request part in a `List RoutePart`. -/
-class RequestSpec.LawfulParts (parts : List RoutePart) : Prop where
-  /-- Every route part in `parts` satisfies `RoutePart.Lawful`. -/
+/-- Lawfulness of every request part in a `RequestParts` list. -/
+class RequestParts.LawfulParts (parts : RequestParts) : Prop where
+  /-- Every request part in `parts` satisfies `RequestPart.Lawful`. -/
   lawful : ∀ p ∈ parts, p.Lawful
 
-namespace RequestSpec.LawfulParts
+namespace RequestParts.LawfulParts
 
-instance instNil : RequestSpec.LawfulParts [] where
+instance instNil : RequestParts.LawfulParts [] where
   lawful _ h := by cases h
 
-instance instCons (p : RoutePart) (rest : List RoutePart)
-    [hp : p.Lawful] [hr : RequestSpec.LawfulParts rest] :
-    RequestSpec.LawfulParts (p :: rest) where
+instance instCons (p : RequestPart) (rest : RequestParts)
+    [hp : p.Lawful] [hr : RequestParts.LawfulParts rest] :
+    RequestParts.LawfulParts (p :: rest) where
   lawful q hq := (List.mem_cons.mp hq).elim (· ▸ hp) (hr.lawful q)
 
-/-- The head of a lawful `RoutePart` list is lawful. -/
-theorem head {p : RoutePart} {rest : List RoutePart} (h : RequestSpec.LawfulParts (p :: rest)) :
+/-- The head of a lawful `RequestParts` list is lawful. -/
+theorem head {p : RequestPart} {rest : RequestParts} (h : RequestParts.LawfulParts (p :: rest)) :
     p.Lawful :=
   h.lawful p List.mem_cons_self
 
-/-- The tail of a lawful `RoutePart` list is lawful. -/
-theorem tail {p : RoutePart} {rest : List RoutePart} (h : RequestSpec.LawfulParts (p :: rest)) :
-    RequestSpec.LawfulParts rest :=
+/-- The tail of a lawful `RequestParts` list is lawful. -/
+theorem tail {p : RequestPart} {rest : RequestParts} (h : RequestParts.LawfulParts (p :: rest)) :
+    RequestParts.LawfulParts rest :=
   ⟨fun q hq ↦ h.lawful q (List.mem_cons_of_mem p hq)⟩
 
-end RequestSpec.LawfulParts
+end RequestParts.LawfulParts
 
 /-! ## Path pattern matching, capture extraction, and disjointness -/
 
 namespace PathPattern
 
 /-- Match a static path pattern against decoded request path segments. -/
-def matchesPath : List PathSeg → List String → Bool
+def matchesPath : PathPattern → List String → Bool
   | [], [] => true
   | [.captureAll _], _ => true
   | .captureAll _ :: _, _ => false
@@ -58,7 +58,7 @@ def matchesPath : List PathSeg → List String → Bool
   | _, _ => false
 
 /-- Extract `(captureName, value)` pairs from decoded path segments matching `pat`. -/
-def extractCaptures : List PathSeg → List String → Option (List (String × String))
+def extractCaptures : PathPattern → List String → Option (List (String × String))
   | [], [] => some []
   | [.captureAll name], segs => some [(name, String.intercalate "/" segs)]
   | .lit s :: ps, seg :: segs => if s == seg then extractCaptures ps segs else none
@@ -67,7 +67,7 @@ def extractCaptures : List PathSeg → List String → Option (List (String × S
 
 /-- Decidable sufficient condition guaranteeing two path patterns can never match
 the same request path. -/
-def disjoint : List PathSeg → List PathSeg → Bool
+def disjoint : PathPattern → PathPattern → Bool
   | [], [] => false
   | .captureAll _ :: _, _ | _, .captureAll _ :: _ => false
   | .lit s₁ :: r₁, .lit s₂ :: r₂ => s₁ != s₂ || disjoint r₁ r₂
@@ -75,7 +75,7 @@ def disjoint : List PathSeg → List PathSeg → Bool
   | _, _ => true
 
 /-- Symmetry of `PathPattern.disjoint`. -/
-theorem disjoint_symm : ∀ (p₁ p₂ : List PathSeg), disjoint p₁ p₂ = disjoint p₂ p₁
+theorem disjoint_symm : ∀ (p₁ p₂ : PathPattern), disjoint p₁ p₂ = disjoint p₂ p₁
   | [], [] => rfl
   | [], b :: _ => by cases b <;> rfl
   | a :: _, [] => by cases a <;> rfl
@@ -87,7 +87,7 @@ theorem disjoint_symm : ∀ (p₁ p₂ : List PathSeg), disjoint p₁ p₂ = dis
 
 /-- Two disjoint path patterns never accept the same request path. -/
 theorem not_matches_of_disjoint :
-    ∀ {p₁ p₂ : List PathSeg} {path : List String},
+    ∀ {p₁ p₂ : PathPattern} {path : List String},
       disjoint p₁ p₂ = true → matchesPath p₁ path = true → matchesPath p₂ path = false
   | [], [], _, hd, _ => by cases hd
   | [], b :: _, [], hd, _ => by cases b <;> simp_all [disjoint, matchesPath]
@@ -119,11 +119,11 @@ end PathPattern
 
 /-! ## Request encoding / decoding (cast-free) -/
 
-namespace RequestSpec
+namespace RequestParts
 
 /-- Encode `parts` right-to-left so path segments end up in left-to-right wire order. -/
 def encodeParts (method : Std.Http.Method) :
-    (parts : List RoutePart) → Params parts → HttpRequest HttpBody
+    (parts : RequestParts) → Params parts → HttpRequest HttpBody
   | [], _ => ⟨method, [], [], [], .empty, none⟩
   | part :: rest, p =>
     part.encode (ParamsCons.fst part.unitParam p)
@@ -131,10 +131,10 @@ def encodeParts (method : Std.Http.Method) :
 
 /-- Decode all request parameters from `req` given remaining path segments `remPath`. -/
 def decodeParts :
-    (parts : List RoutePart) → List String → HttpRequest HttpBody →
+    (parts : RequestParts) → List String → HttpRequest HttpBody →
       Except DecodeError (Params parts)
   | [], [], _ => .ok PUnit.unit
-  | [], extra :: _, _ => .error (.parseError "end of path" extra)
+  | [], extra :: _, _ => .error (.parse "end of path" extra)
   | part :: rest, remPath, req => do
     let (v, tail) ← part.decode remPath req
     let vr ← decodeParts rest tail req
@@ -144,14 +144,14 @@ def decodeParts :
 
 /-- `encodeParts` preserves the requested HTTP method. -/
 theorem encodeParts_method (method : Std.Http.Method) :
-    ∀ (parts : List RoutePart), LawfulParts parts →
+    ∀ (parts : RequestParts), LawfulParts parts →
       ∀ (p : Params parts), (encodeParts method parts p).method = method
   | [], _, _ => rfl
   | part :: rest, hl, p => by
     dsimp only [encodeParts]
     rw [hl.head.encode_method, encodeParts_method method rest hl.tail]
 
-private theorem pathPatternWF_tail {part : RoutePart} {rest : List RoutePart}
+private theorem pathPatternWF_tail {part : RequestPart} {rest : RequestParts}
     (hwf : pathPatternWF (pathPattern (part :: rest)) = true) :
     pathPatternWF (pathPattern rest) = true := by
   simp only [pathPattern, List.filterMap_cons] at hwf ⊢
@@ -168,7 +168,7 @@ private theorem pathPatternWF_tail {part : RoutePart} {rest : List RoutePart}
 
 /-- Requests produced by `encodeParts` always match the parts' static path pattern. -/
 theorem encodeParts_matchesPath (method : Std.Http.Method) :
-    ∀ (parts : List RoutePart), LawfulParts parts →
+    ∀ (parts : RequestParts), LawfulParts parts →
       pathPatternWF (pathPattern parts) = true →
       ∀ (p : Params parts),
         PathPattern.matchesPath (pathPattern parts) (encodeParts method parts p).path = true
@@ -196,7 +196,7 @@ theorem encodeParts_matchesPath (method : Std.Http.Method) :
         | cons _ _ => simp [pathPattern, hs, hr, pathPatternWF] at hwf
 
 private theorem encodeParts_path_nil (method : Std.Http.Method) :
-    ∀ (parts : List RoutePart), LawfulParts parts → pathPattern parts = [] →
+    ∀ (parts : RequestParts), LawfulParts parts → pathPattern parts = [] →
       ∀ (p : Params parts), (encodeParts method parts p).path = []
   | [], _, _, _ => rfl
   | part :: rest, hl, hp, p => by
@@ -210,11 +210,11 @@ private theorem encodeParts_path_nil (method : Std.Http.Method) :
         (by simpa [pathPattern, List.filterMap_cons, hs] using hp)]
 
 private theorem encodeParts_emptyAt (method : Std.Http.Method) :
-    ∀ (parts : List RoutePart), LawfulParts parts → parts.all (·.wf) = true →
-      ∀ (s : ReqSlot), s.isNorm = true →
+    ∀ (parts : RequestParts), LawfulParts parts → parts.all (·.wf) = true →
+      ∀ (s : RequestSlot), s.isNorm = true →
       (∀ s₀ ∈ parts.filterMap (·.slot?), s₀.disjoint s = true) →
       ∀ (p : Params parts), HttpRequest.EmptyAt s (encodeParts method parts p)
-  | [], _, _, s, _, _, _ => HttpRequest.EmptyAt_empty method s
+  | [], _, _, s, _, _, _ => HttpRequest.emptyAt_empty method s
   | part :: rest, hl, hwf, s, hsn, hdisj, p => by
     simp only [List.all_cons, Bool.and_eq_true] at hwf
     have hsame := hl.head.encode_frame hwf.1 s (ParamsCons.fst part.unitParam p)
@@ -228,13 +228,13 @@ private theorem encodeParts_emptyAt (method : Std.Http.Method) :
     | query _ | header _ => exact Eq.trans hsame hempty
 
 /-- Well-formed parts have a well-formed static path pattern. -/
-theorem partsWF_pathPatternWF {parts : List RoutePart} (hwf : partsWF parts = true) :
+theorem partsWF_pathPatternWF {parts : RequestParts} (hwf : partsWF parts = true) :
     pathPatternWF (pathPattern parts) = true := by
   simp only [partsWF, Bool.and_eq_true] at hwf; exact hwf.1.1.1
 
 /-- Decompose `partsWF (part :: rest)` into tail well-formedness, path WF, head WF, and slot
 disjointness. -/
-theorem partsWF_cons {part : RoutePart} {rest : List RoutePart}
+theorem partsWF_cons {part : RequestPart} {rest : RequestParts}
     (hwf : partsWF (part :: rest) = true) :
     partsWF rest = true ∧
       pathPatternWF (pathPattern (part :: rest)) = true ∧
@@ -264,7 +264,7 @@ theorem partsWF_cons {part : RoutePart} {rest : List RoutePart}
     hpp, hpwf, hslotPair.1⟩
 
 private theorem decodeParts_encodeParts_aux (method : Std.Http.Method) :
-    ∀ (parts : List RoutePart), LawfulParts parts → partsWF parts = true →
+    ∀ (parts : RequestParts), LawfulParts parts → partsWF parts = true →
       ∀ (p : Params parts) (req : HttpRequest HttpBody),
       (∀ s ∈ parts.filterMap (·.slot?),
         HttpRequest.SameAt s req (encodeParts method parts p)) →
@@ -285,7 +285,7 @@ private theorem decodeParts_encodeParts_aux (method : Std.Http.Method) :
           | nil => rfl | cons _ _ => simp [hr, pathPatternWF] at hpp) pr)
         (fun s hs ↦ hsame s (by simp [hs]))
         (fun s hs ↦ encodeParts_emptyAt method rest hl.tail hwfAll s (hl.head.slot_norm s hs)
-          (fun s₀ hs₀ ↦ (ReqSlot.disjoint_symm _ _).symm ▸ hdisj s hs s₀ hs₀) pr)
+          (fun s₀ hs₀ ↦ (RequestSlot.disjoint_symm _ _).symm ▸ hdisj s hs s₀ hs₀) pr)
     have hdec2 : decodeParts rest encR.path req = .ok pr :=
       decodeParts_encodeParts_aux method rest hl.tail hwfRest pr req fun s hs ↦
         (hsame s (by simp only [List.filterMap_cons]; split <;> simp [hs])).trans
@@ -299,12 +299,12 @@ private theorem decodeParts_encodeParts_aux (method : Std.Http.Method) :
 
 /-- Decoding an encoded request always recovers the exact typed request parameters
 when every part is lawful and `partsWF parts = true`. -/
-theorem decodeParts_encodeParts (method : Std.Http.Method) (parts : List RoutePart)
+theorem decodeParts_encodeParts (method : Std.Http.Method) (parts : RequestParts)
     (hl : LawfulParts parts) (hwf : partsWF parts = true) (p : Params parts) :
     decodeParts parts (encodeParts method parts p).path (encodeParts method parts p) = .ok p :=
   decodeParts_encodeParts_aux method parts hl hwf p (encodeParts method parts p)
     fun s _ ↦ HttpRequest.SameAt.refl s _
 
-end RequestSpec
+end RequestParts
 
 end PolyFunServer.Api

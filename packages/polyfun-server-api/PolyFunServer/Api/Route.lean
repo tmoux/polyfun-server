@@ -4,9 +4,9 @@ public import PolyFunServer.Api.Compile
 public import PolyFunServer.Api.Soundness.Parts
 
 /-!
-# Two-phase HTTP routing and wire codecs
+# Two-stage HTTP routing and wire codecs
 
-Implements pure, total request/response encoding and two-phase HTTP routing for any
+Implements pure, total request/response encoding and two-stage HTTP routing for any
 `ApiSpec S_in S_out`:
 
 1. `RoutePattern` extraction and disjointness checks.
@@ -26,7 +26,7 @@ open PolyFunServer.Schema
 /-! ## Route patterns and path prefixes -/
 
 /-- Static route pattern `(method, pathPattern)` identifying an endpoint on the wire. -/
-abbrev RoutePattern := Std.Http.Method × List PathSeg
+abbrev RoutePattern := Std.Http.Method × PathPattern
 
 namespace RoutePattern
 
@@ -60,7 +60,7 @@ def stripPathPrefix? : List String → List String → Option (List String)
   | cons s ss ih => simp [stripPathPrefix?, ih]
 
 /-- Matching a literal-prefixed pattern strips the prefix before matching `pat`. -/
-theorem matchesPath_append_lit (pfx : List String) (pat : List PathSeg) (path : List String) :
+theorem matchesPath_append_lit (pfx : List String) (pat : PathPattern) (path : List String) :
     PathPattern.matchesPath (pfx.map PathSeg.lit ++ pat) path =
       match stripPathPrefix? pfx path with
       | some rest => PathPattern.matchesPath pat rest
@@ -74,17 +74,17 @@ theorem matchesPath_append_lit (pfx : List String) (pat : List PathSeg) (path : 
       simp only [List.map_cons, List.cons_append, PathPattern.matchesPath, stripPathPrefix?]
       by_cases h : (s == seg) = true <;> simp [h, ih]
 
-/-- Prepending literal `RoutePart`s prepends the corresponding `PathSeg.lit` entries. -/
-theorem pathPattern_map_lit_append (pfx : List String) (parts : List RoutePart) :
-    RequestSpec.pathPattern (pfx.map RoutePart.lit ++ parts) =
-      pfx.map PathSeg.lit ++ RequestSpec.pathPattern parts := by
+/-- Prepending literal `RequestPart`s prepends the corresponding `PathSeg.lit` entries. -/
+theorem pathPattern_map_lit_append (pfx : List String) (parts : RequestParts) :
+    RequestParts.pathPattern (pfx.map RequestPart.lit ++ parts) =
+      pfx.map PathSeg.lit ++ RequestParts.pathPattern parts := by
   induction pfx with
   | nil => rfl
-  | cons s ss ih => simp [RequestSpec.pathPattern, RoutePart.lit]
+  | cons s ss ih => simp [RequestParts.pathPattern, RequestPart.lit]
 
-/-! ## Two-phase matching monoid -/
+/-! ## Two-stage matching monoid -/
 
-/-- Outcome of two-phase HTTP routing with priority:
+/-- Outcome of two-stage HTTP routing with priority:
 `.ok` > `.badRequest` > `.methodNotAllowed` (concatenating allowed methods) > `.notFound`. -/
 inductive MatchResult (α : Type) : Type where
   /-- Route matched and parameters decoded successfully. -/
@@ -171,21 +171,21 @@ namespace Endpoint
 
 /-- Encode an endpoint's typed request into an `HttpRequest`. -/
 def encodeRequest {S_in S_out : Type} (ep : Endpoint S_in S_out)
-    (p : RequestSpec.Params ep.parts) : HttpRequest HttpBody :=
-  RequestSpec.encodeParts ep.method ep.parts p
+    (p : RequestParts.Params ep.parts) : HttpRequest HttpBody :=
+  RequestParts.encodeParts ep.method ep.parts p
 
 /-- Encode an endpoint's typed request with prepended literal path segments. -/
 def encodeRequestWithPrefix {S_in S_out : Type} (ep : Endpoint S_in S_out)
-    (pfx : List String) (p : RequestSpec.Params ep.parts) : HttpRequest HttpBody :=
+    (pfx : List String) (p : RequestParts.Params ep.parts) : HttpRequest HttpBody :=
   let r := ep.encodeRequest p
   { r with path := pfx ++ r.path }
 
 /-- Match and decode an `HttpRequest` against a single endpoint. -/
-def matchRequestAt {S_in S_out : Type} (ep : Endpoint S_in S_out)
-    (req : HttpRequest HttpBody) : MatchResult (RequestSpec.Params ep.parts) :=
-  if PathPattern.matchesPath (RequestSpec.pathPattern ep.parts) req.path then
+def matchRequest {S_in S_out : Type} (ep : Endpoint S_in S_out)
+    (req : HttpRequest HttpBody) : MatchResult (RequestParts.Params ep.parts) :=
+  if PathPattern.matchesPath (RequestParts.pathPattern ep.parts) req.path then
     if req.method = ep.method then
-      match RequestSpec.decodeParts ep.parts req.path req with
+      match RequestParts.decodeParts ep.parts req.path req with
       | .ok p => .ok p
       | .error e => .badRequest (reprStr e)
     else
@@ -195,12 +195,12 @@ def matchRequestAt {S_in S_out : Type} (ep : Endpoint S_in S_out)
 
 /-- Encode an endpoint's response into an `HttpResponse`. -/
 def encodeResponse {S_in S_out : Type} (ep : Endpoint S_in S_out)
-    {s : S_in} {p : RequestSpec.Params ep.parts} (resp : ep.Resp s p) : HttpResponse HttpBody :=
+    {s : S_in} {p : RequestParts.Params ep.parts} (resp : ep.Resp s p) : HttpResponse HttpBody :=
   (ep.respCodec.at s p).encodeResp resp
 
 /-- Decode an `HttpResponse` back into an endpoint's typed response. -/
 def decodeResponse {S_in S_out : Type} (ep : Endpoint S_in S_out)
-    (s : S_in) (p : RequestSpec.Params ep.parts) (resp : HttpResponse HttpBody) :
+    (s : S_in) (p : RequestParts.Params ep.parts) (resp : HttpResponse HttpBody) :
     Except DecodeError (ep.Resp s p) :=
   (ep.respCodec.at s p).decodeResp resp
 
@@ -219,14 +219,14 @@ checking `optic.focus s`). -/
 def matchRequestAt {S_in S_out : Type} (m : MountedEndpoint S_in S_out)
     (s : S_in) (req : HttpRequest HttpBody) :
     MatchResult (Σ _ : { s' : m.InnerIn // m.optic.preview s = some s' },
-      RequestSpec.Params m.ep.parts) :=
+      RequestParts.Params m.ep.parts) :=
   match m.optic.preview s with
   | none => .notFound
   | some s' =>
     match stripPathPrefix? m.prefixSegs req.path with
     | none => .notFound
     | some tail =>
-      (m.ep.matchRequestAt { req with path := tail }).map fun p ↦ ⟨⟨s', rfl⟩, p⟩
+      (m.ep.matchRequest { req with path := tail }).map fun p ↦ ⟨⟨s', rfl⟩, p⟩
 
 end MountedEndpoint
 
@@ -235,23 +235,23 @@ namespace ApiSpec
 /-- Match and decode an `HttpRequest` against an `ApiSpec` at state `s`. -/
 def matchRequestAt {S_in S_out : Type} :
     (api : ApiSpec S_in S_out) → (s : S_in) → HttpRequest HttpBody →
-      MatchResult (api.toTransitionSpec.Req s)
+      MatchResult (api.toOpenProtocol.Req s)
   | .empty, _, _ => .notFound
-  | .ep e, _, req => e.matchRequestAt req
+  | .ep e, _, req => e.matchRequest req
   | .alt l r, s, req =>
     (l.matchRequestAt s req |>.map Sum.inl).orElse (r.matchRequestAt s req |>.map Sum.inr)
   | .prefixPath segs inner, s, req =>
     match stripPathPrefix? segs req.path with
     | none => .notFound
     | some tail => inner.matchRequestAt s { req with path := tail }
-  | .focusOptic p _ _ inner, s, req | .focus p _ inner, s, req =>
+  | .focus p _ _ inner, s, req | .focusTransition p _ inner, s, req =>
     match hp : p s with
     | none => .notFound
     | some s' => (inner.matchRequestAt s' req).map fun r ↦ ⟨⟨s', hp⟩, r⟩
 
 /-- Encode a typed `ApiSpec` request at state `s` into an `HttpRequest`. -/
 def encodeRequestAt {S_in S_out : Type} :
-    (api : ApiSpec S_in S_out) → (s : S_in) → api.toTransitionSpec.Req s → HttpRequest HttpBody
+    (api : ApiSpec S_in S_out) → (s : S_in) → api.toOpenProtocol.Req s → HttpRequest HttpBody
   | .empty, _, e => nomatch e
   | .ep e, _, p => e.encodeRequest p
   | .alt l r, s, req =>
@@ -261,14 +261,14 @@ def encodeRequestAt {S_in S_out : Type} :
   | .prefixPath segs inner, s, req =>
     let r := inner.encodeRequestAt s req
     { r with path := segs ++ r.path }
-  | .focusOptic _ _ _ inner, _, req | .focus _ _ inner, _, req =>
+  | .focus _ _ _ inner, _, req | .focusTransition _ _ inner, _, req =>
     match req with
     | ⟨⟨s', _⟩, r⟩ => inner.encodeRequestAt s' r
 
 /-- Encode a typed `ApiSpec` response at state `s` into an `HttpResponse`. -/
 def encodeResponseAt {S_in S_out : Type} :
-    (api : ApiSpec S_in S_out) → (s : S_in) → (req : api.toTransitionSpec.Req s) →
-      api.toTransitionSpec.Resp s req → HttpResponse HttpBody
+    (api : ApiSpec S_in S_out) → (s : S_in) → (req : api.toOpenProtocol.Req s) →
+      api.toOpenProtocol.Resp s req → HttpResponse HttpBody
   | .empty, _, e, _ => nomatch e
   | .ep e, _, _, resp => e.encodeResponse resp
   | .alt l r, s, req, resp =>
@@ -276,14 +276,14 @@ def encodeResponseAt {S_in S_out : Type} :
     | .inl a, resp => l.encodeResponseAt s a resp
     | .inr b, resp => r.encodeResponseAt s b resp
   | .prefixPath _ inner, s, req, resp => inner.encodeResponseAt s req resp
-  | .focusOptic _ _ _ inner, _, req, resp | .focus _ _ inner, _, req, resp =>
+  | .focus _ _ _ inner, _, req, resp | .focusTransition _ _ inner, _, req, resp =>
     match req, resp with
     | ⟨⟨s', _⟩, r⟩, resp => inner.encodeResponseAt s' r resp
 
 /-- Decode an `HttpResponse` back into a typed `ApiSpec` response at state `s`. -/
 def decodeResponseAt {S_in S_out : Type} :
-    (api : ApiSpec S_in S_out) → (s : S_in) → (req : api.toTransitionSpec.Req s) →
-      HttpResponse HttpBody → Except DecodeError (api.toTransitionSpec.Resp s req)
+    (api : ApiSpec S_in S_out) → (s : S_in) → (req : api.toOpenProtocol.Req s) →
+      HttpResponse HttpBody → Except DecodeError (api.toOpenProtocol.Resp s req)
   | .empty, _, e, _ => nomatch e
   | .ep e, s, p, resp => e.decodeResponse s p resp
   | .alt l r, s, req, resp =>
@@ -291,7 +291,7 @@ def decodeResponseAt {S_in S_out : Type} :
     | .inl a => l.decodeResponseAt s a resp
     | .inr b => r.decodeResponseAt s b resp
   | .prefixPath _ inner, s, req, resp => inner.decodeResponseAt s req resp
-  | .focusOptic _ _ _ inner, _, req, resp | .focus _ _ inner, _, req, resp =>
+  | .focus _ _ _ inner, _, req, resp | .focusTransition _ _ inner, _, req, resp =>
     match req with
     | ⟨⟨s', _⟩, r⟩ => inner.decodeResponseAt s' r resp
 
@@ -309,7 +309,7 @@ inductive RouteHint : Type where
 def routeHintIgnoringGuards {S_in S_out : Type} (api : ApiSpec S_in S_out)
     (req : HttpRequest HttpBody) : RouteHint :=
   let pathMatches := api.endpoints.filter fun m ↦
-    PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path
+    PathPattern.matchesPath (RequestParts.pathPattern m.parts) req.path
   if pathMatches.isEmpty then .notFound
   else if pathMatches.any fun m ↦ decide (m.method = req.method) then .matched
   else .methodNotAllowed ((pathMatches.map (·.method)).eraseDupsBy fun a b ↦ decide (a = b))

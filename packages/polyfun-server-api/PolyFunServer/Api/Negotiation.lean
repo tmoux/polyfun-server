@@ -120,47 +120,46 @@ inductive JsonOrText (α : Type) : Type where
   deriving DecidableEq, BEq, Repr
 
 /-- Lawful response codec for `JsonOrText α` at any status. -/
-instance instHttpResponseCodecJsonOrText (status : Std.Http.Status) (α : Type)
-    [ia : HasSchema α] : HttpResponseCodec status (JsonOrText α) where
+instance instResponseCodecJsonOrText (status : Std.Http.Status) (α : Type)
+    [WireCodec α] : ResponseCodec status (JsonOrText α) where
   encodeResp
-    | .json a => ⟨status, [], .json (HasSchema.encodeJson a)⟩
+    | .json a => ⟨status, [], .json (WireCodec.encodeJson a)⟩
     | .text s => ⟨status, [], .raw "text/plain; charset=utf-8" s.toUTF8⟩
   decodeResp resp :=
     if statusCodeEq resp.status status then
       match resp.body with
-      | .json j => (HasSchema.decodeJson (α := α) j).map JsonOrText.json
+      | .json j => (WireCodec.decodeJson (α := α) j).map JsonOrText.json
       | .raw ct bytes =>
         let normCt := mediaTypeEssence ct
         if normCt == "text/plain" then
           match String.fromUTF8? bytes with
           | some s => .ok (.text s)
-          | none => .error (.parseError "valid UTF-8" "invalid bytes")
+          | none => .error (.parse "valid UTF-8" "invalid bytes")
         else
-          .error (.parseError "application/json or text/plain" ct)
-      | .empty => .error (.parseError "json or text body" "empty")
+          .error (.parse "application/json or text/plain" ct)
+      | .empty => .error (.parse "json or text body" "empty")
     else
-      .error (.parseError s!"status {status.toCode}" s!"{resp.status.toCode}")
-  describe := .negotiated ia.schema
+      .error (.parse s!"status {status.toCode}" s!"{resp.status.toCode}")
 
 instance instPreservesStatusJsonOrText (status : Std.Http.Status) (α : Type)
-    [HasSchema α] : PreservesStatus status (JsonOrText α) where
+    [WireCodec α] : PreservesStatus status (JsonOrText α) where
   status_eq
     | .json _ => rfl
     | .text _ => rfl
 
-instance instLawfulHttpResponseCodecJsonOrText (status : Std.Http.Status) (α : Type)
-    [HasSchema α] [LawfulHasSchema α] : LawfulHttpResponseCodec status (JsonOrText α) where
+instance instLawfulResponseCodecJsonOrText (status : Std.Http.Status) (α : Type)
+    [WireCodec α] [LawfulWireCodec α] : LawfulResponseCodec status (JsonOrText α) where
   decode_encode
     | .json a => by
-      simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp,
-        LawfulHasSchema.decodeJson_encodeJson, Except.map]
+      simp [ResponseCodec.encodeResp, ResponseCodec.decodeResp,
+        LawfulWireCodec.decodeJson_encodeJson, Except.map]
     | .text s => by
       have hct : (mediaTypeEssence "text/plain; charset=utf-8" == "text/plain") = true := by decide
-      simp [HttpResponseCodec.encodeResp, HttpResponseCodec.decodeResp, hct,
+      simp [ResponseCodec.encodeResp, ResponseCodec.decodeResp, hct,
         String.toUTF8_eq_toByteArray, String.fromUTF8?, s.isValidUTF8]
 
 instance instHasResponseSchemaJsonOrText (status : Std.Http.Status) (α : Type)
-    [ia : HasSchema α] : HasResponseSchema status (JsonOrText α) :=
+    [ia : WireCodec α] : HasResponseSchema status (JsonOrText α) :=
   ⟨.negotiated ia.schema⟩
 
 end PolyFunServer.Api

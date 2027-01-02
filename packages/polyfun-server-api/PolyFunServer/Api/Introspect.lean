@@ -6,15 +6,15 @@ public import PolyFunServer.Api.Verify
 # Static API introspection, JSON Schema export, and state-graph rendering
 
 Opt-in module (excluded from the `PolyFunServer.Api` umbrella) providing machine- and
-human-readable exports derived directly from `ApiSpec`, `Endpoint`, `RoutePart`,
+human-readable exports derived directly from `ApiSpec`, `Endpoint`, `RequestPart`,
 `ResponseSchema`, and `PolyFunServer.Schema`:
 
 * Route-table pretty-printing (`EndpointDoc.formatRow`, `ApiSpec.formatRouteTable`).
 * Draft 2020-12 JSON Schema export (`Scalar.toJsonSchema`, `Scalar.toTextJsonSchema`,
-  `RecSchema.toJsonSchema`, `Schema.toJsonSchema`, `ResponseSchema.toJsonSchema`) parameterized
-  by `JsonEncodingOptions` (defaulting to `{}`).
-* OpenAPI 3.1.0 document export (`ApiSpec.toOpenApi`, `VerifiedService.toOpenApi`,
-  `VerifiedServiceGroup.toOpenApi`).
+  `RecursiveSchema.toJsonSchema`, `Schema.toJsonSchema`, `ResponseSchema.toJson`) parameterized
+  by `JsonOptions` (defaulting to `{}`).
+* OpenAPI 3.1.0 document export (`ApiSpec.toOpenApi`, `VerifiedServiceSpec.toOpenApi`,
+  `VerifiedService.toOpenApi`).
 * State-machine graph exporters (`StateTransitionEdge`, `ApiSpec.activeRoutesFrom`,
   `formatDotGraph`, `formatMermaidGraph`) with collision-free synthetic IDs and escaping.
 -/
@@ -175,8 +175,8 @@ def applyScalarConstraints (c : ScalarConstraints) (base : Json) : Json :=
       let rest := kvs.filter fun p : String × Json ↦ p.1 != "allOf"
       Json.mkObj (rest ++ [("allOf", Json.arr (existing ++ extraAllOf).toArray)])
 
-/-- Build a single `RecSchema` tagged-union `oneOf` branch honoring `tagStyle`. -/
-def mkRecTaggedBranch (tagStyle : TagStyle) (tag : String) (inner : RecSchema)
+/-- Build a single `RecursiveSchema` tagged-union `oneOf` branch honoring `tagStyle`. -/
+def mkRecTaggedBranch (tagStyle : TagStyle) (tag : String) (inner : RecursiveSchema)
     (rawSchema : Json) : Json :=
   match tagStyle with
   | .adjacent tf vf => mkAdjacentTaggedBranch tf vf tag rawSchema
@@ -263,14 +263,14 @@ def escapeJsonPointerUri (s : String) : String :=
       else c.toString
   String.join (s.toList.map escChar)
 
-/-- Export a `PolyFunServer.Schema.RecSchema` to Draft 2020-12 JSON Schema, honoring `opts`
-for tagged unions (`tagStyle`) and optional values (`optionStyle`). Assumes `RecSchema.WF`. -/
-def RecSchema.toJsonSchema (r : RecSchema) (opts : JsonEncodingOptions := {}) : Json :=
+/-- Export a `PolyFunServer.Schema.RecursiveSchema` to Draft 2020-12 JSON Schema, honoring `opts`
+for tagged unions (`tagStyle`) and optional values (`optionStyle`). Assumes `isWF`. -/
+def RecursiveSchema.toJsonSchema (r : RecursiveSchema) (opts : JsonOptions := {}) : Json :=
   match r with
   | .any => Json.bool true
   | .scalar s c => Scalar.toJsonSchema s c
   | .option inner =>
-    let innerJs := RecSchema.toJsonSchema inner opts
+    let innerJs := RecursiveSchema.toJsonSchema inner opts
     let wraps := match opts.optionStyle with
       | .wrapped => true
       | .nullable => inner.canBeNull
@@ -278,27 +278,28 @@ def RecSchema.toJsonSchema (r : RecSchema) (opts : JsonEncodingOptions := {}) : 
       if wraps then IntrospectInternal.mkObjectSchema [("some", innerJs)] ["some"]
       else innerJs
     IntrospectInternal.mkNullableSchema someBranch
-  | .array elem => IntrospectInternal.mkArraySchema (RecSchema.toJsonSchema elem opts)
-  | .dict val => IntrospectInternal.mkDictSchema (RecSchema.toJsonSchema val opts)
+  | .array elem => IntrospectInternal.mkArraySchema (RecursiveSchema.toJsonSchema elem opts)
+  | .dict val => IntrospectInternal.mkDictSchema (RecursiveSchema.toJsonSchema val opts)
   | .record fields =>
     let (props, req) := IntrospectInternal.mkRecordProps
       (fields.attach.map fun ⟨(n, s), h⟩ ↦
         have : sizeOf s < sizeOf fields := by
           have := List.sizeOf_lt_of_mem h; simp at this; omega
-        (n, RecSchema.toJsonSchema s opts))
+        (n, RecursiveSchema.toJsonSchema s opts))
     IntrospectInternal.mkObjectSchema props req
   | .tagged vars =>
     IntrospectInternal.mkOneOfSchema <| vars.attach.map fun ⟨(tag, s), h⟩ ↦
       have : sizeOf s < sizeOf vars := by
         have := List.sizeOf_lt_of_mem h; simp at this; omega
-      IntrospectInternal.mkRecTaggedBranch opts.tagStyle tag s (RecSchema.toJsonSchema s opts)
+      IntrospectInternal.mkRecTaggedBranch opts.tagStyle tag s
+        (RecursiveSchema.toJsonSchema s opts)
   | .ref name => Json.mkObj [("$ref", Json.str s!"#/$defs/{escapeJsonPointerUri name}")]
-  | .recDef root defs =>
+  | .defs root table =>
     let esc := escapeJsonPointerUri root
-    let entries := defs.attach.map fun ⟨(n, s), h⟩ ↦
-      have : sizeOf s < sizeOf defs := by
+    let entries := table.attach.map fun ⟨(n, s), h⟩ ↦
+      have : sizeOf s < sizeOf table := by
         have := List.sizeOf_lt_of_mem h; simp at this; omega
-      (n, RecSchema.toJsonSchema s opts)
+      (n, RecursiveSchema.toJsonSchema s opts)
     Json.mkObj
       [ ("$id", Json.str s!"urn:polyfun:rec:{esc}")
       , ("$ref", Json.str s!"#/$defs/{esc}")
@@ -325,12 +326,12 @@ end IntrospectInternal
 
 /-- Export a `PolyFunServer.Schema.Schema` to Draft 2020-12 JSON Schema, matching the wire
 encoding rules of `JsonCodec` under `opts` (default `{}`). Uninhabited `.tagged .nil` exports
-as `false`. Assumes `Schema.WFFor opts` for distinct field/tag names. Note:
+as `false`. Assumes `Schema.isWFFor opts` for distinct field/tag names. Note:
 `additionalProperties: false` is encode-exact (`decodeJsonWith` ignores unknown keys on
 `.record`, wrapped `.option`, `.adjacent`, and `.internal`, while `.external` rejects them). -/
-def Schema.toJsonSchema (s : Schema) (opts : JsonEncodingOptions := {}) : Json :=
+def Schema.toJsonSchema (s : Schema) (opts : JsonOptions := {}) : Json :=
   match s with
-  | .scalar sc => Scalar.toJsonSchema sc
+  | .scalar sc c => Scalar.toJsonSchema sc c
   | .option inner =>
     let innerJs := Schema.toJsonSchema inner opts
     let someBranch :=
@@ -351,20 +352,19 @@ def Schema.toJsonSchema (s : Schema) (opts : JsonEncodingOptions := {}) : Json :
       (IntrospectInternal.entriesToList vars).attach.map fun ⟨(tag, doc?, sc), h⟩ ↦
         have : sizeOf sc < sizeOf vars := IntrospectInternal.sizeOf_lt_of_mem_entriesToList h
         IntrospectInternal.mkTaggedBranch opts.tagStyle tag sc (Schema.toJsonSchema sc opts) doc?
-  | .dynamic recSchema => RecSchema.toJsonSchema recSchema opts
-  | .named name doc? inner constraints =>
+  | .dynamic recSchema => RecursiveSchema.toJsonSchema recSchema opts
+  | .named name inner doc? =>
     let innerJs := Schema.toJsonSchema inner opts
-    if name.isEmpty && doc?.isNone && constraints.isEmpty then innerJs
+    if name.isEmpty && doc?.isNone then innerJs
     else
-      let base := IntrospectInternal.applyScalarConstraints constraints innerJs
       let fields :=
-        (match base with | .obj kvs => kvs.toList | other => [("allOf", Json.arr #[other])]) ++
+        (match innerJs with | .obj kvs => kvs.toList | other => [("allOf", Json.arr #[other])]) ++
         (if name.isEmpty then [] else [("title", Json.str name)]) ++
         doc?.toList.map fun d ↦ ("description", Json.str d)
       Json.mkObj fields
 
 /-- Export a `ResponseSchema` descriptor to a structured JSON object under `opts`. -/
-def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOptions := {}) : Json :=
+def ResponseSchema.toJson (rs : ResponseSchema) (opts : JsonOptions := {}) : Json :=
   match rs with
   | .empty => Json.mkObj [("kind", Json.str "empty")]
   | .json s =>
@@ -379,7 +379,7 @@ def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOption
     Json.mkObj
       [ ("kind", Json.str "withHeader"), ("header", Json.str name)
       , ("schema", Scalar.toTextJsonSchema atom constraints)
-      , ("inner", ResponseSchema.toJsonSchema inner opts) ]
+      , ("inner", ResponseSchema.toJson inner opts) ]
   | .negotiated jsonSchema =>
     Json.mkObj
       [ ("kind", Json.str "negotiated")
@@ -393,7 +393,7 @@ def ResponseSchema.toJsonSchema (rs : ResponseSchema) (opts : JsonEncodingOption
   | .fallible errSchema okSchema =>
     Json.mkObj
       [ ("kind", Json.str "fallible"), ("error", Schema.toJsonSchema errSchema opts)
-      , ("ok", ResponseSchema.toJsonSchema okSchema opts) ]
+      , ("ok", ResponseSchema.toJson okSchema opts) ]
 
 /-! ## OpenAPI 3.1.0 export -/
 
@@ -407,8 +407,8 @@ inductive OpenApiSecurity : Type where
   | cookie (cookieName : String := "session") (schemeName : String := "cookieAuth")
   deriving DecidableEq, Repr
 
-/-- Format a static `PathSeg` list as an OpenAPI 3.1 path template (e.g. `"/items/{id}"`). -/
-def formatOpenApiPath (segs : List PathSeg) : String :=
+/-- Format a static `PathPattern` as an OpenAPI 3.1 path template (e.g. `"/items/{id}"`). -/
+def formatOpenApiPath (segs : PathPattern) : String :=
   "/" ++ String.intercalate "/" (segs.map fun
     | .lit s => s
     | .capture name => "{" ++ name ++ "}"
@@ -454,7 +454,7 @@ def openApiParam (p : PartParamMeta) : Json :=
     , ("schema", baseSchema) ] ++ desc
 
 /-- Build an OpenAPI 3.1 `requestBody` object from open `PartBodyMeta`. -/
-def openApiRequestBody (b : PartBodyMeta) (opts : JsonEncodingOptions := {}) : Json :=
+def openApiRequestBody (b : PartBodyMeta) (opts : JsonOptions := {}) : Json :=
   let schema := match b.schema? with
     | some s => Schema.toJsonSchema s opts
     | none =>
@@ -466,7 +466,7 @@ def openApiRequestBody (b : PartBodyMeta) (opts : JsonEncodingOptions := {}) : J
     , ("content", Json.mkObj [(b.contentType, Json.mkObj [("schema", schema)])]) ]
 
 /-- Peel response headers and error schemas into OpenAPI 3.1 response fields. -/
-def openApiRespParts (rs : ResponseSchema) (opts : JsonEncodingOptions := {}) :
+def openApiRespParts (rs : ResponseSchema) (opts : JsonOptions := {}) :
     List (String × Json) × Option Json × List Json :=
   match rs with
   | .empty => ([], none, [])
@@ -492,7 +492,7 @@ def openApiRespParts (rs : ResponseSchema) (opts : JsonEncodingOptions := {}) :
 
 /-- Build the OpenAPI 3.1 `responses` object for an endpoint. -/
 def openApiResponses (status : Std.Http.Status) (resp : ResponseSchema)
-    (opts : JsonEncodingOptions := {}) : Json :=
+    (opts : JsonOptions := {}) : Json :=
   let (hdrs, content?, errs) := openApiRespParts resp opts
   let okFields := [("description", Json.str s!"HTTP {status.toCode}")] ++
     (if hdrs.isEmpty then [] else [("headers", Json.mkObj hdrs)]) ++
@@ -510,11 +510,11 @@ def openApiResponses (status : Std.Http.Status) (resp : ResponseSchema)
   Json.mkObj ((s!"{status.toCode}", Json.mkObj okFields) :: errEntry)
 
 /-- Build a single OpenAPI 3.1 operation object for a mounted endpoint. -/
-def openApiOperation (parts : List RoutePart) (status : Std.Http.Status)
+def openApiOperation (parts : RequestParts) (status : Std.Http.Status)
     (resp : ResponseSchema) (info : EndpointMeta) (security : OpenApiSecurity)
-    (opts : JsonEncodingOptions := {}) : Json :=
-  let params := (parts.filterMap fun p ↦ p.doc.param?.map openApiParam).toArray
-  let body? := (parts.findSome? fun p ↦ p.doc.body?).map (openApiRequestBody · opts)
+    (opts : JsonOptions := {}) : Json :=
+  let params := (parts.filterMap fun p ↦ p.partMeta.param?.map openApiParam).toArray
+  let body? := (parts.findSome? fun p ↦ p.partMeta.body?).map (openApiRequestBody · opts)
   let secField := match securitySchemeName? security with
     | some sn => [("security", Json.arr #[Json.mkObj [(sn, Json.arr #[])]])]
     | none => []
@@ -552,10 +552,10 @@ def assembleOpenApi (title version : String) (ops : List (String × String × Js
 
 /-- Convert a list of mounted endpoints into OpenAPI `(path, method, operation)` triples. -/
 def mountedToOps {S_in S_out : Type} (eps : List (MountedEndpoint S_in S_out))
-    (security : OpenApiSecurity := .bearer) (opts : JsonEncodingOptions := {}) :
+    (security : OpenApiSecurity := .bearer) (opts : JsonOptions := {}) :
     List (String × String × Json) :=
   eps.map fun m ↦
-    let p := formatOpenApiPath (RequestSpec.pathPattern m.parts)
+    let p := formatOpenApiPath (RequestParts.pathPattern m.parts)
     let meth := (toString m.ep.method).toLower
     let op := openApiOperation m.parts m.ep.status m.ep.respSchema m.ep.info security opts
     (p, meth, op)
@@ -564,28 +564,28 @@ end IntrospectInternal
 
 /-- Export an `ApiSpec` as an OpenAPI 3.1.0 document under `opts`. -/
 def ApiSpec.toOpenApi {S_in S_out : Type} (title version : String)
-    (api : ApiSpec S_in S_out) (opts : JsonEncodingOptions := {})
+    (api : ApiSpec S_in S_out) (opts : JsonOptions := {})
     (secured : Bool := false) : Json :=
   let security : OpenApiSecurity := if secured then .bearer else .none
   IntrospectInternal.assembleOpenApi title version
     (IntrospectInternal.mountedToOps api.endpoints security opts) security
 
-/-- Export a `VerifiedService` as a unified OpenAPI 3.1.0 document marking session routes with
+/-- Export a `VerifiedServiceSpec` as a unified OpenAPI 3.1.0 document marking session routes with
 the configured `OpenApiSecurity` scheme (default `bearerAuth`). -/
-def VerifiedService.toOpenApi {S : Type} (title version : String)
-    (svc : VerifiedService S) (opts : JsonEncodingOptions := {})
+def VerifiedServiceSpec.toOpenApi {S : Type} (title version : String)
+    (svc : VerifiedServiceSpec S) (opts : JsonOptions := {})
     (security : OpenApiSecurity := .bearer) : Json :=
   let sec := if svc.sessionApi.endpoints.isEmpty then .none else security
   let ops := IntrospectInternal.mountedToOps svc.publicApi.endpoints .none opts ++
     IntrospectInternal.mountedToOps svc.sessionApi.endpoints sec opts
   IntrospectInternal.assembleOpenApi title version ops sec
 
-/-- Export a `VerifiedServiceGroup` as a unified OpenAPI 3.1.0 document. -/
-def VerifiedServiceGroup.toOpenApi {S : Type} {G₁ G₂ : Type 1}
+/-- Export a `VerifiedService` as a unified OpenAPI 3.1.0 document. -/
+def VerifiedService.toOpenApi {S : Type} {G₁ G₂ : Type 1}
     [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
-    (title version : String) (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
-    (opts : JsonEncodingOptions := {}) (security : OpenApiSecurity := .bearer) : Json :=
-  svc.toVerifiedService.toOpenApi title version opts security
+    (title version : String) (svc : VerifiedService S pubRoutes sessRoutes)
+    (opts : JsonOptions := {}) (security : OpenApiSecurity := .bearer) : Json :=
+  svc.toSpec.toOpenApi title version opts security
 
 /-! ## State-machine graph exporters -/
 
@@ -602,11 +602,11 @@ structure StateTransitionEdge where
   /-- Optional extra edge label (e.g. `"ok"`, `"error"`, or guard note). -/
   label : Option String := none
   /-- Optional token-usage classification (`.borrow`, `.consume`, `.spawn`). -/
-  usage : Option TokenUsage := none
+  usage : Option Usage := none
   deriving Repr
 
-/-- Format a `TokenUsage` tag for graph edge labels. -/
-def formatTokenUsage : TokenUsage → String
+/-- Format a `Usage` tag for graph edge labels. -/
+def formatUsage : Usage → String
   | .borrow => "borrow"
   | .consume => "consume"
   | .spawn => "spawn"
@@ -650,7 +650,7 @@ namespace IntrospectInternal
 /-- Format the label text for a `StateTransitionEdge`. -/
 def edgeLabelText (e : StateTransitionEdge) : String :=
   let base := s!"{(toString e.method).toUpper} {e.path}"
-  let uPart := match e.usage with | none => "" | some u => s!" [{formatTokenUsage u}]"
+  let uPart := match e.usage with | none => "" | some u => s!" [{formatUsage u}]"
   let lPart := match e.label with | none => "" | some l => s!" ({l})"
   base ++ uPart ++ lPart
 

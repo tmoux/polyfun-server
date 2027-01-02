@@ -75,7 +75,7 @@ structure ClientConfig where
   /-- Target IP address (defaults to IPv4 loopback `127.0.0.1`). -/
   host : Std.Net.IPAddr := .v4 (.ofParts 127 0 0 1)
   /-- Optional DNS hostname or IP string overriding `host` (resolved via `Std.Async.DNS`). -/
-  hostName? : Option String := none
+  hostName : Option String := none
   /-- Target TCP port. -/
   port : UInt16 := 8080
   /-- Optional explicit `Host` header value; defaults to `hostName:port` or `host:port`. -/
@@ -104,7 +104,7 @@ def loopback (port : UInt16) (maxResponseBytes : Nat := 8 * 1024 * 1024) : Clien
 /-- Client configuration targeting a DNS hostname or IP string resolved asynchronously. -/
 def forHost (host : String) (port : UInt16) (maxResponseBytes : Nat := 8 * 1024 * 1024) :
     ClientConfig :=
-  { hostName? := some host
+  { hostName := some host
     port := port
     maxResponseBytes := maxResponseBytes }
 
@@ -117,7 +117,7 @@ def effectiveHostHeader (cfg : ClientConfig) : String :=
   match cfg.hostHeader with
   | some h => h
   | none =>
-    match cfg.hostName? with
+    match cfg.hostName with
     | some h => formatHostHeader h cfg.port
     | none => toString cfg.socketAddress
 

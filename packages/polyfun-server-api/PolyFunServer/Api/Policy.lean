@@ -7,7 +7,7 @@ public import PolyFunServer.Api.Group
 # Typed per-endpoint policy tables and trie-backed `PolicyMatcher`
 
 Associates a typed policy value `P` (e.g. rate-limit cost, auth scope, cache TTL) with every
-endpoint of an `ApiSpec` or `ApiGroup` without stringly-typed path matching, then compiles them
+endpoint of an `ApiSpec` or `RouteGroup` without stringly-typed path matching, then compiles them
 into a single `FlatTrie` matcher usable over any `HttpRequest B` body type.
 -/
 
@@ -26,8 +26,8 @@ def ApiSpec.flattenPolicies {S_in S_out P : Type} :
   | .ep _, p => [p]
   | .alt l r, ps => l.flattenPolicies ps.left ++ r.flattenPolicies ps.right
   | .prefixPath _ inner, ps => inner.flattenPolicies ps
-  | .focusOptic _ _ _ inner, ps => inner.flattenPolicies ps
-  | .focus _ _ inner, ps => inner.flattenPolicies ps
+  | .focus _ _ _ inner, ps => inner.flattenPolicies ps
+  | .focusTransition _ _ inner, ps => inner.flattenPolicies ps
 
 /-- Flattening a policy table produces one entry per mounted endpoint. -/
 theorem ApiSpec.flattenPolicies_length {S_in S_out P : Type} :
@@ -38,7 +38,7 @@ theorem ApiSpec.flattenPolicies_length {S_in S_out P : Type} :
   | .alt l r, ps => by
     simp [ApiSpec.flattenPolicies, ApiSpec.endpoints,
       flattenPolicies_length l ps.left, flattenPolicies_length r ps.right]
-  | .prefixPath _ inner, ps | .focusOptic _ _ _ inner, ps | .focus _ _ inner, ps => by
+  | .prefixPath _ inner, ps | .focus _ _ _ inner, ps | .focusTransition _ _ inner, ps => by
     simp [ApiSpec.flattenPolicies, ApiSpec.endpoints, flattenPolicies_length inner ps]
 
 /-- Build a constant `api.PolicyTable P` assigning `val` to every endpoint in `api`. -/
@@ -46,20 +46,21 @@ def ApiSpec.constPolicies {S_in S_out P : Type}
     (api : ApiSpec S_in S_out) (val : P) : api.PolicyTable P :=
   api.constMapAlt val
 
-/-- Named per-endpoint policy record mirroring an `ApiGroup` structure. -/
-abbrev ApiGroup.Policies {G : Type 1} {S_in S_out : Type}
-    [inst : ApiGroup.{0} G S_in S_out] (P : Type) (g : G) : Type :=
+/-- Named per-endpoint policy record mirroring a `RouteGroup` structure. -/
+abbrev RouteGroup.Policies {G : Type 1} {S_in S_out : Type}
+    [inst : RouteGroup.{0} G S_in S_out] (P : Type) (g : G) : Type :=
   inst.Record g fun _ _ ↦ P
 
-/-- Build a constant `ApiGroup.Policies P g` assigning `val` to every endpoint in `g`. -/
-def ApiGroup.Policies.const {G : Type 1} {S_in S_out P : Type}
-    [inst : ApiGroup.{0} G S_in S_out] {g : G} (val : P) : ApiGroup.Policies P g :=
+/-- Build a constant `RouteGroup.Policies P g` assigning `val` to every endpoint in `g`. -/
+def RouteGroup.Policies.const {G : Type 1} {S_in S_out P : Type}
+    [inst : RouteGroup.{0} G S_in S_out] {g : G} (val : P) : RouteGroup.Policies P g :=
   inst.ofAlt ((HasApiSpec.toApiSpec g).constPolicies val)
 
 /-- Default policy table assigning `default` to every endpoint in `g`. -/
-instance instInhabitedApiGroupPolicies {G : Type 1} {S_in S_out P : Type}
-    [ApiGroup.{0} G S_in S_out] [Inhabited P] {g : G} : Inhabited (ApiGroup.Policies P g) :=
-  ⟨ApiGroup.Policies.const default⟩
+instance instInhabitedRouteGroupPolicies {G : Type 1} {S_in S_out P : Type}
+    [RouteGroup.{0} G S_in S_out] [Inhabited P] {g : G} :
+    Inhabited (RouteGroup.Policies P g) :=
+  ⟨RouteGroup.Policies.const default⟩
 
 /-- Trie-backed matcher mapping `(method, path)` pairs to typed endpoint policies `P`. -/
 structure PolicyMatcher (P : Type) : Type where
@@ -88,7 +89,8 @@ def compile {S_in S_out P : Type} (api : ApiSpec S_in S_out)
 
 /-- Compile two APIs and their policy tables into a single unified `PolicyMatcher P`.
 On overlapping patterns, `lookup` follows trie specificity order (literal before capture before
-catch-all) rather than API order; use `orElse` when strict primary-first fallback is required. -/
+catch-all) rather than API order; use `lookupOrElse` when strict primary-first fallback is
+required. -/
 def compilePair {S₁ S₁' S₂ S₂' P : Type}
     (api₁ : ApiSpec S₁ S₁') (p₁ : api₁.PolicyTable P)
     (api₂ : ApiSpec S₂ S₂') (p₂ : api₂.PolicyTable P) : PolicyMatcher P :=
@@ -102,12 +104,13 @@ def lookup {P B : Type} (pm : PolicyMatcher P) (req : HttpRequest B) : Option P 
     decide (e.1.1 = req.method) && PathPattern.matchesPath e.1.2 req.path).map Prod.snd
 
 /-- Chain two `PolicyMatcher`s, falling back to `fallback` when `primary` returns `none`. -/
-def orElse {P B : Type} (primary fallback : PolicyMatcher P) (req : HttpRequest B) : Option P :=
+def lookupOrElse {P B : Type} (primary fallback : PolicyMatcher P)
+    (req : HttpRequest B) : Option P :=
   primary.lookup req <|> fallback.lookup req
 
 /-- Any policy returned by `lookup` belongs to `pm.entries` and matches `req`'s method and path. -/
-theorem lookup_some_implies {P B : Type} (pm : PolicyMatcher P) (req : HttpRequest B) (p : P)
-    (h : pm.lookup req = some p) :
+theorem mem_entries_of_lookup_eq_some {P B : Type} (pm : PolicyMatcher P)
+    (req : HttpRequest B) (p : P) (h : pm.lookup req = some p) :
     ∃ e ∈ pm.entries.toList,
       e.2 = p ∧ req.method = e.1.1 ∧ PathPattern.matchesPath e.1.2 req.path = true := by
   unfold lookup at h
@@ -125,7 +128,7 @@ theorem lookup_some_implies {P B : Type} (pm : PolicyMatcher P) (req : HttpReque
 
 /-- When entry `i` matches `req` and is pairwise `RoutePattern.disjoint` from every other entry,
 `ofEntries` deterministically returns `entries[i].2`. -/
-theorem lookup_ofEntries_unique {P B : Type} (entries : List (RoutePattern × P))
+theorem lookup_ofEntries_eq_some_of_disjoint {P B : Type} (entries : List (RoutePattern × P))
     (req : HttpRequest B) (i : Nat) (hi : i < entries.length)
     (hm : req.method = entries[i].1.1 ∧
       PathPattern.matchesPath entries[i].1.2 req.path = true)
@@ -169,29 +172,29 @@ end PolicyMatcher
 
 /-- Collect inline `EndpointMeta` rate-limit weights for every mounted endpoint in `api`. -/
 def ApiSpec.metaRateEntries {S_in S_out : Type} (api : ApiSpec S_in S_out)
-    (tagCosts : List (String × Option Nat) := [])
-    (defaultCost : Option Nat := some 1) : List (RoutePattern × Option Nat) :=
+    (tagCosts : List (String × RateCost) := [])
+    (defaultCost : RateCost := .units 1) : List (RoutePattern × RateCost) :=
   api.endpoints.map fun m ↦
     (RoutePattern.ofMounted m, m.ep.info.effectiveRateCost tagCosts defaultCost)
 
 /-- Compile an `ApiSpec`'s inline `EndpointMeta` rate-limit weights (with optional tag defaults)
-into a trie-backed `PolicyMatcher (Option Nat)`. -/
+into a trie-backed `PolicyMatcher RateCost`. -/
 def ApiSpec.metaRateMatcher {S_in S_out : Type} (api : ApiSpec S_in S_out)
-    (tagCosts : List (String × Option Nat) := [])
-    (defaultCost : Option Nat := some 1) : PolicyMatcher (Option Nat) :=
+    (tagCosts : List (String × RateCost) := [])
+    (defaultCost : RateCost := .units 1) : PolicyMatcher RateCost :=
   PolicyMatcher.ofEntries (api.metaRateEntries tagCosts defaultCost)
 
-/-- Compile a named `ApiGroup.Policies P g` record into a `PolicyMatcher P`. -/
-def ApiGroup.toPolicyMatcher {G : Type 1} {S_in S_out P : Type}
-    [inst : ApiGroup.{0} G S_in S_out] {g : G} (policies : ApiGroup.Policies P g) :
+/-- Compile a named `RouteGroup.Policies P g` record into a `PolicyMatcher P`. -/
+def RouteGroup.toPolicyMatcher {G : Type 1} {S_in S_out P : Type}
+    [inst : RouteGroup.{0} G S_in S_out] {g : G} (policies : RouteGroup.Policies P g) :
     PolicyMatcher P :=
   PolicyMatcher.compile (HasApiSpec.toApiSpec g) (inst.toAlt policies)
 
-/-- Compile two named `ApiGroup.Policies` records (e.g. public and session) into a single unified
-`PolicyMatcher P`. -/
-def ApiGroup.toPolicyMatcherPair {G₁ G₂ : Type 1} {S₁ S₁' S₂ S₂' P : Type}
-    [inst₁ : ApiGroup.{0} G₁ S₁ S₁'] [inst₂ : ApiGroup.{0} G₂ S₂ S₂']
-    {g₁ : G₁} {g₂ : G₂} (p₁ : ApiGroup.Policies P g₁) (p₂ : ApiGroup.Policies P g₂) :
+/-- Compile two named `RouteGroup.Policies` records (e.g. public and session) into a single
+unified `PolicyMatcher P`. -/
+def RouteGroup.toPolicyMatcherPair {G₁ G₂ : Type 1} {S₁ S₁' S₂ S₂' P : Type}
+    [inst₁ : RouteGroup.{0} G₁ S₁ S₁'] [inst₂ : RouteGroup.{0} G₂ S₂ S₂']
+    {g₁ : G₁} {g₂ : G₂} (p₁ : RouteGroup.Policies P g₁) (p₂ : RouteGroup.Policies P g₂) :
     PolicyMatcher P :=
   PolicyMatcher.compilePair
     (HasApiSpec.toApiSpec g₁) (inst₁.toAlt p₁)

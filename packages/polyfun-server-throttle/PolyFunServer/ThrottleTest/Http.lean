@@ -7,7 +7,7 @@ import PolyFunServer.Throttle.Http
 Exercises `HttpThrottleConfig`, `httpThrottle`, `429 Too Many Requests` JSON body and
 `retry-after` headers, health-check bypass, zero application calls on denial, per-key
 isolation, non-unit costs, `delaySeconds`/`delaySecondsFromMillis`, all HTTP throttle laws,
-and `mkConcurrentFixedWindow`.
+and `mkConcurrentBoundedWindow`.
 -/
 
 namespace PolyFunServer.ThrottleTest.Http
@@ -28,7 +28,7 @@ def testWindowCfg : FixedWindowConfig Nat Nat where
   windowOf t := t / 10
   windowEnd w := (w + 1) * 10
 
-abbrev TestM := StateT (WindowState String Nat) (StateM Nat)
+abbrev TestM := StateT (FixedWindow.State String Nat) (StateM Nat)
 
 /-- Counting dummy app that increments its call counter each time it is invoked. -/
 def countingApp : Handler TestM (HttpWire HttpBody) :=
@@ -43,11 +43,11 @@ def deltaFixedWindow (now : Nat) : Handler TestM (RateLimitE String Nat) :=
       | .deny retryAt => .deny (delaySeconds now retryAt))⟩
 
 def throttledServer (now : Nat) : Handler TestM (HttpWire HttpBody) :=
-  (httpThrottle testHttpThrottleCfg).apply
+  (httpThrottle testHttpThrottleCfg).wrap
     (Handler.sum countingApp (deltaFixedWindow now))
 
-def runReq (now : Nat) (req : HttpRequest HttpBody) (st : WindowState String Nat) (calls : Nat) :
-    HttpResponse HttpBody × WindowState String Nat × Nat :=
+def runReq (now : Nat) (req : HttpRequest HttpBody) (st : FixedWindow.State String Nat)
+    (calls : Nat) : HttpResponse HttpBody × FixedWindow.State String Nat × Nat :=
   let ((resp, st'), calls') := ((throttledServer now req).run st).run calls
   (resp, st', calls')
 
@@ -55,7 +55,7 @@ private def httpThrottleSpec : Spec :=
   describe "HTTP throttling middleware" do
     it "bypasses exempted /health requests" do
       let req : HttpRequest HttpBody := ⟨.get, ["health"], [], [], .empty, some "1.2.3.4"⟩
-      let (r1, st1, c1) := runReq 5 req WindowState.empty 0
+      let (r1, st1, c1) := runReq 5 req FixedWindow.empty 0
       let (r2, st2, c2) := runReq 5 req st1 c1
       let (r3, _, c3) := runReq 5 req st2 c2
       expect (r1.status.toCode == 200 && r2.status.toCode == 200 &&
@@ -63,7 +63,7 @@ private def httpThrottleSpec : Spec :=
     it "enforces limit, returns 429 with Retry-After, isolates IPs, and resets" do
       let ip1Get : HttpRequest HttpBody := ⟨.get, ["api"], [], [], .empty, some "1.2.3.4"⟩
       let ip2Post : HttpRequest HttpBody := ⟨.post, ["api"], [], [], .empty, some "5.6.7.8"⟩
-      let (r1, st1, c1) := runReq 5 ip1Get WindowState.empty 0
+      let (r1, st1, c1) := runReq 5 ip1Get FixedWindow.empty 0
       let (r2, st2, c2) := runReq 6 ip1Get st1 c1
       let (r3, st3, c3) := runReq 7 ip1Get st2 c2
       let (r4, st4, c4) := runReq 7 ip2Post st3 c3
@@ -105,20 +105,20 @@ private def clientIpSpec : Spec :=
 -- 4. Instantiate all kernel-verified HTTP throttle laws.
 example (app : Handler Id (HttpWire HttpBody)) (limiter : Handler Id (RateLimitE String Nat))
     (req : HttpRequest HttpBody) (hk : testHttpThrottleCfg.key req = none) :
-    ((httpThrottle testHttpThrottleCfg).apply (Handler.sum app limiter)) req = app req :=
+    ((httpThrottle testHttpThrottleCfg).wrap (Handler.sum app limiter)) req = app req :=
   httpThrottle_unkeyed testHttpThrottleCfg app limiter req hk
 
 example (app : Handler Id (HttpWire HttpBody)) (limiter : Handler Id (RateLimitE String Nat))
     (req : HttpRequest HttpBody) (k : String) (hk : testHttpThrottleCfg.key req = some k)
     (hallow : limiter (k, testHttpThrottleCfg.cost req) = pure .allow) :
-    ((httpThrottle testHttpThrottleCfg).apply (Handler.sum app limiter)) req = app req :=
+    ((httpThrottle testHttpThrottleCfg).wrap (Handler.sum app limiter)) req = app req :=
   httpThrottle_allow testHttpThrottleCfg app limiter req k hk hallow
 
 example (app : Handler Id (HttpWire HttpBody)) (limiter : Handler Id (RateLimitE String Nat))
     (req : HttpRequest HttpBody) (k : String) (retryAt : Nat)
     (hk : testHttpThrottleCfg.key req = some k)
     (hdeny : limiter (k, testHttpThrottleCfg.cost req) = pure (.deny retryAt)) :
-    ((httpThrottle testHttpThrottleCfg).apply (Handler.sum app limiter)) req =
+    ((httpThrottle testHttpThrottleCfg).wrap (Handler.sum app limiter)) req =
       pure (rateLimitedResponse testHttpThrottleCfg ⟨retryAt⟩) :=
   httpThrottle_deny testHttpThrottleCfg app limiter req k retryAt hk hdeny
 
@@ -154,7 +154,7 @@ private structure Todo where
 
 private inductive TodoErr where
   | notFound
-  deriving DecidableEq, Repr, Wire, HttpError
+  deriving DecidableEq, Repr, Wire, ErrorStatus
 
 private routes TodoApi where
   health : GET "health" => PlainText | noRateLimit
@@ -169,10 +169,11 @@ private def mkTodoBase : HttpApp :=
       create := fun t ↦ pure ⟨1, t⟩, delete := fun _ ↦ pure (.ok ()) }
 
 private def withRateLimitSpec : Spec :=
-  describe "HttpApp.withRateLimit (HasRateMatcher)" do
+  describe "HttpApp.withRateLimit (HasRateLimitMatcher)" do
     it "honors inline noRateLimit, tag costs, rateCost, and withRateLimitFor on TodoApi" do
-      let cfg : RateLimitConfig := { rateLimitPerWindow := 4, rateLimitWindowMs := 10000 }
-      let app := mkTodoBase.withRateLimit cfg (tagCosts := [("write", some 2)]) (clock := pure 100)
+      let cfg : RateLimitConfig := { limit := 4, windowMs := 10000 }
+      let app := mkTodoBase.withRateLimit cfg
+        (tagCosts := [("write", .units 2)]) (clock := pure 100)
       let cli ← TodoApi.testClient app
       match NonEmptyString.ofString? "buy milk" with
       | none => fail "non-empty literal failed"
@@ -184,7 +185,7 @@ private def withRateLimitSpec : Spec :=
         expect ((← cli.create title) matches .ok _)   -- used 4 / 4
         expect ((← cli.create title) matches .error (.rateLimited _)) -- 4 + 2 > 4
         let appFor := mkTodoBase.withRateLimitFor TodoApi.verified
-          { rateLimitPerWindow := 2, rateLimitWindowMs := 10000 } (clock := pure 100)
+          { limit := 2, windowMs := 10000 } (clock := pure 100)
         let cliFor ← TodoApi.testClient appFor
         expect ((← cliFor.delete 1) matches .error (.rateLimited _))
 

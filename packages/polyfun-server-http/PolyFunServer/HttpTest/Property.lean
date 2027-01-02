@@ -50,14 +50,14 @@ private def checkIpRoundTrip (seedA seedB portRaw : Nat) : Bool :=
   let v4Port := s!"{v4}:{port}"
   let v6Port := s!"[{v6}]:{port}"
   let v4Ok :=
-    stripAddressPort v4 == some v4 &&
-    stripAddressPort v4Port == some v4 &&
+    parseCanonicalHostIp? v4 == some v4 &&
+    parseCanonicalHostIp? v4Port == some v4 &&
     normalizeIp v4 == v4
   let v6Canon := (parseIpAddr v6).map toString
   let v6Ok :=
     v6Canon.isSome &&
-    stripAddressPort v6 == v6Canon &&
-    stripAddressPort v6Port == v6Canon &&
+    parseCanonicalHostIp? v6 == v6Canon &&
+    parseCanonicalHostIp? v6Port == v6Canon &&
     v6Canon.map normalizeIp == v6Canon
   let client := mkIpv4 (a + 1) b c d
   let proxy := mkIpv4 (a + 2) b c d
@@ -73,9 +73,9 @@ private def checkIpRoundTrip (seedA seedB portRaw : Nat) : Bool :=
   v4Ok && v6Ok && hopOk && untrustedOk
 
 private def checkStripFuzz (s : String) : Bool :=
-  match stripAddressPort s with
+  match parseCanonicalHostIp? s with
   | none => true
-  | some ip => (parseIpAddr ip).isSome && stripAddressPort ip == some ip
+  | some ip => (parseIpAddr ip).isSome && parseCanonicalHostIp? ip == some ip
 
 private def ipProxySpec : Spec :=
   describe "IP parsing and trusted proxy extraction" do
@@ -83,7 +83,7 @@ private def ipProxySpec : Spec :=
       checkPlausible
         (∀ (seedA seedB portRaw : Nat), checkIpRoundTrip seedA seedB portRaw = true)
         (seed := 5001) (numInst := 200) (maxSize := 65536)
-    it "ensures every accepted stripAddressPort output is canonical and valid" do
+    it "ensures every accepted parseCanonicalHostIp? output is canonical and valid" do
       checkPlausible
         (∀ s : String, checkStripFuzz s = true)
         (seed := 5002) (numInst := 200) (maxSize := 48)

@@ -5,8 +5,9 @@ public import PolyFunServer.Http.Config
 /-!
 # TLS server and client configuration
 
-Configuration records for `startTlsServer` / `withTlsServer` and `sendHttpsRequest` /
-`httpsClient` / `TlsPool`. Peer certificate and hostname verification are enabled by default.
+Configuration records for `startTlsServer` / `serveTlsBlocking` / `withTlsServer` and
+`sendHttpsRequest` / `httpsWireHandler` / `TlsPool`. Peer certificate and hostname verification
+are enabled by default.
 -/
 
 @[expose] public section
@@ -29,8 +30,8 @@ structure TlsServerConfig where
   backlog : UInt32 := 128
   /-- Maximum request body size in bytes before returning `413 Payload Too Large`. -/
   maxBodyBytes : Nat := 1024 * 1024
-  /-- Maximum TLS handshake duration in milliseconds. -/
-  handshakeTimeoutMs : Nat := 10000
+  /-- Optional maximum TLS handshake duration in milliseconds (`none` disables timeout). -/
+  handshakeTimeoutMs : Option Nat := some 10000
   /-- Underlying `Std.Http.Config` limits, connection cap, and HTTP timeouts. -/
   httpConfig : Std.Http.Config := {}
   /-- Optional callback invoked when an application handler throws an unexpected `IO.Error`. -/
@@ -51,7 +52,7 @@ structure TlsClientConfig where
   /-- Server name used for TLS SNI and peer certificate hostname/IP verification. -/
   serverName : String := "localhost"
   /-- Optional path to PEM CA certificate bundle (`none` uses system default trust store). -/
-  caCertPath : Option String := none
+  caCertPemPath : Option String := none
   /-- Disable certificate and hostname verification (testing only; defaults to `false`). -/
   insecureSkipVerify : Bool := false
   /-- Optional explicit `Host` header value (defaults to `serverName:port`). -/
@@ -59,9 +60,9 @@ structure TlsClientConfig where
   /-- Maximum response body size in bytes. -/
   maxResponseBytes : Nat := 8 * 1024 * 1024
   /-- Read buffer chunk size in bytes. -/
-  recvChunkSize : UInt32 := 8192
-  /-- Connect/read/write timeout in milliseconds (`0` disables timeout). -/
-  ioTimeoutMs : UInt32 := 30000
+  recvChunkSize : UInt64 := 8192
+  /-- Optional connect/read/write timeout in milliseconds (`none` disables timeout). -/
+  ioTimeoutMs : Option Nat := some 30000
   /-- Underlying HTTP/1.1 framing configuration. -/
   h1Config : Std.Http.Protocol.H1.Config := {}
 
@@ -73,15 +74,14 @@ def TlsClientConfig.effectiveHostHeader (cfg : TlsClientConfig) : String :=
 
 /-- Project `cfg` into a transport-agnostic `ClientConfig` for dialing and H1 exchange. -/
 def TlsClientConfig.toClientConfig (cfg : TlsClientConfig) : ClientConfig :=
-  let timeout? := if cfg.ioTimeoutMs == 0 then none else some cfg.ioTimeoutMs.toNat
-  { hostName? := some cfg.host
+  { hostName := some cfg.host
     port := cfg.port
     hostHeader := some cfg.effectiveHostHeader
     maxResponseBytes := cfg.maxResponseBytes
-    recvChunkSize := cfg.recvChunkSize.toUInt64
-    connectTimeoutMs := timeout?
-    readTimeoutMs := timeout?
-    requestTimeoutMs := timeout?
+    recvChunkSize := cfg.recvChunkSize
+    connectTimeoutMs := cfg.ioTimeoutMs
+    readTimeoutMs := cfg.ioTimeoutMs
+    requestTimeoutMs := cfg.ioTimeoutMs
     h1Config := cfg.h1Config }
 
 end PolyFunServer.Tls

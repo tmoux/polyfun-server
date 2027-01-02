@@ -101,7 +101,7 @@ def headersToPairs (headers : Std.Http.Headers) : List (String × String) :=
 
 /-- Convert header pairs into `Std.Http.Headers`, failing if any header name or value
 is syntactically invalid. -/
-def pairsToHeaders? (pairs : List (String × String)) : Except String Std.Http.Headers :=
+def pairsToHeaders (pairs : List (String × String)) : Except String Std.Http.Headers :=
   pairs.foldlM (init := Std.Http.Headers.empty) fun acc (k, v) ↦
     match acc.insert? k v with
     | some next => .ok next
@@ -131,7 +131,7 @@ def toStdRequestHead (hostHeader : String) (req : HttpRequest HttpBody) :
   if req.path == [""] then
     .error "cannot encode single empty path segment in origin-form URI"
   let (bytes, defaultCt?) := encodeWireBody req.body
-  let baseHeaders := stripFramingHeaders (← pairsToHeaders? req.headers)
+  let baseHeaders := stripFramingHeaders (← pairsToHeaders req.headers)
   let headers ←
     match baseHeaders.getAll? Std.Http.Header.Name.host with
     | some vals =>
@@ -157,12 +157,12 @@ def toStdRequestHead (hostHeader : String) (req : HttpRequest HttpBody) :
 
 /-- Convert a pure `HttpResponse HttpBody` into a `Std.Http.Response Std.Http.Body.Any`,
 rejecting interim `1xx` statuses and invalid headers instead of dropping them silently. -/
-def toStdResponse? (resp : HttpResponse HttpBody) :
+def tryToStdResponse (resp : HttpResponse HttpBody) :
     Std.Async.Async (Except String (Std.Http.Response Std.Http.Body.Any)) := do
   if resp.status.isInformational then
     return .error "handler returned interim 1xx status"
   let (bytes, defaultCt?) := encodeWireBody resp.body
-  let baseHeaders ← match pairsToHeaders? resp.headers with
+  let baseHeaders ← match pairsToHeaders resp.headers with
     | .ok hs => pure (stripFramingHeaders hs)
     | .error msg => return .error msg
   let headers ← match defaultCt? with
@@ -187,7 +187,7 @@ On invalid headers or interim `1xx` status, emits a clean `500 Internal Server E
 instead of silently dropping headers. -/
 def toStdResponse (resp : HttpResponse HttpBody) :
     Std.Async.Async (Std.Http.Response Std.Http.Body.Any) := do
-  match ← toStdResponse? resp with
+  match ← tryToStdResponse resp with
   | .ok stdResp => return stdResp
   | .error _ =>
     let errBytes := (Lean.Json.compress (Lean.Json.mkObj

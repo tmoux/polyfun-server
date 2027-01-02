@@ -13,22 +13,26 @@ window `w` is allowed iff `used + cost ≤ limit`; otherwise it is denied with
 ## Main definitions
 
 * `FixedWindowConfig`, `FixedWindowConfig.ofDuration`, `FixedWindowConfig.perMillis`,
-  `FixedWindowConfig.perSeconds`, `delaySeconds`, `delaySecondsFromMillis`,
-  `WindowState`, `usedIn`, `step`.
-* `WithinLimit`, `admittedCost`, `runTrace`, `admittedCostInWindow`.
+  `FixedWindowConfig.perSeconds`, `delaySeconds`, `delaySecondsFromMillis`.
+* `FixedWindow.State`, `FixedWindow.empty`, `FixedWindow.usedIn`, `FixedWindow.step`,
+  `FixedWindow.WithinLimit`, `FixedWindow.admittedCost`, `FixedWindow.runTrace`,
+  `FixedWindow.admittedCostInWindow`.
 * `fixedWindow`: stateful handler for `RateLimitE Key Time` given any time-reading action
   `clock : m Time`.
 
 ## Main statements
 
-* `step_allow_iff`, `step_deny_iff`: exact admission characterization.
-* `withinLimit_empty`, `step_preserves_withinLimit`, `runTrace_withinLimit`.
-* `runTrace_usedIn_eq`, `runTrace_admittedCost_le`: admitted cost in a single window never
-  exceeds `limit`.
-* `runTrace_keyMonotone_admittedCost_le`, `runTrace_monotone_admittedCost_le`: for any trace
-  with per-key (or globally) nondecreasing window timestamps, the total admitted cost for every
-  key in every window never exceeds `limit`.
-* `fixedWindow_apply_const`: running `fixedWindow` with a constant clock agrees with `step`.
+* `FixedWindow.step_allow_iff`, `FixedWindow.step_deny_iff`: exact admission characterization.
+* `FixedWindow.withinLimit_empty`, `FixedWindow.withinLimit_step`,
+  `FixedWindow.withinLimit_runTrace`.
+* `FixedWindow.usedIn_runTrace_eq`, `FixedWindow.admittedCostInWindow_runTrace_le`: admitted cost
+  in a single window never exceeds `limit`.
+* `FixedWindow.admittedCostInWindow_runTrace_le_of_keyMonotone`,
+  `FixedWindow.admittedCostInWindow_runTrace_le_of_monotone`: for any trace with per-key (or
+  globally) nondecreasing window timestamps, the total admitted cost for every key in every window
+  never exceeds `limit`.
+* `fixedWindow_apply_const`: running `fixedWindow` with a constant clock agrees with
+  `FixedWindow.step`.
 -/
 
 @[expose] public section
@@ -79,14 +83,16 @@ suitable for pairing a millisecond monotonic clock with RFC 9110 `Retry-After`. 
 def delaySecondsFromMillis (now retryAt : Nat) : Nat :=
   (retryAt - now + 999) / 1000
 
+namespace FixedWindow
+
 /-- Per-key fixed-window counters: the last active window and the cost admitted in it. -/
-abbrev WindowState (Key Win : Type u) := Key → Option (Win × Nat)
+abbrev State (Key Win : Type u) := Key → Option (Win × Nat)
 
 /-- Empty fixed-window state with no recorded usage. -/
-def WindowState.empty {Key Win : Type u} : WindowState Key Win := fun _ ↦ none
+def empty {Key Win : Type u} : State Key Win := fun _ ↦ none
 
 /-- Usage recorded for key `k` in window `w` (`0` if `k` has no entry or a different window). -/
-def usedIn {Key Win : Type u} [DecidableEq Win] (st : WindowState Key Win) (k : Key) (w : Win) :
+def usedIn {Key Win : Type u} [DecidableEq Win] (st : State Key Win) (k : Key) (w : Win) :
     Nat :=
   match st k with
   | some (w', u) => if w' = w then u else 0
@@ -94,8 +100,8 @@ def usedIn {Key Win : Type u} [DecidableEq Win] (st : WindowState Key Win) (k : 
 
 /-- Pure fixed-window transition for a single request at time `now`. -/
 def step {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
-    (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
-    (now : Time) (k : Key) (cost : Nat) : Decision Time × WindowState Key Win :=
+    (cfg : FixedWindowConfig Win Time) (st : State Key Win)
+    (now : Time) (k : Key) (cost : Nat) : RateDecision Time × State Key Win :=
   let w := cfg.windowOf now
   let used := usedIn st k w
   if used + cost ≤ cfg.limit then
@@ -105,18 +111,18 @@ def step {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
 
 /-- Every counter stored in `st` is at most `cfg.limit`. -/
 def WithinLimit {Key Win Time : Type u} (cfg : FixedWindowConfig Win Time)
-    (st : WindowState Key Win) : Prop :=
+    (st : State Key Win) : Prop :=
   ∀ k w u, st k = some (w, u) → u ≤ cfg.limit
 
 /-- Cost admitted by a decision (`cost` if allowed, `0` if denied). -/
-def admittedCost {Time : Type u} : Decision Time → Nat → Nat
+def admittedCost {Time : Type u} : RateDecision Time → Nat → Nat
   | .allow, cost => cost
   | .deny _, _ => 0
 
 /-- Run a sequence of `(time, key, cost)` requests through `step`, recording each decision. -/
 def runTrace {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
-    (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win) :
-    List (Time × Key × Nat) → List ((Time × Key × Nat) × Decision Time) × WindowState Key Win
+    (cfg : FixedWindowConfig Win Time) (st : State Key Win) :
+    List (Time × Key × Nat) → List ((Time × Key × Nat) × RateDecision Time) × State Key Win
   | [] => ([], st)
   | (now, k, cost) :: rest =>
     let (d, st') := step cfg st now k cost
@@ -126,21 +132,11 @@ def runTrace {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
 /-- Total admitted cost for key `k` in window `w` across a recorded trace. -/
 def admittedCostInWindow {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
     (cfg : FixedWindowConfig Win Time) (k : Key) (w : Win) :
-    List ((Time × Key × Nat) × Decision Time) → Nat
+    List ((Time × Key × Nat) × RateDecision Time) → Nat
   | [] => 0
   | ((now, k', cost), d) :: rest =>
     (if k' = k ∧ cfg.windowOf now = w then admittedCost d cost else 0) +
       admittedCostInWindow cfg k w rest
-
-/-- Stateful `RateLimitE` handler backed by the fixed-window state machine and a clock action
-`clock : m Time`. -/
-@[simps]
-def fixedWindow {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
-    {m : Type u → Type v} [Functor m]
-    (cfg : FixedWindowConfig Win Time) (clock : m Time) :
-    Handler.Stateful m (WindowState Key Win) (RateLimitE Key Time) where
-  toFun q := StateT.mk fun st ↦
-    (fun now ↦ step cfg st now q.1 q.2) <$> clock
 
 section StateProofs
 
@@ -148,13 +144,13 @@ variable {Key Win Time : Type u}
 
 /-- The empty state satisfies `WithinLimit`. -/
 theorem withinLimit_empty (cfg : FixedWindowConfig Win Time) :
-    WithinLimit cfg (WindowState.empty (Key := Key) (Win := Win)) :=
+    WithinLimit cfg (empty (Key := Key) (Win := Win)) :=
   fun _ _ _ h ↦ nomatch h
 
 /-- If `st` satisfies `WithinLimit`, then `usedIn st k w ≤ cfg.limit` for every key and
 window. -/
 theorem usedIn_le_limit [DecidableEq Win] {cfg : FixedWindowConfig Win Time}
-    {st : WindowState Key Win} (hlim : WithinLimit cfg st) (k : Key) (w : Win) :
+    {st : State Key Win} (hlim : WithinLimit cfg st) (k : Key) (w : Win) :
     usedIn st k w ≤ cfg.limit := by
   unfold usedIn
   cases h : st k with
@@ -173,37 +169,37 @@ variable {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
 
 /-- Exact admission characterization: `step` allows iff adding `cost` to the key's usage in
 the current window stays within `cfg.limit`. -/
-theorem step_allow_iff (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+theorem step_allow_iff (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (now : Time) (k : Key) (cost : Nat) :
     (step cfg st now k cost).1 = .allow ↔ usedIn st k (cfg.windowOf now) + cost ≤ cfg.limit := by
   unfold step; dsimp only; split <;> simp_all
 
 /-- Exact denial characterization: `step` denies with `windowEnd` iff adding `cost` would
 exceed `cfg.limit`. -/
-theorem step_deny_iff (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+theorem step_deny_iff (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (now : Time) (k : Key) (cost : Nat) :
     (step cfg st now k cost).1 = .deny (cfg.windowEnd (cfg.windowOf now)) ↔
       cfg.limit < usedIn st k (cfg.windowOf now) + cost := by
   unfold step; dsimp only; split <;> simp_all
 
-private theorem step_apply_ne (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+private theorem step_apply_ne (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (now : Time) {k' k : Key} (cost : Nat) (hne : k' ≠ k) :
     (step cfg st now k' cost).2 k = st k := by
   unfold step; dsimp only; split <;> simp [Ne.symm hne]
 
-private theorem usedIn_step_ne (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+private theorem usedIn_step_ne (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (now : Time) {k' k : Key} (w : Win) (cost : Nat) (hne : k' ≠ k) :
     usedIn (step cfg st now k' cost).2 k w = usedIn st k w := by
   simp [usedIn, step_apply_ne cfg st now cost hne]
 
-private theorem usedIn_step_same (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+private theorem usedIn_step_same (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (now : Time) (k : Key) {w : Win} (cost : Nat) (hw : cfg.windowOf now = w) :
     usedIn (step cfg st now k cost).2 k w =
       usedIn st k w + admittedCost (step cfg st now k cost).1 cost := by
   unfold step; dsimp only; rw [hw]
   split <;> simp [usedIn, admittedCost]
 
-private theorem step_window_mem (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+private theorem step_window_mem (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (now : Time) (k : Key) (cost : Nat) {w' : Win} {u' : Nat}
     (hs : (step cfg st now k cost).2 k = some (w', u')) :
     st k = some (w', u') ∨ w' = cfg.windowOf now := by
@@ -214,7 +210,7 @@ private theorem step_window_mem (cfg : FixedWindowConfig Win Time) (st : WindowS
   · exact .inl hs
 
 /-- `step` preserves `WithinLimit`. -/
-theorem step_preserves_withinLimit (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+theorem withinLimit_step (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (now : Time) (k : Key) (cost : Nat) (hlim : WithinLimit cfg st) :
     WithinLimit cfg (step cfg st now k cost).2 := by
   unfold step; dsimp only
@@ -228,16 +224,16 @@ theorem step_preserves_withinLimit (cfg : FixedWindowConfig Win Time) (st : Wind
   · exact hlim
 
 /-- Running any trace preserves `WithinLimit`. -/
-theorem runTrace_withinLimit (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+theorem withinLimit_runTrace (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (reqs : List (Time × Key × Nat)) (hlim : WithinLimit cfg st) :
     WithinLimit cfg (runTrace cfg st reqs).2 := by
   induction reqs generalizing st with
   | nil => exact hlim
-  | cons r rest ih => exact ih _ (step_preserves_withinLimit cfg st r.1 r.2.1 r.2.2 hlim)
+  | cons r rest ih => exact ih _ (withinLimit_step cfg st r.1 r.2.1 r.2.2 hlim)
 
 /-- When every request for `k` falls in window `w`, `usedIn` after the trace equals the
 initial usage plus the total admitted cost for `k` in `w`. -/
-theorem runTrace_usedIn_eq (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
+theorem usedIn_runTrace_eq (cfg : FixedWindowConfig Win Time) (st : State Key Win)
     (k : Key) (w : Win) (reqs : List (Time × Key × Nat))
     (hsame : ∀ r ∈ reqs, r.2.1 = k → cfg.windowOf r.1 = w) :
     usedIn (runTrace cfg st reqs).2 k w =
@@ -256,21 +252,20 @@ theorem runTrace_usedIn_eq (cfg : FixedWindowConfig Win Time) (st : WindowState 
     · rw [ih _ hrest, usedIn_step_ne cfg st now w cost hk]
       simp [hk]
 
-/-- For any trace starting from `WindowState.empty` in which all requests for `k` fall in
-window `w`, the total admitted cost for `k` in `w` is at most `cfg.limit`. -/
-theorem runTrace_admittedCost_le (cfg : FixedWindowConfig Win Time)
+/-- For any trace starting from `empty` in which all requests for `k` fall in window `w`, the
+total admitted cost for `k` in `w` is at most `cfg.limit`. -/
+theorem admittedCostInWindow_runTrace_le (cfg : FixedWindowConfig Win Time)
     (k : Key) (w : Win) (reqs : List (Time × Key × Nat))
     (hsame : ∀ r ∈ reqs, r.2.1 = k → cfg.windowOf r.1 = w) :
-    admittedCostInWindow cfg k w (runTrace cfg WindowState.empty reqs).1 ≤ cfg.limit := by
-  have heq := runTrace_usedIn_eq cfg WindowState.empty k w reqs hsame
-  have hlim := usedIn_le_limit (runTrace_withinLimit cfg WindowState.empty reqs
-    (withinLimit_empty cfg)) k w
-  have hempty : usedIn (WindowState.empty (Key := Key) (Win := Win)) k w = 0 := rfl
+    admittedCostInWindow cfg k w (runTrace cfg empty reqs).1 ≤ cfg.limit := by
+  have heq := usedIn_runTrace_eq cfg empty k w reqs hsame
+  have hlim := usedIn_le_limit (withinLimit_runTrace cfg empty reqs (withinLimit_empty cfg)) k w
+  have hempty : usedIn (empty (Key := Key) (Win := Win)) k w = 0 := rfl
   omega
 
 /-- Generic zero-cost lemma over any recorded decision trace whose requests avoid `(k, w)`. -/
 theorem admittedCostInWindow_eq_zero_of_all (cfg : FixedWindowConfig Win Time)
-    (k : Key) (w : Win) (trace : List ((Time × Key × Nat) × Decision Time))
+    (k : Key) (w : Win) (trace : List ((Time × Key × Nat) × RateDecision Time))
     (hne : ∀ e ∈ trace, e.1.2.1 = k → cfg.windowOf e.1.1 ≠ w) :
     admittedCostInWindow cfg k w trace = 0 := by
   induction trace with
@@ -282,8 +277,8 @@ theorem admittedCostInWindow_eq_zero_of_all (cfg : FixedWindowConfig Win Time)
     simp [admittedCostInWindow, hhead, ih fun e' he' ↦ hne e' (List.mem_cons_of_mem _ he')]
 
 /-- Every entry recorded by `runTrace` comes from the input request list. -/
-theorem runTrace_fst_mem (cfg : FixedWindowConfig Win Time) (st : WindowState Key Win)
-    (reqs : List (Time × Key × Nat)) {e : (Time × Key × Nat) × Decision Time}
+theorem runTrace_fst_mem (cfg : FixedWindowConfig Win Time) (st : State Key Win)
+    (reqs : List (Time × Key × Nat)) {e : (Time × Key × Nat) × RateDecision Time}
     (he : e ∈ (runTrace cfg st reqs).1) : e.1 ∈ reqs := by
   induction reqs generalizing st with
   | nil => simp [runTrace] at he
@@ -292,7 +287,7 @@ theorem runTrace_fst_mem (cfg : FixedWindowConfig Win Time) (st : WindowState Ke
     exact he.elim (fun h ↦ .inl (h ▸ rfl)) (fun h ↦ .inr (ih _ h))
 
 private theorem step_preserves_keyMono [Preorder Win] (cfg : FixedWindowConfig Win Time)
-    (st : WindowState Key Win) (now : Time) (k' k : Key) (cost : Nat)
+    (st : State Key Win) (now : Time) (k' k : Key) (cost : Nat)
     (rest : List (Time × Key × Nat))
     (hle : k' = k → ∀ r' ∈ rest, r'.2.1 = k → cfg.windowOf now ≤ cfg.windowOf r'.1)
     (hmono : ∀ r' ∈ rest, r'.2.1 = k → ∀ w' u', st k = some (w', u') → w' ≤ cfg.windowOf r'.1) :
@@ -308,7 +303,7 @@ private theorem step_preserves_keyMono [Preorder Win] (cfg : FixedWindowConfig W
     exact hmono r' hr' hk' w' u' hs
 
 private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowConfig Win Time)
-    (st : WindowState Key Win) (k : Key) (w : Win) (reqs : List (Time × Key × Nat))
+    (st : State Key Win) (k : Key) (w : Win) (reqs : List (Time × Key × Nat))
     (hlim : WithinLimit cfg st)
     (hsorted : ((reqs.filter fun r ↦ decide (r.2.1 = k)).map fun r ↦ cfg.windowOf r.1).Pairwise
       (· ≤ ·))
@@ -318,7 +313,7 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
   | nil => simpa [runTrace, admittedCostInWindow] using usedIn_le_limit hlim k w
   | cons r rest ih =>
     obtain ⟨now, k', cost⟩ := r
-    have hlim' := step_preserves_withinLimit cfg st now k' cost hlim
+    have hlim' := withinLimit_step cfg st now k' cost hlim
     dsimp only [runTrace, admittedCostInWindow]
     by_cases hk : k' = k
     · subst hk
@@ -353,38 +348,50 @@ private theorem runTrace_keyMonotone_aux [PartialOrder Win] (cfg : FixedWindowCo
       simpa [hk] using hih
 
 /-- **Per-key window bound.** For any trace whose window identifiers are nondecreasing for key
-`k`, starting from `WindowState.empty`, the total cost admitted for `k` in any window `w` is at
-most `cfg.limit`. -/
-theorem runTrace_keyMonotone_admittedCost_le [PartialOrder Win]
+`k`, starting from `empty`, the total cost admitted for `k` in any window `w` is at most
+`cfg.limit`. -/
+theorem admittedCostInWindow_runTrace_le_of_keyMonotone [PartialOrder Win]
     (cfg : FixedWindowConfig Win Time) (reqs : List (Time × Key × Nat)) (k : Key)
     (hsorted : ((reqs.filter fun r ↦ decide (r.2.1 = k)).map fun r ↦ cfg.windowOf r.1).Pairwise
       (· ≤ ·))
     (w : Win) :
-    admittedCostInWindow cfg k w (runTrace cfg WindowState.empty reqs).1 ≤ cfg.limit := by
-  have h := runTrace_keyMonotone_aux cfg WindowState.empty k w reqs
+    admittedCostInWindow cfg k w (runTrace cfg empty reqs).1 ≤ cfg.limit := by
+  have h := runTrace_keyMonotone_aux cfg empty k w reqs
     (withinLimit_empty cfg) hsorted (fun _ _ _ _ _ hs ↦ nomatch hs)
-  have hempty : usedIn (WindowState.empty (Key := Key) (Win := Win)) k w = 0 := rfl
+  have hempty : usedIn (empty (Key := Key) (Win := Win)) k w = 0 := rfl
   rwa [hempty, Nat.zero_add] at h
 
 /-- **Global window bound.** For any trace whose window identifiers are nondecreasing, starting
-from `WindowState.empty`, the total cost admitted for any key `k` in any window `w` is at most
-`cfg.limit`. -/
-theorem runTrace_monotone_admittedCost_le [PartialOrder Win]
+from `empty`, the total cost admitted for any key `k` in any window `w` is at most `cfg.limit`. -/
+theorem admittedCostInWindow_runTrace_le_of_monotone [PartialOrder Win]
     (cfg : FixedWindowConfig Win Time) (reqs : List (Time × Key × Nat))
     (hsorted : (reqs.map fun r ↦ cfg.windowOf r.1).Pairwise (· ≤ ·))
     (k : Key) (w : Win) :
-    admittedCostInWindow cfg k w (runTrace cfg WindowState.empty reqs).1 ≤ cfg.limit :=
-  runTrace_keyMonotone_admittedCost_le cfg reqs k
+    admittedCostInWindow cfg k w (runTrace cfg empty reqs).1 ≤ cfg.limit :=
+  admittedCostInWindow_runTrace_le_of_keyMonotone cfg reqs k
     (hsorted.sublist (List.filter_sublist.map _)) w
 
-/-- Running `fixedWindow` with a constant clock agrees with `step`. -/
-theorem fixedWindow_apply_const {m : Type u → Type v} [Applicative m] [LawfulApplicative m]
-    (cfg : FixedWindowConfig Win Time) (now : Time) (k : Key) (cost : Nat)
-    (st : WindowState Key Win) :
-    (fixedWindow (m := m) cfg (pure now) (k, cost)).run st =
-      pure (step cfg st now k cost) := by
-  simp [fixedWindow, StateT.run, StateT.mk]
-
 end StepProofs
+
+end FixedWindow
+
+/-- Stateful `RateLimitE` handler backed by the fixed-window state machine and a clock action
+`clock : m Time`. -/
+@[simps]
+def fixedWindow {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
+    {m : Type u → Type v} [Functor m]
+    (cfg : FixedWindowConfig Win Time) (clock : m Time) :
+    Handler.Stateful m (FixedWindow.State Key Win) (RateLimitE Key Time) where
+  toFun q := StateT.mk fun st ↦
+    (fun now ↦ FixedWindow.step cfg st now q.1 q.2) <$> clock
+
+/-- Running `fixedWindow` with a constant clock agrees with `FixedWindow.step`. -/
+theorem fixedWindow_apply_const {Key Win Time : Type u} [DecidableEq Key] [DecidableEq Win]
+    {m : Type u → Type v} [Applicative m] [LawfulApplicative m]
+    (cfg : FixedWindowConfig Win Time) (now : Time) (k : Key) (cost : Nat)
+    (st : FixedWindow.State Key Win) :
+    (fixedWindow (m := m) cfg (pure now) (k, cost)).run st =
+      pure (FixedWindow.step cfg st now k cost) := by
+  simp [fixedWindow, StateT.run, StateT.mk]
 
 end PolyFunServer.Throttle

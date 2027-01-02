@@ -9,7 +9,7 @@ Covers CORS preflight / credentials safety (including `Origin: *`) / duplicate `
 extraction (IPv4, IPv6, port stripping, spoofed-header rejection, `maxHops`), pluggable
 compression hook (multi-header `Accept-Encoding`, duplicate `q=0`, `no-transform`,
 `Content-Length` stripping), structured logging with `X-Request-Id` and exception logging,
-`ServerMetrics`, `withServerConcurrencyCap`, `withBoundedRequestTimeout`, and
+`ServerMetrics`, `withConcurrencyCap`, `withBoundedRequestTimeout`, and
 `withRequestTimeout` using deterministic `IO.Promise` latches instead of sleeps.
 -/
 
@@ -103,7 +103,7 @@ private def verifyCorsNormal : IO Unit := do
   let corsCalls ← IO.mkRef 0
   let countedEcho : Handler IO (HttpWire HttpBody) :=
     ⟨fun req ↦ do corsCalls.modify (· + 1); echoH req⟩
-  let corsH := (corsMiddleware testCorsCfg).apply countedEcho
+  let corsH := (corsMiddleware testCorsCfg).wrap countedEcho
   verifyCorsPreflight corsH corsCalls
   let starCredCfg : CorsConfig := { allowedOrigins := ["*"], allowCredentials := true }
   checkEq "CORS wildcard + credentials rejected (named origin)"
@@ -123,7 +123,7 @@ private def verifyCorsNormal : IO Unit := do
 private def verifySecurityAndProxy : IO Unit := do
   let echoH := makeEchoHandler
   let secH := (securityHeadersMiddleware
-    { hsts := some "max-age=31536000", contentSecurityPolicy := some "default-src 'none'" }).apply
+    { hsts := some "max-age=31536000", contentSecurityPolicy := some "default-src 'none'" }).wrap
     echoH
   let secResp ← secH ⟨.get, [], [], [], .empty, none⟩
   checkEq "nosniff added" (lookupHeader secResp.headers "x-content-type-options") (some "nosniff")
@@ -137,7 +137,7 @@ private def verifySecurityAndProxy : IO Unit := do
     (some "max-age=31536000")
   let proxyCfg : TrustedProxyConfig :=
     { trustedProxies := ["10.0.0.1", "10.0.0.2", "2001:0DB8::0001"] }
-  let proxyH := (trustedProxyMiddleware proxyCfg).apply echoH
+  let proxyH := (trustedProxyMiddleware proxyCfg).wrap echoH
   let trustedReq : HttpRequest HttpBody :=
     ⟨.get, [], [],
       [("x-forwarded-for", "9.9.9.9, 203.0.113.7:51234, [2001:db8::1]:8080"),
@@ -148,17 +148,17 @@ private def verifySecurityAndProxy : IO Unit := do
     ⟨.get, [], [], [("x-forwarded-for", "1.2.3.4")], .empty, some "198.51.100.5:12345"⟩
   checkEq "untrusted peer ignores XFF" (← proxyH untrustedReq).body
     (.raw "text/plain" "ip=198.51.100.5;body=0123456789".toUTF8)
-  checkEq "stripAddressPort rejects malformed suffixes" (stripAddressPort "[::1]junk") none
-  checkEq "stripAddressPort rejects non-digit port" (stripAddressPort "127.0.0.1:abc") none
-  checkEq "stripAddressPort rejects out-of-range port" (stripAddressPort "127.0.0.1:99999") none
-  checkEq "stripAddressPort rejects bracketed IPv4" (stripAddressPort "[127.0.0.1]:80") none
-  checkEq "stripAddressPort rejects invalid IPv6" (stripAddressPort "not:an:ip:junk") none
-  checkEq "stripAddressPort canonicalizes IPv6" (stripAddressPort "[2001:0DB8::0001]:443")
+  checkEq "parseCanonicalHostIp? rejects malformed" (parseCanonicalHostIp? "[::1]junk") none
+  checkEq "parseCanonicalHostIp? rejects bad port" (parseCanonicalHostIp? "127.0.0.1:abc") none
+  checkEq "parseCanonicalHostIp? rejects huge port" (parseCanonicalHostIp? "127.0.0.1:99999") none
+  checkEq "parseCanonicalHostIp? rejects bracket v4" (parseCanonicalHostIp? "[127.0.0.1]:80") none
+  checkEq "parseCanonicalHostIp? rejects bad v6" (parseCanonicalHostIp? "not:an:ip:junk") none
+  checkEq "parseCanonicalHostIp? canonicalizes v6" (parseCanonicalHostIp? "[2001:0DB8::0001]:443")
     (some "2001:db8::1")
 
 private def verifyCompression : IO Unit := do
   let echoH := makeEchoHandler
-  let compH := (compressionMiddleware testCompressor).apply echoH
+  let compH := (compressionMiddleware testCompressor).wrap echoH
   let compResp ← compH
     ⟨.get, [], [], [("accept-encoding", "gzip"), ("accept-encoding", "fakezip;q=0.5")],
       .empty, none⟩
@@ -210,7 +210,7 @@ private def verifyLoggingAndMetrics : IO Unit := do
   checkEq "withRequestLogTrace preserves status" trResp.status.toCode 200
   checkEq "withRequestLogTrace emits 1 event" trLog.length 1
   let metrics ← ServerMetrics.new
-  let metH := withMetrics metrics echoH
+  let metH := withMetrics echoH metrics
   let _ ← metH ⟨.get, [], [], [], .empty, none⟩
   let _ ← try let _ ← metH ⟨.get, ["fail"], [], [], .empty, none⟩; pure () catch _ => pure ()
   let snap ← metrics.snapshot
@@ -227,7 +227,7 @@ private def verifyAdmissionCap : IO Unit := do
       entered.resolve ()
       let _ ← IO.wait release.result?
       pure ⟨.ok, [], .empty⟩⟩
-  let capH ← withServerConcurrencyCap 1 2 gatedH
+  let capH ← withConcurrencyCap gatedH 1 2
   let t1 ← IO.asTask (capH ⟨.get, [], [], [], .empty, none⟩)
   try
     let _ ← IO.wait entered.result?
@@ -247,18 +247,18 @@ private def verifyTimeouts : IO Unit := do
   let zeroCalls ← IO.mkRef 0
   let zeroH : Handler IO (HttpWire HttpBody) :=
     ⟨fun _ ↦ do zeroCalls.modify (· + 1); pure ⟨.ok, [], .empty⟩⟩
-  let zeroToResp ← (withRequestTimeout 0 zeroH) ⟨.get, [], [], [], .empty, none⟩
+  let zeroToResp ← (withRequestTimeout zeroH 0) ⟨.get, [], [], [], .empty, none⟩
   checkEq "timeoutMs=0 returns 504" zeroToResp.status.toCode 504
   checkEq "timeoutMs=0 does not invoke handler" (← zeroCalls.get) 0
-  let bigToResp ← (withRequestTimeout (2 ^ 32) zeroH) ⟨.get, [], [], [], .empty, none⟩
+  let bigToResp ← (withRequestTimeout zeroH (2 ^ 32)) ⟨.get, [], [], [], .empty, none⟩
   checkEq "timeoutMs=2^32 does not wrap to 0ms" bigToResp.status.toCode 200
   let gate1 ← IO.Promise.new (α := Unit)
-  let toH := withRequestTimeout 40 (makeEchoHandler (some gate1))
+  let toH := withRequestTimeout (makeEchoHandler (some gate1)) 40
   checkEq "fast request 200" (← toH ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
   try checkEq "slow request 504" (← toH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
   finally gate1.resolve ()
   let gate2 ← IO.Promise.new (α := Unit)
-  let boundedH ← withBoundedRequestTimeout 1 40 3 (makeEchoHandler (some gate2))
+  let boundedH ← withBoundedRequestTimeout (makeEchoHandler (some gate2)) 1 40 3
   try
     checkEq "bounded slow request 504"
       (← boundedH ⟨.get, ["slow"], [], [], .empty, none⟩).status.toCode 504
@@ -272,7 +272,7 @@ private def verifyLiveMiddleware : IO Unit := do
   let echoH := makeEchoHandler
   let corsCfg : CorsConfig := { allowedOrigins := ["https://app.example"] }
   let liveHandler :=
-    (securityHeadersMiddleware {}).apply ((corsMiddleware corsCfg).apply echoH)
+    (securityHeadersMiddleware {}).wrap ((corsMiddleware corsCfg).wrap echoH)
   withServer ServerConfig.loopbackEphemeral liveHandler fun srv ↦ do
     let some localAddr := srv.localAddr
       | throw (IO.userError "expected bound localAddr")
@@ -292,7 +292,7 @@ private def verifyMaxBodyAndStreamingMiddleware : IO Unit := do
   let inner : Handler IO (HttpWire HttpBody) := ⟨fun _ ↦ do
     calls.modify (· + 1)
     pure ⟨.ok, [], .empty⟩⟩
-  let guarded := (maxBodySizeMiddleware 4).apply inner
+  let guarded := (maxBodySizeMiddleware 4).wrap inner
   let okResp ← guarded ⟨.post, [], [], [], .raw "text/plain" "1234".toUTF8, none⟩
   checkEq "maxBodySizeMiddleware accepts exact limit" okResp.status.toCode 200
   checkEq "maxBodySizeMiddleware called inner once" (← calls.get) 1
@@ -301,12 +301,12 @@ private def verifyMaxBodyAndStreamingMiddleware : IO Unit := do
   checkEq "maxBodySizeMiddleware short-circuits" (← calls.get) 1
   let jsonResp ← guarded ⟨.post, [], [], [], .json (.str "abcd"), none⟩
   checkEq "maxBodySizeMiddleware rejects oversize json" jsonResp.status.toCode 413
-  let zeroGuarded := (maxBodySizeMiddleware 0).apply inner
+  let zeroGuarded := (maxBodySizeMiddleware 0).wrap inner
   checkEq "maxBodySizeMiddleware limit 0 allows empty"
     (← zeroGuarded ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
   checkEq "maxBodySizeMiddleware limit 0 rejects 1 byte"
     (← zeroGuarded ⟨.post, [], [], [], .raw "text/plain" "x".toUTF8, none⟩).status.toCode 413
-  let capH ← withConcurrencyCap 1 2 inner
+  let capH ← withConcurrencyCap inner 1 2
   checkEq "withConcurrencyCap allows single call"
     (← capH ⟨.get, [], [], [], .empty, none⟩).status.toCode 200
   let streamEcho : Handler IO (HttpWire BodyStream) := ⟨fun req ↦
@@ -315,7 +315,7 @@ private def verifyMaxBodyAndStreamingMiddleware : IO Unit := do
     (securityHeadersMiddleware (Body := BodyStream) {}).andThen
       ((trustedProxyMiddleware (Body := BodyStream) { trustedProxies := ["10.0.0.1"] }).andThen
         (corsMiddleware (Body := BodyStream) { allowedOrigins := ["https://app.example"] }))
-  let streamH := streamMw.apply streamEcho
+  let streamH := streamMw.wrap streamEcho
   let sReq : HttpRequest BodyStream :=
     ⟨.get, [], [], [("origin", "https://app.example"), ("x-forwarded-for", "203.0.113.7")],
       BodyStream.empty, some "10.0.0.1:8080"⟩

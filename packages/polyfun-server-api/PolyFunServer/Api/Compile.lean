@@ -3,18 +3,18 @@ module
 public import PolyFunServer.Api.Spec
 
 /-!
-# Compilation from `ApiSpec` to `TransitionSpec`, `Protocol`, `ServerT`, and `ClientT`
+# Compilation from `ApiSpec` to `OpenProtocol`, `Protocol`, `Server`, and `Client`
 
 Bridges the first-class `ApiSpec S_in S_out` DSL directly to `PolyFunServer.Core`:
 
-* `ApiSpec.toTransitionSpec`: compiles `prefixPath` transparently and `focusOptic` / `focus`
-  directly to `TransitionSpec.focus` (definitionally `rfl`).
+* `ApiSpec.toOpenProtocol`: compiles `prefixPath` transparently and `focus` / `focusTransition`
+  directly to `OpenProtocol.focus` (definitionally `rfl`).
 * `ApiSpec.toProtocol`: packages an endomorphic `ApiSpec S S` with `init` and decidable
   `hb : api.borrowSafe = true := by decide`.
-* `ApiSpec.ServerT` / `ServerT.toServer` / `ServerT.hoist`: cast-free curried handler types
-  where `(api.prefixPath segs).ServerT m = api.ServerT m` and
-  `(api.focus p u inner).ServerT m = inner.ServerT m` hold definitionally.
-* `ApiSpec.ClientT` / `ApiSpec.toClient`: matching curried client bundle for stateless APIs.
+* `ApiSpec.Server` / `Server.toServer` / `Server.hoist`: cast-free curried handler types
+  where `(api.prefixPath segs).Server m = api.Server m` and
+  `(api.focusTransition p u inner).Server m = inner.Server m` hold definitionally.
+* `ApiSpec.Client` / `ApiSpec.toClient`: matching curried client bundle for stateless APIs.
 * `MountedEndpoint.describe` / `ApiSpec.describe`: static introspection table.
 -/
 
@@ -26,15 +26,15 @@ universe u v w
 
 open PFunctor PolyFunServer.Core PolyFunServer.Schema
 
-/-! ## Compilation to `TransitionSpec`, `Protocol`, and `PFunctor` -/
+/-! ## Compilation to `OpenProtocol`, `Protocol`, and `PFunctor` -/
 
 namespace Endpoint
 
-/-- Compile a single endpoint into a `PolyFunServer.Core.TransitionSpec`. -/
-def toTransitionSpec {S_in S_out : Type} (ep : Endpoint S_in S_out) :
-    TransitionSpec.{0, 0, 0, 0} S_in S_out where
+/-- Compile a single endpoint into a `PolyFunServer.Core.OpenProtocol`. -/
+def toOpenProtocol {S_in S_out : Type} (ep : Endpoint S_in S_out) :
+    OpenProtocol.{0, 0, 0, 0} S_in S_out where
   toIPFunctor :=
-    { A := fun _ ↦ RequestSpec.Params ep.parts
+    { A := fun _ ↦ RequestParts.Params ep.parts
       B := fun s p ↦ ep.Resp s p
       src := fun s p r ↦ ep.transition.next s p r }
   usage _ _ := ep.transition.usage
@@ -43,66 +43,68 @@ end Endpoint
 
 namespace ApiSpec
 
-/-- Compile an `ApiSpec S_in S_out` into a `PolyFunServer.Core.TransitionSpec S_in S_out`. -/
-def toTransitionSpec {S_in S_out : Type} :
-    ApiSpec S_in S_out → TransitionSpec.{0, 0, 0, 0} S_in S_out
+/-- Compile an `ApiSpec S_in S_out` into a `PolyFunServer.Core.OpenProtocol S_in S_out`. -/
+def toOpenProtocol {S_in S_out : Type} :
+    ApiSpec S_in S_out → OpenProtocol.{0, 0, 0, 0} S_in S_out
   | .empty =>
     { toIPFunctor :=
         { A := fun _ ↦ PEmpty
           B := fun _ e ↦ nomatch e
           src := fun _ e _ ↦ nomatch e }
       usage := fun _ e ↦ nomatch e }
-  | .ep e => e.toTransitionSpec
-  | .alt l r => l.toTransitionSpec.sum r.toTransitionSpec
-  | .prefixPath _ inner => inner.toTransitionSpec
-  | .focusOptic p u _ inner => inner.toTransitionSpec.focus p u
-  | .focus p u inner => inner.toTransitionSpec.focus p u
+  | .ep e => e.toOpenProtocol
+  | .alt l r => l.toOpenProtocol.sum r.toOpenProtocol
+  | .prefixPath _ inner => inner.toOpenProtocol
+  | .focus p u _ inner => inner.toOpenProtocol.focus p u
+  | .focusTransition p u inner => inner.toOpenProtocol.focus p u
 
 private theorem no_borrow_of_hasBorrow_false {S_in S_out : Type} :
     ∀ (api : ApiSpec S_in S_out), api.hasBorrow = false →
-      ∀ (s : S_in) (r : api.toTransitionSpec.Req s),
-        api.toTransitionSpec.usage s r ≠ .borrow
+      ∀ (s : S_in) (r : api.toOpenProtocol.Req s),
+        api.toOpenProtocol.usage s r ≠ .borrow
   | .empty, _, _, e => nomatch e
   | .ep e, hb, _, _ => by
     cases ht : e.transition <;> simp [hasBorrow, Transition.isBorrow, ht] at hb
-    all_goals simp [toTransitionSpec, Endpoint.toTransitionSpec, ht, Transition.usage]
+    all_goals simp [toOpenProtocol, Endpoint.toOpenProtocol, ht, Transition.usage]
   | .alt l r, hb, s, req => by
     simp only [hasBorrow, Bool.or_eq_false_iff] at hb
     cases req with
     | inl a => exact no_borrow_of_hasBorrow_false l hb.1 s a
     | inr b => exact no_borrow_of_hasBorrow_false r hb.2 s b
   | .prefixPath _ inner, hb, s, req => no_borrow_of_hasBorrow_false inner hb s req
-  | .focusOptic _ _ _ inner, hb, _, req => no_borrow_of_hasBorrow_false inner hb req.1.val req.2
-  | .focus _ _ inner, hb, _, req => no_borrow_of_hasBorrow_false inner hb req.1.val req.2
+  | .focus _ _ _ inner, hb, _, req => no_borrow_of_hasBorrow_false inner hb req.1.val req.2
+  | .focusTransition _ _ inner, hb, _, req => no_borrow_of_hasBorrow_false inner hb req.1.val req.2
 
-/-- Every endpoint in an `allBorrow` API uses `.borrow` token usage (so neither token minting
+/-- Every endpoint in an `allBorrow` API uses `.borrow` token usage (so neither token issuing
 nor token consumption is reachable). -/
-theorem allBorrow_toTransitionSpec {S_in S_out : Type} :
+theorem toOpenProtocol_usage_of_allBorrow {S_in S_out : Type} :
     ∀ (api : ApiSpec S_in S_out), api.allBorrow = true →
-      ∀ (s : S_in) (r : api.toTransitionSpec.Req s),
-        api.toTransitionSpec.usage s r = .borrow
+      ∀ (s : S_in) (r : api.toOpenProtocol.Req s),
+        api.toOpenProtocol.usage s r = .borrow
   | .empty, _, _, e => nomatch e
   | .ep e, hb, _, _ => by
     cases ht : e.transition <;> simp [allBorrow, Transition.isBorrow, ht] at hb
-    simp [toTransitionSpec, Endpoint.toTransitionSpec, ht, Transition.usage]
+    simp [toOpenProtocol, Endpoint.toOpenProtocol, ht, Transition.usage]
   | .alt l r, hb, s, req => by
     simp only [allBorrow, Bool.and_eq_true] at hb
     cases req with
-    | inl a => exact allBorrow_toTransitionSpec l hb.1 s a
-    | inr b => exact allBorrow_toTransitionSpec r hb.2 s b
-  | .prefixPath _ inner, hb, s, req => allBorrow_toTransitionSpec inner hb s req
-  | .focusOptic _ _ _ inner, hb, _, req => allBorrow_toTransitionSpec inner hb req.1.val req.2
-  | .focus _ _ inner, hb, _, req => allBorrow_toTransitionSpec inner hb req.1.val req.2
+    | inl a => exact toOpenProtocol_usage_of_allBorrow l hb.1 s a
+    | inr b => exact toOpenProtocol_usage_of_allBorrow r hb.2 s b
+  | .prefixPath _ inner, hb, s, req => toOpenProtocol_usage_of_allBorrow inner hb s req
+  | .focus _ _ _ inner, hb, _, req =>
+    toOpenProtocol_usage_of_allBorrow inner hb req.1.val req.2
+  | .focusTransition _ _ inner, hb, _, req =>
+    toOpenProtocol_usage_of_allBorrow inner hb req.1.val req.2
 
 /-- Every `.borrow` endpoint in a `borrowSafe` endomorphic API preserves state. -/
-theorem borrowStays_toTransitionSpec {S : Type} :
+theorem toOpenProtocol_next_of_borrowSafe {S : Type} :
     ∀ (api : ApiSpec S S), api.borrowSafe = true →
-      ∀ (s : S) (r : api.toTransitionSpec.Req s) (resp : api.toTransitionSpec.Resp s r),
-        api.toTransitionSpec.usage s r = .borrow →
-        api.toTransitionSpec.next s r resp = s
+      ∀ (s : S) (r : api.toOpenProtocol.Req s) (resp : api.toOpenProtocol.Resp s r),
+        api.toOpenProtocol.usage s r = .borrow →
+        api.toOpenProtocol.next s r resp = s
   | .empty, _, _, e, _, _ => nomatch e
   | .ep e, _, s, p, resp, hu => by
-    simp only [toTransitionSpec, Endpoint.toTransitionSpec, TransitionSpec.next] at hu ⊢
+    simp only [toOpenProtocol, Endpoint.toOpenProtocol, OpenProtocol.next] at hu ⊢
     cases ht : e.transition with
     | borrow hEq =>
       cases hEq
@@ -112,16 +114,16 @@ theorem borrowStays_toTransitionSpec {S : Type} :
   | .alt l r, hb, s, req, resp, hu => by
     simp only [borrowSafe, Bool.and_eq_true] at hb
     cases req with
-    | inl a => exact borrowStays_toTransitionSpec l hb.1 s a resp hu
-    | inr b => exact borrowStays_toTransitionSpec r hb.2 s b resp hu
+    | inl a => exact toOpenProtocol_next_of_borrowSafe l hb.1 s a resp hu
+    | inr b => exact toOpenProtocol_next_of_borrowSafe r hb.2 s b resp hu
   | .prefixPath _ inner, hb, s, req, resp, hu =>
-    borrowStays_toTransitionSpec inner hb s req resp hu
-  | .focusOptic p u gp inner, hb, s, req, resp, hu => by
+    toOpenProtocol_next_of_borrowSafe inner hb s req resp hu
+  | .focus p u gp inner, hb, s, req, resp, hu => by
     rcases req with ⟨⟨s', hs'⟩, req⟩
-    have hstay := borrowStays_toTransitionSpec inner hb s' req resp hu
-    simpa [toTransitionSpec, TransitionSpec.focus, Core.focus, TransitionSpec.next, hstay]
+    have hstay := toOpenProtocol_next_of_borrowSafe inner hb s' req resp hu
+    simpa [toOpenProtocol, OpenProtocol.focus, IPFunctor.focus, OpenProtocol.next, hstay]
       using gp s s' hs'
-  | .focus _ _ inner, hb, _, req, _, hu => by
+  | .focusTransition _ _ inner, hb, _, req, _, hu => by
     rcases req with ⟨⟨s', _⟩, req⟩
     have hno : inner.hasBorrow = false := by simpa [borrowSafe] using hb
     exact absurd hu (no_borrow_of_hasBorrow_false inner hno s' req)
@@ -130,61 +132,61 @@ theorem borrowStays_toTransitionSpec {S : Type} :
 proof into a `PolyFunServer.Core.Protocol S`. -/
 def toProtocol {S : Type} (api : ApiSpec S S) (init : S)
     (hb : api.borrowSafe = true := by decide) : Protocol.{0, 0, 0} S where
-  toTransitionSpec := api.toTransitionSpec
+  toOpenProtocol := api.toOpenProtocol
   init := init
-  borrow_stays := borrowStays_toTransitionSpec api hb
+  next_eq_of_borrow := toOpenProtocol_next_of_borrowSafe api hb
 
 /-- Extract the stateless `PFunctor` of a 1-state `ApiSpec PUnit PUnit`. -/
 def toPFunctor (api : ApiSpec PUnit PUnit) : PFunctor.{0, 0} where
-  A := api.toTransitionSpec.Req PUnit.unit
-  B := api.toTransitionSpec.Resp PUnit.unit
+  A := api.toOpenProtocol.Req PUnit.unit
+  B := api.toOpenProtocol.Resp PUnit.unit
 
 /-- Whether a stateless API contains no state-focusing nodes (so `toClient` is total). -/
 def isFocusFree {S_in S_out : Type} : ApiSpec S_in S_out → Bool
   | .empty | .ep _ => true
   | .alt l r => l.isFocusFree && r.isFocusFree
   | .prefixPath _ inner => inner.isFocusFree
-  | .focusOptic _ _ _ _ | .focus _ _ _ => false
+  | .focus _ _ _ _ | .focusTransition _ _ _ => false
 
 end ApiSpec
 
-/-! ## Cast-free curried handlers (`ServerT`) and clients (`ClientT`) -/
+/-! ## Cast-free curried handlers (`Server`) and clients (`Client`) -/
 
 namespace Endpoint
 
 /-- Type-level combinator for one step of a cast-free curried parameter handler. -/
-@[reducible] def ParamConsT {m : Type → Type v} (hasA : Bool) (A : Type) (hasB : Bool) (B : Type)
+@[reducible] def CurriedCons {m : Type → Type v} (hasA : Bool) (A : Type) (hasB : Bool) (B : Type)
     (cont : (B → Type) → Type v) (R : ParamsCons hasA A hasB B → Type) : Type v :=
   match hasA, hasB with
   | true, true => (x : A) → cont fun q ↦ R (x, q)
   | true, false => (x : A) → m (R x)
   | false, _ => cont fun q ↦ R q
 
-/-- Invoke one step of a `ParamConsT` handler without casts or `Eq.rec`. -/
-def invokeParamCons {m : Type → Type v} :
+/-- Invoke one step of a `CurriedCons` handler without casts or `Eq.rec`. -/
+def invokeCurriedCons {m : Type → Type v} :
     (hasA : Bool) → {A : Type} → (hasB : Bool) → {B : Type} →
     {cont : (B → Type) → Type v} →
     (∀ {R' : B → Type}, cont R' → (q : B) → m (R' q)) →
     {R : ParamsCons hasA A hasB B → Type} →
-    ParamConsT (m := m) hasA A hasB B cont R →
+    CurriedCons (m := m) hasA A hasB B cont R →
     (p : ParamsCons hasA A hasB B) → m (R p)
   | true, _, true, _, _, invF, _, h, (x, q) => invF (h x) q
   | true, _, false, _, _, _, _, h, x => h x
   | false, _, _, _, _, invF, _, h, q => invF h q
 
-/-- Construct one step of a `ParamConsT` handler without casts or `Eq.rec`. -/
-def mkParamCons {m : Type → Type v} :
+/-- Construct one step of a `CurriedCons` handler without casts or `Eq.rec`. -/
+def mkCurriedCons {m : Type → Type v} :
     (hasA : Bool) → {A : Type} → (hasB : Bool) → {B : Type} →
     {cont : (B → Type) → Type v} →
     (∀ {R' : B → Type}, ((q : B) → m (R' q)) → cont R') →
     {R : ParamsCons hasA A hasB B → Type} →
     ((p : ParamsCons hasA A hasB B) → m (R p)) →
-    ParamConsT (m := m) hasA A hasB B cont R
+    CurriedCons (m := m) hasA A hasB B cont R
   | true, _, true, _, _, mkF, _, f => fun x ↦ mkF fun q ↦ f (x, q)
   | true, _, false, _, _, _, _, f => fun x ↦ f x
   | false, _, _, _, _, mkF, _, f => mkF fun q ↦ f q
 
-private theorem invokeParamCons_mkParamCons {m : Type → Type v} :
+private theorem invokeCurriedCons_mkCurriedCons {m : Type → Type v} :
     ∀ (hasA : Bool) {A : Type} (hasB : Bool) {B : Type}
       {cont : (B → Type) → Type v}
       (invF : ∀ {R' : B → Type}, cont R' → (q : B) → m (R' q))
@@ -193,129 +195,129 @@ private theorem invokeParamCons_mkParamCons {m : Type → Type v} :
       {R : ParamsCons hasA A hasB B → Type}
       (f : (p : ParamsCons hasA A hasB B) → m (R p))
       (p : ParamsCons hasA A hasB B),
-      invokeParamCons hasA hasB invF (mkParamCons hasA hasB mkF f) p = f p
+      invokeCurriedCons hasA hasB invF (mkCurriedCons hasA hasB mkF f) p = f p
   | true, _, true, _, _, _, _, hinv, _, f, (x, q) => hinv (fun q' ↦ f (x, q')) q
   | true, _, false, _, _, _, _, _, _, _, _ => rfl
   | false, _, _, _, _, _, _, hinv, _, f, q => hinv f q
 
 /-- Curried handler type over the non-literal parameters of `parts` (cast-free). -/
-@[reducible] def ParamHandlerT (m : Type → Type v) :
-    (parts : List RoutePart) → (R : RequestSpec.Params parts → Type) → Type v
+@[reducible] def CurriedHandler (m : Type → Type v) :
+    (parts : RequestParts) → (R : RequestParts.Params parts → Type) → Type v
   | [], R => m (R PUnit.unit)
   | part :: rest, R =>
-    ParamConsT (m := m) part.hasParam part.Param (RequestSpec.hasAnyParam rest)
-      (RequestSpec.Params rest) (ParamHandlerT m rest) R
+    CurriedCons (m := m) part.hasParam part.Param (RequestParts.hasAnyParam rest)
+      (RequestParts.Params rest) (CurriedHandler m rest) R
 
-/-- Ergonomic handler type helper indexed explicitly by `CtxPass S_in`. -/
-@[reducible] def HandlerT.aux {S_in S_out : Type} (m : Type → Type v)
-    (ep : Endpoint S_in S_out) : CtxPass S_in → Type v
-  | .elide h => ParamHandlerT m ep.parts (ep.Resp (h ▸ PUnit.unit))
-  | .pass => (s : S_in) → ParamHandlerT m ep.parts (ep.Resp s)
+/-- Ergonomic handler type helper indexed explicitly by `StateArg S_in`. -/
+@[reducible] def Handler.aux {S_in S_out : Type} (m : Type → Type v)
+    (ep : Endpoint S_in S_out) : StateArg S_in → Type v
+  | .elide h => CurriedHandler m ep.parts (ep.Resp (h ▸ PUnit.unit))
+  | .pass => (s : S_in) → CurriedHandler m ep.parts (ep.Resp s)
 
-/-- Ergonomic handler type for a single endpoint `ep` (elides `PUnit` when `ep.ctxPass = .elide`).
--/
-@[reducible] def HandlerT {S_in S_out : Type} (m : Type → Type v)
+/-- Ergonomic handler type for a single endpoint `ep` (elides `PUnit` when
+`ep.stateArg = .elide`). -/
+@[reducible] def Handler {S_in S_out : Type} (m : Type → Type v)
     (ep : Endpoint S_in S_out) : Type v :=
-  HandlerT.aux m ep ep.ctxPass
+  Handler.aux m ep ep.stateArg
 
-/-- Invoke a curried `ParamHandlerT` on any `p : RequestSpec.Params parts` (cast-free). -/
+/-- Invoke a curried `CurriedHandler` on any `p : RequestParts.Params parts` (cast-free). -/
 def invokeParam {m : Type → Type v} :
-    {parts : List RoutePart} → {R : RequestSpec.Params parts → Type} →
-    ParamHandlerT m parts R → (p : RequestSpec.Params parts) → m (R p)
+    {parts : RequestParts} → {R : RequestParts.Params parts → Type} →
+    CurriedHandler m parts R → (p : RequestParts.Params parts) → m (R p)
   | [], _, h, PUnit.unit => h
   | part :: rest, _, h, p =>
-    invokeParamCons part.hasParam (RequestSpec.hasAnyParam rest)
+    invokeCurriedCons part.hasParam (RequestParts.hasAnyParam rest)
       (fun h' q ↦ invokeParam h' q) h p
 
-/-- Construct a curried `ParamHandlerT` from a function over `RequestSpec.Params parts`. -/
+/-- Construct a curried `CurriedHandler` from a function over `RequestParts.Params parts`. -/
 def mkParam {m : Type → Type v} :
-    {parts : List RoutePart} → {R : RequestSpec.Params parts → Type} →
-    ((p : RequestSpec.Params parts) → m (R p)) → ParamHandlerT m parts R
+    {parts : RequestParts} → {R : RequestParts.Params parts → Type} →
+    ((p : RequestParts.Params parts) → m (R p)) → CurriedHandler m parts R
   | [], _, f => f PUnit.unit
   | part :: rest, _, f =>
-    mkParamCons part.hasParam (RequestSpec.hasAnyParam rest)
+    mkCurriedCons part.hasParam (RequestParts.hasAnyParam rest)
       (fun g ↦ mkParam g) f
 
 /-- Round-trip: invoking `mkParam f` on `p` recovers `f p`. -/
 @[simp] theorem invokeParam_mkParam {m : Type → Type v} :
-    ∀ {parts : List RoutePart} {R : RequestSpec.Params parts → Type}
-      (f : (p : RequestSpec.Params parts) → m (R p)) (p : RequestSpec.Params parts),
+    ∀ {parts : RequestParts} {R : RequestParts.Params parts → Type}
+      (f : (p : RequestParts.Params parts) → m (R p)) (p : RequestParts.Params parts),
       invokeParam (mkParam f) p = f p
   | [], _, _, PUnit.unit => rfl
   | part :: rest, _, f, p =>
-    invokeParamCons_mkParamCons part.hasParam (RequestSpec.hasAnyParam rest)
+    invokeCurriedCons_mkCurriedCons part.hasParam (RequestParts.hasAnyParam rest)
       (fun h' q ↦ invokeParam h' q) (fun g ↦ mkParam g)
       (fun g q ↦ invokeParam_mkParam g q) f p
 
-/-- Hoist a `ParamHandlerT` across a natural transformation `f`. -/
+/-- Hoist a `CurriedHandler` across a natural transformation `f`. -/
 def hoistParam {m : Type → Type v} {n : Type → Type w}
-    (f : ∀ {α}, m α → n α) {parts : List RoutePart}
-    {R : RequestSpec.Params parts → Type} (h : ParamHandlerT m parts R) :
-    ParamHandlerT n parts R :=
+    (f : ∀ {α}, m α → n α) {parts : RequestParts}
+    {R : RequestParts.Params parts → Type} (h : CurriedHandler m parts R) :
+    CurriedHandler n parts R :=
   mkParam fun p ↦ f (invokeParam h p)
 
-/-- Invoke a `HandlerT.aux` value indexed explicitly by `CtxPass S_in`. -/
-def invokeGuardAux {S_in S_out : Type} {m : Type → Type v} {ep : Endpoint S_in S_out} :
-    (cp : CtxPass S_in) → HandlerT.aux m ep cp →
-      (s : S_in) → (p : RequestSpec.Params ep.parts) → m (ep.Resp s p)
+/-- Invoke a `Handler.aux` value indexed explicitly by `StateArg S_in`. -/
+def Handler.invokeAux {S_in S_out : Type} {m : Type → Type v} {ep : Endpoint S_in S_out} :
+    (sa : StateArg S_in) → Handler.aux m ep sa →
+      (s : S_in) → (p : RequestParts.Params ep.parts) → m (ep.Resp s p)
   | .elide heq, h, s, p => by
     subst heq; cases s; exact invokeParam h p
   | .pass, h, s, p => invokeParam (h s) p
 
-/-- Invoke an endpoint's `HandlerT` given state `s` and decoded parameters `p`. -/
-def invokeGuard {S_in S_out : Type} {m : Type → Type v}
-    {ep : Endpoint S_in S_out} (h : ep.HandlerT m)
-    (s : S_in) (p : RequestSpec.Params ep.parts) : m (ep.Resp s p) :=
-  invokeGuardAux ep.ctxPass h s p
+/-- Invoke an endpoint's `Handler` given state `s` and decoded parameters `p`. -/
+def Handler.invoke {S_in S_out : Type} {m : Type → Type v}
+    {ep : Endpoint S_in S_out} (h : ep.Handler m)
+    (s : S_in) (p : RequestParts.Params ep.parts) : m (ep.Resp s p) :=
+  Handler.invokeAux ep.stateArg h s p
 
-/-- Convert an endpoint's ergonomic `HandlerT m ep` into a `Core.Server`. -/
+/-- Convert an endpoint's ergonomic `Handler m ep` into a `Core.Server`. -/
 @[simps]
-def HandlerT.toServer {S_in S_out : Type} {m : Type → Type v}
-    {ep : Endpoint S_in S_out} (h : ep.HandlerT m) :
-    Core.Server ep.toTransitionSpec m where
-  toFun req := invokeGuard h req.1 req.2
+def Handler.toServer {S_in S_out : Type} {m : Type → Type v}
+    {ep : Endpoint S_in S_out} (h : ep.Handler m) :
+    Core.Server ep.toOpenProtocol m where
+  toFun req := Handler.invoke h req.1 req.2
 
-/-- Hoist a `HandlerT.aux` value indexed explicitly by `CtxPass S_in`. -/
+/-- Hoist a `Handler.aux` value indexed explicitly by `StateArg S_in`. -/
 def hoistAux {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
     (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out} :
-    (cp : CtxPass S_in) → HandlerT.aux m ep cp → HandlerT.aux n ep cp
+    (sa : StateArg S_in) → Handler.aux m ep sa → Handler.aux n ep sa
   | .elide _, h => hoistParam @f h
   | .pass, h => fun s ↦ hoistParam @f (h s)
 
 /-- Change the monad of an endpoint handler along a natural transformation `f`. -/
-def HandlerT.hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
-    (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out} (h : ep.HandlerT m) :
-    ep.HandlerT n :=
-  hoistAux @f ep.ctxPass h
+def Handler.hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
+    (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out} (h : ep.Handler m) :
+    ep.Handler n :=
+  hoistAux @f ep.stateArg h
 
-private theorem invokeGuardAux_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
+private theorem invokeAux_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
     (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out} :
-    ∀ (cp : CtxPass S_in) (h : HandlerT.aux m ep cp)
-      (s : S_in) (p : RequestSpec.Params ep.parts),
-      invokeGuardAux cp (hoistAux @f cp h) s p = f (invokeGuardAux cp h s p)
+    ∀ (sa : StateArg S_in) (h : Handler.aux m ep sa)
+      (s : S_in) (p : RequestParts.Params ep.parts),
+      Handler.invokeAux sa (hoistAux @f sa h) s p = f (Handler.invokeAux sa h s p)
   | .elide heq, h, s, p => by
-    subst heq; cases s; simp [invokeGuardAux, hoistAux, hoistParam]
+    subst heq; cases s; simp [Handler.invokeAux, hoistAux, hoistParam]
   | .pass, h, s, p => by
-    simp [invokeGuardAux, hoistAux, hoistParam]
+    simp [Handler.invokeAux, hoistAux, hoistParam]
 
-/-- `Endpoint.invokeGuard` commutes with `HandlerT.hoist`. -/
-theorem invokeGuard_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
-    (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out} (h : ep.HandlerT m)
-    (s : S_in) (p : RequestSpec.Params ep.parts) :
-    invokeGuard (HandlerT.hoist @f h) s p = f (invokeGuard h s p) :=
-  invokeGuardAux_hoist @f ep.ctxPass h s p
+/-- `Endpoint.Handler.invoke` commutes with `Handler.hoist`. -/
+theorem Handler.invoke_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
+    (f : ∀ {α}, m α → n α) {ep : Endpoint S_in S_out} (h : ep.Handler m)
+    (s : S_in) (p : RequestParts.Params ep.parts) :
+    Handler.invoke (Handler.hoist @f h) s p = f (Handler.invoke h s p) :=
+  invokeAux_hoist @f ep.stateArg h s p
 
-/-- Curried client function type for a single endpoint (unified over `Endpoint.HandlerT`). -/
-abbrev ClientT (m : Type → Type v) (err : Type) {S_in S_out : Type}
+/-- Curried client function type for a single endpoint (unified over `Endpoint.Handler`). -/
+abbrev Client (m : Type → Type v) (err : Type) {S_in S_out : Type}
     (ep : Endpoint S_in S_out) : Type v :=
-  ep.HandlerT (fun α ↦ m (Except err α))
+  ep.Handler (fun α ↦ m (Except err α))
 
 /-- Build a curried client function for a stateless endpoint from a typed client handler. -/
 def toClient {m : Type → Type v} {err : Type} (ep : Endpoint PUnit PUnit)
-    (h : Handler m ((ApiSpec.ep ep).toPFunctor.withExcept err)) :
-    ep.ClientT m err := by
-  unfold ClientT HandlerT
-  cases hcp : ep.ctxPass with
+    (h : PFunctor.Handler m ((ApiSpec.ep ep).toPFunctor.withExcept err)) :
+    ep.Client m err := by
+  unfold Client Handler
+  cases hcp : ep.stateArg with
   | elide _ => exact mkParam fun p ↦ h p
   | pass => exact fun s ↦ mkParam fun p ↦ by cases s; exact h p
 
@@ -324,69 +326,69 @@ end Endpoint
 namespace ApiSpec
 
 /-- Ergonomic handler type mirroring `api`. Definitionally invariant under `prefixPath`,
-`focusOptic`, and `focus`. -/
-abbrev ServerT {S_in S_out : Type} (m : Type → Type v) (api : ApiSpec S_in S_out) : Type v :=
-  api.MapAlt fun _ ep ↦ ep.HandlerT m
+`focus`, and `focusTransition`. -/
+abbrev Server {S_in S_out : Type} (m : Type → Type v) (api : ApiSpec S_in S_out) : Type v :=
+  api.MapAlt fun _ ep ↦ ep.Handler m
 
-/-- Compile a `ServerT m api` into a `PolyFunServer.Core.Server`. -/
-def ServerT.toServer {S_in S_out : Type} {m : Type → Type v}
-    {api : ApiSpec S_in S_out} (h : api.ServerT m) : Core.Server api.toTransitionSpec m :=
+/-- Compile a `Server m api` into a `PolyFunServer.Core.Server`. -/
+def Server.toServer {S_in S_out : Type} {m : Type → Type v}
+    {api : ApiSpec S_in S_out} (h : api.Server m) : Core.Server api.toOpenProtocol m :=
   match api, h with
   | .empty, _ => ⟨fun req ↦ nomatch req.2⟩
-  | .ep _, h => Endpoint.HandlerT.toServer h
+  | .ep _, h => Endpoint.Handler.toServer h
   | .alt l r, h =>
     ⟨fun
-      | ⟨s, .inl a⟩ => ServerT.toServer (api := l) h.left ⟨s, a⟩
-      | ⟨s, .inr b⟩ => ServerT.toServer (api := r) h.right ⟨s, b⟩⟩
-  | .prefixPath _ inner, h => ServerT.toServer (api := inner) h
-  | .focusOptic p u _ inner, h => Core.Server.focus p u (ServerT.toServer (api := inner) h)
-  | .focus p u inner, h => Core.Server.focus p u (ServerT.toServer (api := inner) h)
+      | ⟨s, .inl a⟩ => Server.toServer (api := l) h.left ⟨s, a⟩
+      | ⟨s, .inr b⟩ => Server.toServer (api := r) h.right ⟨s, b⟩⟩
+  | .prefixPath _ inner, h => Server.toServer (api := inner) h
+  | .focus p u _ inner, h => Core.Server.focus p u (Server.toServer (api := inner) h)
+  | .focusTransition p u inner, h => Core.Server.focus p u (Server.toServer (api := inner) h)
 
-/-- Compile a stateless `ServerT m api` into a plain `PFunctor.Handler`. -/
+/-- Compile a stateless `Server m api` into a plain `PFunctor.Handler`. -/
 @[simps]
-def ServerT.toPFunctorHandler {m : Type → Type v} {api : ApiSpec PUnit PUnit}
-    (h : api.ServerT m) : Handler m api.toPFunctor where
-  toFun req := ServerT.toServer h ⟨PUnit.unit, req⟩
+def Server.toPFunctorHandler {m : Type → Type v} {api : ApiSpec PUnit PUnit}
+    (h : api.Server m) : PFunctor.Handler m api.toPFunctor where
+  toFun req := Server.toServer h ⟨PUnit.unit, req⟩
 
-/-- Hoist a `ServerT m api` across a monad morphism `f`. -/
-def ServerT.hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
-    (f : ∀ {α}, m α → n α) {api : ApiSpec S_in S_out} (h : api.ServerT m) : api.ServerT n :=
+/-- Hoist a `Server m api` across a monad morphism `f`. -/
+def Server.hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
+    (f : ∀ {α}, m α → n α) {api : ApiSpec S_in S_out} (h : api.Server m) : api.Server n :=
   match api, h with
   | .empty, _ => PUnit.unit
-  | .ep _, h => Endpoint.HandlerT.hoist @f h
-  | .alt l r, h => ⟨ServerT.hoist @f (api := l) h.left, ServerT.hoist @f (api := r) h.right⟩
-  | .prefixPath _ inner, h => ServerT.hoist @f (api := inner) h
-  | .focusOptic _ _ _ inner, h => ServerT.hoist @f (api := inner) h
-  | .focus _ _ inner, h => ServerT.hoist @f (api := inner) h
+  | .ep _, h => Endpoint.Handler.hoist @f h
+  | .alt l r, h => ⟨Server.hoist @f (api := l) h.left, Server.hoist @f (api := r) h.right⟩
+  | .prefixPath _ inner, h => Server.hoist @f (api := inner) h
+  | .focus _ _ _ inner, h => Server.hoist @f (api := inner) h
+  | .focusTransition _ _ inner, h => Server.hoist @f (api := inner) h
 
-/-- `ServerT.toServer` commutes pointwise with `ServerT.hoist`. -/
-theorem ServerT.toServer_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
-    (f : ∀ {α}, m α → n α) {api : ApiSpec S_in S_out} (h : api.ServerT m)
-    (req : api.toTransitionSpec.toIPFunctor.sigmaPFunctor.A) :
-    ServerT.toServer (ServerT.hoist @f h) req = f (ServerT.toServer h req) :=
+/-- `Server.toServer` commutes pointwise with `Server.hoist`. -/
+theorem Server.toServer_hoist {S_in S_out : Type} {m : Type → Type v} {n : Type → Type w}
+    (f : ∀ {α}, m α → n α) {api : ApiSpec S_in S_out} (h : api.Server m)
+    (req : api.toOpenProtocol.toIPFunctor.sigmaPFunctor.A) :
+    Server.toServer (Server.hoist @f h) req = f (Server.toServer h req) :=
   match api, h, req with
   | .empty, _, req => nomatch req.2
-  | .ep _, h, req => Endpoint.invokeGuard_hoist @f h req.1 req.2
+  | .ep _, h, req => Endpoint.Handler.invoke_hoist @f h req.1 req.2
   | .alt l r, h, ⟨s, req⟩ =>
     match req with
     | .inl a => toServer_hoist @f (api := l) h.left ⟨s, a⟩
     | .inr b => toServer_hoist @f (api := r) h.right ⟨s, b⟩
   | .prefixPath _ inner, h, req => toServer_hoist @f (api := inner) h req
-  | .focusOptic _ _ _ inner, h, req => by
+  | .focus _ _ _ inner, h, req => by
     rcases req with ⟨_, ⟨w, r⟩⟩
     exact toServer_hoist @f (api := inner) h ⟨w.val, r⟩
-  | .focus _ _ inner, h, req => by
+  | .focusTransition _ _ inner, h, req => by
     rcases req with ⟨_, ⟨w, r⟩⟩
     exact toServer_hoist @f (api := inner) h ⟨w.val, r⟩
 
 /-- Curried client bundle mirroring a stateless `ApiSpec PUnit PUnit`. -/
-abbrev ClientT (m : Type → Type v) (err : Type) (api : ApiSpec PUnit PUnit) : Type v :=
-  api.MapAlt fun _ ep ↦ ep.ClientT m err
+abbrev Client (m : Type → Type v) (err : Type) (api : ApiSpec PUnit PUnit) : Type v :=
+  api.MapAlt fun _ ep ↦ ep.Client m err
 
-/-- Derive a curried `ClientT` bundle from a typed client handler on a focus-free stateless API. -/
+/-- Derive a curried `Client` bundle from a typed client handler on a focus-free stateless API. -/
 def toClient {m : Type → Type v} {err : Type} :
-    (api : ApiSpec PUnit PUnit) → Handler m (api.toPFunctor.withExcept err) →
-      (hff : api.isFocusFree = true := by rfl) → api.ClientT m err
+    (api : ApiSpec PUnit PUnit) → PFunctor.Handler m (api.toPFunctor.withExcept err) →
+      (hff : api.isFocusFree = true := by rfl) → api.Client m err
   | .empty, _, _ => PUnit.unit
   | .ep e, h, _ => Endpoint.toClient e h
   | .alt l r, h, hff => by
@@ -394,7 +396,7 @@ def toClient {m : Type → Type v} {err : Type} :
     exact ⟨l.toClient ⟨fun req ↦ h (.inl req)⟩ hff.1,
            r.toClient ⟨fun req ↦ h (.inr req)⟩ hff.2⟩
   | .prefixPath _ inner, h, hff => inner.toClient h hff
-  | .focusOptic _ _ _ _, _, hff | .focus _ _ _, _, hff => by simp [isFocusFree] at hff
+  | .focus _ _ _ _, _, hff | .focusTransition _ _ _, _, hff => by simp [isFocusFree] at hff
 
 end ApiSpec
 
@@ -422,8 +424,8 @@ structure EndpointDoc where
   tags : List String := []
   deriving Repr
 
-/-- Format a static `PathSeg` list as a leading-slash URL template. -/
-def formatPathTemplate (segs : List PathSeg) : String :=
+/-- Format a static `PathPattern` as a leading-slash URL template. -/
+def formatPathTemplate (segs : PathPattern) : String :=
   "/" ++ String.intercalate "/" (segs.map fun
     | .lit s => s
     | .capture name => ":" ++ name
@@ -431,13 +433,13 @@ def formatPathTemplate (segs : List PathSeg) : String :=
 
 /-- Build static route metadata for an endpoint over an explicit `parts` list. -/
 def describeParts {S_in S_out : Type} (ep : Endpoint S_in S_out)
-    (parts : List RoutePart) : EndpointDoc where
+    (parts : RequestParts) : EndpointDoc where
   method := ep.method
-  path := formatPathTemplate (RequestSpec.pathPattern parts)
+  path := formatPathTemplate (RequestParts.pathPattern parts)
   status := ep.status
-  queryParams := RequestSpec.queryNames parts
-  headers := RequestSpec.headerNames parts
-  hasBody := RequestSpec.hasBody parts
+  queryParams := RequestParts.queryNames parts
+  headers := RequestParts.headerNames parts
+  hasBody := RequestParts.hasBody parts
   response := ep.respSchema
   summary := ep.info.summary
   tags := ep.info.tags

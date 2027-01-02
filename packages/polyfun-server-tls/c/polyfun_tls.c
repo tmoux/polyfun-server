@@ -193,7 +193,7 @@ LEAN_EXPORT lean_obj_res polyfun_tls_client_ctx_new(b_lean_obj_arg ca_opt_obj,
   (void)world;
   ensure_classes();
   if (!lean_is_scalar(ca_opt_obj) && has_embedded_nul(lean_ctor_get(ca_opt_obj, 0))) {
-    return mk_io_err("caCertPath contains embedded NUL byte");
+    return mk_io_err("caCertPemPath contains embedded NUL byte");
   }
   ERR_clear_error();
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());

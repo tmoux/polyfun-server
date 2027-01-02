@@ -5,7 +5,7 @@ public import PolyFunServer.Api.Request
 /-!
 # Form URL-encoded request bodies
 
-Provides pure codecs, lookup helpers, the `FromBody UrlEncodedForm` instance, and the
+Provides pure codecs, lookup helpers, the `BodyCodec UrlEncodedForm` instance, and the
 kernel-verified round-trip theorem `decodeFormUrlEncoded_encodeFormUrlEncoded` for
 `application/x-www-form-urlencoded`, reusing `PolyFunServer.Schema`'s verified
 `percentEncode` / `percentDecode`.
@@ -33,12 +33,12 @@ def lookup (form : UrlEncodedForm) (name : String) : Option String :=
 def lookupAll (form : UrlEncodedForm) (name : String) : List String :=
   form.fields.filterMap fun p ↦ if p.1 == name then some p.2 else none
 
-/-- Decode the first value for field `name` using a `HasAtom` codec. -/
-def decodeField {α : Type} [HasAtom α] (form : UrlEncodedForm) (name : String) :
+/-- Decode the first value for field `name` using a `ScalarCodec` instance. -/
+def decodeField {α : Type} [ScalarCodec α] (form : UrlEncodedForm) (name : String) :
     Except DecodeError α :=
   match form.lookup name with
   | none => .error (.missingField name)
-  | some raw => HasAtom.decodeText raw
+  | some raw => ScalarCodec.decodeText raw
 
 end UrlEncodedForm
 
@@ -66,10 +66,10 @@ def decodeFormEntry (raw : List Char) : Except DecodeError (String × String) :=
 /-- Decode `application/x-www-form-urlencoded` bytes into a `UrlEncodedForm`. -/
 def decodeFormUrlEncoded (bytes : ByteArray) : Except DecodeError UrlEncodedForm :=
   match String.fromUTF8? bytes with
-  | none => .error (.parseError "UTF-8 form body" "invalid UTF-8")
+  | none => .error (.parse "UTF-8 form body" "invalid UTF-8")
   | some text =>
     if text.isEmpty then .ok ⟨[]⟩
-    else ((splitOnChar '&' text.toList).mapM decodeFormEntry).map UrlEncodedForm.mk
+    else ((splitCharsOn '&' text.toList).mapM decodeFormEntry).map UrlEncodedForm.mk
 
 /-! ### Round-trip proof for `UrlEncodedForm` -/
 
@@ -129,27 +129,28 @@ theorem decodeFormUrlEncoded_encodeFormUrlEncoded (form : UrlEncodedForm) :
     dsimp only [pairs] at hnonempty hlist hnoAmp hnePairs
     simp only [encodeFormUrlEncoded, decodeFormUrlEncoded, String.toUTF8_eq_toByteArray,
       fromUTF8?_toByteArray]
-    rw [hnonempty, hlist, splitOnChar_intercalate '&' _ hnePairs hnoAmp]
+    rw [hnonempty, hlist, splitCharsOn_intercalate '&' _ hnePairs hnoAmp]
     simp only [Bool.false_eq_true, ↓reduceIte, List.map_map, Function.comp_def, hmap (hd :: tl),
       Except.map]
 
-/-- Lawful `FromBody` instance for `application/x-www-form-urlencoded` bodies. -/
-instance (priority := high) instFromBodyForm : FromBody UrlEncodedForm where
+/-- Lawful `BodyCodec` instance for `application/x-www-form-urlencoded` bodies. -/
+instance (priority := high) instBodyCodecForm : BodyCodec UrlEncodedForm where
   encodeBody form := .raw "application/x-www-form-urlencoded" (encodeFormUrlEncoded form)
   decodeBody
     | .raw actualCt bs =>
       if mediaTypeEssence actualCt == "application/x-www-form-urlencoded" then
         decodeFormUrlEncoded bs
-      else .error (.parseError "application/x-www-form-urlencoded" actualCt)
+      else .error (.parse "application/x-www-form-urlencoded" actualCt)
     | .empty => .ok ⟨[]⟩
-    | .json _ => .error (.parseError "form body" "json")
-  doc :=
+    | .json _ => .error (.parse "form body" "json")
+  partMeta :=
     { body? := some { contentType := "application/x-www-form-urlencoded", required := false } }
 
-instance (priority := high) instLawfulFromBodyForm : LawfulFromBody UrlEncodedForm where
+instance (priority := high) instLawfulBodyCodecForm : LawfulBodyCodec UrlEncodedForm where
   decode_encode form := by
     have hct : mediaTypeEssence "application/x-www-form-urlencoded" ==
         "application/x-www-form-urlencoded" := by decide
-    simp [FromBody.encodeBody, FromBody.decodeBody, hct, decodeFormUrlEncoded_encodeFormUrlEncoded]
+    simp [BodyCodec.encodeBody, BodyCodec.decodeBody, hct,
+      decodeFormUrlEncoded_encodeFormUrlEncoded]
 
 end PolyFunServer.Api

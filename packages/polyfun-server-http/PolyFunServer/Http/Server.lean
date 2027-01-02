@@ -3,7 +3,7 @@ module
 public import Std.Http.Server
 public import PolyFunServer.Core
 public import PolyFunServer.Http.Config
-public import PolyFunServer.Http.Codec
+public import PolyFunServer.Http.StdBridge
 
 /-!
 # HTTP/1.1 server runtime
@@ -94,7 +94,7 @@ def toStdHandler (handler : Handler IO (HttpWire HttpBody))
             catch err =>
               try onHandlerError err catch _ => pure ()
               pure (HttpError.internalServerError "internal server error").toHttpResponse
-          match ← toStdResponse? wireResp with
+          match ← tryToStdResponse wireResp with
           | .ok stdResp => pure stdResp
           | .error msg =>
             try onHandlerError (IO.userError msg) catch _ => pure ()

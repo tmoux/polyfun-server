@@ -71,11 +71,11 @@ inductive AdmissionOp : Type where
 /-- Bounded concurrency admission effect. -/
 abbrev AdmissionE : PFunctor.{0, 0} := ⟨AdmissionOp, fun | .acquire => Bool | .release => PUnit⟩
 /-- Effect bundle for `requestLoggingMiddleware`. -/
-abbrev LogEff : PFunctor.{0, 0} := (IdGenE + MonoClockE) + (LogE + HttpWire HttpBody)
+abbrev LoggedHttpWire : PFunctor.{0, 0} := (IdGenE + MonoClockE) + (LogE + HttpWire HttpBody)
 /-- Effect bundle for `metricsMiddleware`. -/
-abbrev MetricsEff : PFunctor.{0, 0} := MonoClockE + (MetricsE + HttpWire HttpBody)
+abbrev MeteredHttpWire : PFunctor.{0, 0} := MonoClockE + (MetricsE + HttpWire HttpBody)
 /-- Effect bundle for `concurrencyCapMiddleware`. -/
-abbrev AdmissionEff : PFunctor.{0, 0} := AdmissionE + HttpWire HttpBody
+abbrev AdmissionHttpWire : PFunctor.{0, 0} := AdmissionE + HttpWire HttpBody
 /-- Resolve a request ID from `req`'s `X-Request-Id` header or fall back to `genId`. -/
 def resolveRequestId {m : Type → Type} [Monad m] (req : HttpRequest HttpBody)
     (genId : m String) : m String :=
@@ -85,35 +85,36 @@ def resolveRequestId {m : Type → Type} [Monad m] (req : HttpRequest HttpBody)
 def mkRequestLogEvent (reqId : String) (req : HttpRequest HttpBody) (status : UInt16)
     (t0 t1 : Nat) : RequestLogEvent :=
   ⟨reqId, req.method, "/" ++ String.intercalate "/" req.path, status, t1 - t0,
-    req.remoteAddr.bind stripAddressPort⟩
-/-- Pure polynomial request-logging middleware over `LogEff`. -/
-@[simps] def requestLoggingMiddleware : Middleware (HttpWire HttpBody) LogEff where
+    req.remoteAddr.bind parseCanonicalHostIp?⟩
+/-- Pure polynomial request-logging middleware over `LoggedHttpWire`. -/
+@[simps] def requestLoggingMiddleware : Middleware (HttpWire HttpBody) LoggedHttpWire where
   toFun req := do
-    let reqId ← resolveRequestId req (FreeM.lift (P := LogEff) (.inl (.inl PUnit.unit)))
-    let t0 ← FreeM.lift (P := LogEff) (.inl (.inr PUnit.unit))
-    let resp ← FreeM.lift (P := LogEff) (.inr (.inr req))
-    let t1 ← FreeM.lift (P := LogEff) (.inl (.inr PUnit.unit))
-    let _ ← FreeM.lift (P := LogEff)
+    let reqId ← resolveRequestId req (FreeM.lift (P := LoggedHttpWire) (.inl (.inl PUnit.unit)))
+    let t0 ← FreeM.lift (P := LoggedHttpWire) (.inl (.inr PUnit.unit))
+    let resp ← FreeM.lift (P := LoggedHttpWire) (.inr (.inr req))
+    let t1 ← FreeM.lift (P := LoggedHttpWire) (.inl (.inr PUnit.unit))
+    let _ ← FreeM.lift (P := LoggedHttpWire)
       (.inr (.inl (mkRequestLogEvent reqId req resp.status.toCode t0 t1)))
     pure { resp with headers := ("x-request-id", reqId) :: stripHeader resp.headers "x-request-id" }
-/-- Pure polynomial metrics middleware over `MetricsEff`. -/
-@[simps] def metricsMiddleware : Middleware (HttpWire HttpBody) MetricsEff where
+/-- Pure polynomial metrics middleware over `MeteredHttpWire`. -/
+@[simps] def metricsMiddleware : Middleware (HttpWire HttpBody) MeteredHttpWire where
   toFun req := do
-    let t0 : Nat ← FreeM.lift (P := MetricsEff) (.inl PUnit.unit)
-    let _ ← FreeM.lift (P := MetricsEff) (.inr (.inl .onStart))
-    let resp ← FreeM.lift (P := MetricsEff) (.inr (.inr req))
-    let t1 : Nat ← FreeM.lift (P := MetricsEff) (.inl PUnit.unit)
-    let _ ← FreeM.lift (P := MetricsEff) (.inr (.inl (.onFinish resp.status.toCode (t1 - t0))))
+    let t0 : Nat ← FreeM.lift (P := MeteredHttpWire) (.inl PUnit.unit)
+    let _ ← FreeM.lift (P := MeteredHttpWire) (.inr (.inl .onStart))
+    let resp ← FreeM.lift (P := MeteredHttpWire) (.inr (.inr req))
+    let t1 : Nat ← FreeM.lift (P := MeteredHttpWire) (.inl PUnit.unit)
+    let _ ← FreeM.lift (P := MeteredHttpWire)
+      (.inr (.inl (.onFinish resp.status.toCode (t1 - t0))))
     pure resp
-/-- Pure polynomial concurrency-cap middleware over `AdmissionEff`. -/
+/-- Pure polynomial concurrency-cap middleware over `AdmissionHttpWire`. -/
 @[simps] def concurrencyCapMiddleware (retryAfterSecs : Nat := 1) :
-    Middleware (HttpWire HttpBody) AdmissionEff where
+    Middleware (HttpWire HttpBody) AdmissionHttpWire where
   toFun req := do
-    if !(← FreeM.lift (P := AdmissionEff) (.inl .acquire)) then
+    if !(← FreeM.lift (P := AdmissionHttpWire) (.inl .acquire)) then
       pure (serviceUnavailableResponse retryAfterSecs)
     else
-      let resp ← FreeM.lift (P := AdmissionEff) (.inr req)
-      let _ ← FreeM.lift (P := AdmissionEff) (.inl .release)
+      let resp ← FreeM.lift (P := AdmissionHttpWire) (.inr req)
+      let _ ← FreeM.lift (P := AdmissionHttpWire) (.inl .release)
       pure resp
 /-- Record a `List RequestLogEvent` trace via `PFunctor.Handler.withTraceAppend`. -/
 def withRequestLogTrace {m : Type → Type} [Monad m] (handler : Handler m (HttpWire HttpBody))
@@ -134,14 +135,14 @@ theorem withRequestLogTrace_freeM_noninterference {m : Type → Type} [Monad m] 
 theorem metricsMiddleware_noninterference (clock : Handler Id MonoClockE)
     (metrics : Handler Id MetricsE) (srv : Handler Id (HttpWire HttpBody))
     (req : HttpRequest HttpBody) :
-    metricsMiddleware.apply (Handler.sum clock (Handler.sum metrics srv)) req = srv req := rfl
+    metricsMiddleware.wrap (Handler.sum clock (Handler.sum metrics srv)) req = srv req := rfl
 theorem requestLoggingMiddleware_noninterference (idGen : Handler Id IdGenE)
     (clock : Handler Id MonoClockE) (log : Handler Id LogE)
     (srv : Handler Id (HttpWire HttpBody)) (req : HttpRequest HttpBody) :
-    let resp := requestLoggingMiddleware.apply
+    let resp := requestLoggingMiddleware.wrap
       (Handler.sum (Handler.sum idGen clock) (Handler.sum log srv)) req
     resp.status = (srv req).status ∧ resp.body = (srv req).body := by
-  dsimp only [Handler.comp_apply, Middleware.apply, requestLoggingMiddleware, resolveRequestId]
+  dsimp only [Handler.comp_apply, Middleware.wrap, requestLoggingMiddleware, resolveRequestId]
   cases lookupHeaderAll req.headers "x-request-id" with
   | nil => exact ⟨rfl, rfl⟩
   | cons a rest => cases rest with
@@ -151,12 +152,12 @@ theorem requestLoggingMiddleware_noninterference (idGen : Handler Id IdGenE)
 theorem observability_noninterference (idGen : Handler Id IdGenE) (clock : Handler Id MonoClockE)
     (log : Handler Id LogE) (metrics : Handler Id MetricsE)
     (srv : Handler Id (HttpWire HttpBody)) (req : HttpRequest HttpBody) :
-    let inst := metricsMiddleware.apply (Handler.sum clock (Handler.sum metrics srv))
-    let resp := requestLoggingMiddleware.apply
+    let inst := metricsMiddleware.wrap (Handler.sum clock (Handler.sum metrics srv))
+    let resp := requestLoggingMiddleware.wrap
       (Handler.sum (Handler.sum idGen clock) (Handler.sum log inst)) req
     resp.status = (srv req).status ∧ resp.body = (srv req).body := by
   have hL := requestLoggingMiddleware_noninterference idGen clock log
-    (metricsMiddleware.apply (Handler.sum clock (Handler.sum metrics srv))) req
+    (metricsMiddleware.wrap (Handler.sum clock (Handler.sum metrics srv))) req
   have hM := metricsMiddleware_noninterference clock metrics srv req
   exact ⟨hL.1.trans (congrArg (·.status) hM), hL.2.trans (congrArg (·.body) hM)⟩
 
@@ -184,7 +185,7 @@ def withRequestLogging (handler : Handler IO (HttpWire HttpBody))
   let clock : Handler IO MonoClockE := ⟨fun _ ↦ IO.monoMsNow⟩
   let log : Handler IO LogE := ⟨fun ev ↦ try sink ev catch _ => pure ()⟩
   pure <| observingExceptions handler fun safe ↦
-    requestLoggingMiddleware.apply (Handler.sum (Handler.sum idGen clock) (Handler.sum log safe))
+    requestLoggingMiddleware.wrap (Handler.sum (Handler.sum idGen clock) (Handler.sum log safe))
 /-- Thread-safe server metrics collector backed by `Std.Mutex`. -/
 structure ServerMetrics where
   /-- Mutex-guarded snapshot state. -/ state : Std.Mutex MetricsSnapshot
@@ -201,28 +202,24 @@ def onFinish (m : ServerMetrics) (status : UInt16) (latencyMs : Nat) : IO Unit :
   m.state.atomically (modify fun s ↦ s.recordFinish status latencyMs)
 end ServerMetrics
 /-- Instrument an `IO` HTTP handler by interpreting `metricsMiddleware` over `IO` effects. -/
-def withMetrics (metrics : ServerMetrics) (handler : Handler IO (HttpWire HttpBody)) :
+def withMetrics (handler : Handler IO (HttpWire HttpBody)) (metrics : ServerMetrics) :
     Handler IO (HttpWire HttpBody) :=
   let clock : Handler IO MonoClockE := ⟨fun _ ↦ IO.monoMsNow⟩
   let met : Handler IO MetricsE := ⟨fun
     | .onStart => metrics.onStart | .onFinish st dt => metrics.onFinish st dt⟩
   observingExceptions handler fun safe ↦
-    metricsMiddleware.apply (Handler.sum clock (Handler.sum met safe))
+    metricsMiddleware.wrap (Handler.sum clock (Handler.sum met safe))
 private def tryAcquireSlot (ref : Std.Mutex Nat) (maxConcurrent : Nat) : IO Bool :=
   ref.atomically do
     let cur ← get; if cur ≥ maxConcurrent then pure false else set (cur + 1); pure true
 /-- Enforce a hard concurrency cap by interpreting `concurrencyCapMiddleware` over `IO`. -/
-def withServerConcurrencyCap (maxConcurrent : Nat) (retryAfterSecs : Nat := 1)
-    (handler : Handler IO (HttpWire HttpBody)) : IO (Handler IO (HttpWire HttpBody)) := do
+def withConcurrencyCap (handler : Handler IO (HttpWire HttpBody)) (maxConcurrent : Nat)
+    (retryAfterSecs : Nat := 1) : IO (Handler IO (HttpWire HttpBody)) := do
   let ref ← Std.Mutex.new (0 : Nat)
   let adm : Handler IO AdmissionE := ⟨fun
     | .acquire => tryAcquireSlot ref maxConcurrent | .release => ref.atomically (modify (· - 1))⟩
   pure <| observingExceptions handler fun safe ↦
-    (concurrencyCapMiddleware retryAfterSecs).apply (Handler.sum adm safe)
-/-- Short alias for `withServerConcurrencyCap`. -/
-abbrev withConcurrencyCap (maxConcurrent : Nat) (retryAfterSecs : Nat := 1)
-    (handler : Handler IO (HttpWire HttpBody)) : IO (Handler IO (HttpWire HttpBody)) :=
-  withServerConcurrencyCap maxConcurrent retryAfterSecs handler
+    (concurrencyCapMiddleware retryAfterSecs).wrap (Handler.sum adm safe)
 private def startCancellableTimer (timeoutMs : Nat) (onFire : IO Unit) : IO (IO Unit) := do
   let ms := if timeoutMs < UInt64.size then timeoutMs.toUInt64 else (UInt64.size - 1).toUInt64
   let timer ← Std.Internal.UV.Timer.mk ms false
@@ -249,16 +246,17 @@ def raceWithTimer (timeoutMs : Nat) (action : IO (HttpResponse HttpBody))
   catch err => (if !spawned then onWorkerExit else pure ()); throw err
   finally let _ ← claimed.swap true; cancel
 /-- Enforce both a concurrency cap and a cancellable libuv deadline on an `IO` HTTP handler. -/
-def withBoundedRequestTimeout (maxConcurrent timeoutMs : Nat) (retryAfterSecs : Nat := 1)
-    (handler : Handler IO (HttpWire HttpBody)) : IO (Handler IO (HttpWire HttpBody)) := do
+def withBoundedRequestTimeout (handler : Handler IO (HttpWire HttpBody))
+    (maxConcurrent timeoutMs : Nat) (retryAfterSecs : Nat := 1) :
+    IO (Handler IO (HttpWire HttpBody)) := do
   let ref ← Std.Mutex.new (0 : Nat)
   pure ⟨fun req ↦ do
     if timeoutMs == 0 then return gatewayTimeoutResponse 0
     if !(← tryAcquireSlot ref maxConcurrent) then return serviceUnavailableResponse retryAfterSecs
     raceWithTimer timeoutMs (handler req) (ref.atomically (modify (· - 1)))⟩
 /-- Enforce a cancellable libuv wall-clock deadline on an `IO` HTTP handler. -/
-@[nolint handlerApply] def withRequestTimeout (timeoutMs : Nat)
-    (handler : Handler IO (HttpWire HttpBody)) : Handler IO (HttpWire HttpBody) :=
+@[nolint handlerApply] def withRequestTimeout (handler : Handler IO (HttpWire HttpBody))
+    (timeoutMs : Nat) : Handler IO (HttpWire HttpBody) :=
   ⟨fun req ↦ if timeoutMs == 0 then pure (gatewayTimeoutResponse 0)
     else raceWithTimer timeoutMs (handler req)⟩
 end PolyFunServer.Http

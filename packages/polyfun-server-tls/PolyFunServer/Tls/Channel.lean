@@ -25,7 +25,7 @@ private def maxWriteSlice : Nat := 65536
 private def maxPlainRead : Nat := 65536
 
 /-- Error message emitted when a TLS handshake exceeds its deadline. -/
-def handshakeTimeoutErrorMsg : String := "TLS handshake timed out"
+def errHandshakeTimedOut : String := "TLS handshake timed out"
 
 /-- Asynchronous TLS channel layering an OpenSSL memory-BIO engine over an underlying transport. -/
 structure TlsChannel (t : Type) where
@@ -34,15 +34,15 @@ structure TlsChannel (t : Type) where
   /-- In-memory OpenSSL TLS state machine. -/
   engine : TlsEngine
   /-- Async FIFO binary semaphore serializing `SSL_write` and `wbio` drains onto `transport`. -/
-  writeSem : Std.Semaphore
+  private writeSem : Std.Semaphore
   /-- Idempotent close guard. -/
-  closed : IO.Ref Bool
+  private closed : IO.Ref Bool
 
 namespace TlsChannel
 
 /-- Wrap an accepted transport with a server-mode OpenSSL memory-BIO engine. -/
 def accept {t : Type} (ctx : TlsServerCtx) (transport : t) : IO (TlsChannel t) := do
-  let engine ← tlsEngineNewServer ctx
+  let engine ← TlsEngine.newServer ctx
   let writeSem ← Std.Semaphore.new 1
   let closed ← IO.mkRef false
   pure { transport, engine, writeSem, closed }
@@ -50,7 +50,7 @@ def accept {t : Type} (ctx : TlsServerCtx) (transport : t) : IO (TlsChannel t) :
 /-- Wrap a connected transport with a client-mode OpenSSL memory-BIO engine. -/
 def connect {t : Type} (ctx : TlsClientCtx) (transport : t) (serverName : String) :
     IO (TlsChannel t) := do
-  let engine ← tlsEngineNewClient ctx serverName
+  let engine ← TlsEngine.newClient ctx serverName
   let writeSem ← Std.Semaphore.new 1
   let closed ← IO.mkRef false
   pure { transport, engine, writeSem, closed }
@@ -69,15 +69,15 @@ private def selectWithCancelAndDeadline {α : Type} (base : Array (Selectable α
     sels := sels.push (.case cancelSel fun _ ↦ onCancel)
   if let some dl := deadlineMs? then
     let now ← IO.monoMsNow
-    if now ≥ dl then throw (IO.userError handshakeTimeoutErrorMsg)
+    if now ≥ dl then throw (IO.userError errHandshakeTimedOut)
     let sleepSel ← Selector.sleep (.ofNat (min (dl - now) (UInt64.size - 1)))
-    sels := sels.push (.case sleepSel fun _ ↦ throw (IO.userError handshakeTimeoutErrorMsg))
+    sels := sels.push (.case sleepSel fun _ ↦ throw (IO.userError errHandshakeTimedOut))
   Selectable.one sels
 
 /-- Drain pending encrypted bytes from `wbio` and send them on `transport` (caller holds lock). -/
 private def flushOutUnlocked {t : Type} [Std.Http.Transport t]
     (ch : TlsChannel t) : Async Unit := do
-  let out ← tlsEngineDrainOut ch.engine
+  let out ← ch.engine.drainOut
   if !out.isEmpty then Std.Http.Transport.sendAll ch.transport #[out]
 
 /-- Drain pending encrypted bytes from `wbio` and send them in order under `writeSem`. -/
@@ -118,17 +118,17 @@ private def recvHandshakeChunk {t : Type} [Std.Http.Transport t] (ch : TlsChanne
 
 /-- Drive the TLS handshake to completion over `ch.transport` with optional deadline and cancel
 selector. Always flushes any queued final TLS flight (e.g. Finished) before exiting, and
-best-effort flushes TLS alerts when `tlsEngineHandshakeStep` itself fails. -/
+best-effort flushes TLS alerts when `TlsEngine.handshakeStep` itself fails. -/
 def handshake {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
     (timeoutMs? : Option Nat := none) (cancel? : Option (Selector Unit) := none) :
     Async Unit := do
   let deadlineMs? ← match timeoutMs? with
     | none => pure none
-    | some 0 => throw (IO.userError handshakeTimeoutErrorMsg)
+    | some 0 => throw (IO.userError errHandshakeTimedOut)
     | some ms => pure (some ((← IO.monoMsNow) + ms))
   for _ in [0:4096] do
     let (done, hasOut) ←
-      try tlsEngineHandshakeStep ch.engine
+      try ch.engine.handshakeStep
       catch err =>
         try ch.flushOutBounded deadlineMs? cancel? catch _ => pure ()
         throw err
@@ -138,7 +138,7 @@ def handshake {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
     | none => throw (IO.userError "TLS handshake failed: unexpected EOF")
     | some raw =>
       if raw.isEmpty then throw (IO.userError "TLS handshake failed: unexpected EOF")
-      tlsEngineFeed ch.engine raw
+      ch.engine.feed raw
   throw (IO.userError "TLS handshake exceeded step limit")
 
 /-- Clamp requested plaintext and wire receive sizes for `SSL_read` and `Transport.recv`. -/
@@ -152,7 +152,7 @@ private def clampSizes (expect : UInt64) : UInt32 × UInt64 :=
 private def readEngine {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
     (maxBytes : UInt32) : Async (UInt8 × ByteArray) := do
   let (status, plain, hasOut) ←
-    try tlsEngineRead ch.engine maxBytes
+    try ch.engine.read maxBytes
     catch err =>
       try ch.flushOut catch _ => pure ()
       throw err
@@ -167,7 +167,7 @@ private def readEngine {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
 (`none`) from unauthenticated truncation (throws `IO.Error`). -/
 private def handleTransportEof {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
     (maxBytes : UInt32) : Async (Option ByteArray) := do
-  tlsEngineSignalEof ch.engine
+  ch.engine.signalEof
   let (status, plain) ← ch.readEngine maxBytes
   match status with
   | 0 => return some plain
@@ -188,7 +188,7 @@ def recv {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) (expect : UInt64)
       | none => return ← ch.handleTransportEof maxBytes
       | some raw =>
         if raw.isEmpty then return ← ch.handleTransportEof maxBytes
-        tlsEngineFeed ch.engine raw
+        ch.engine.feed raw
   return none
 
 /-- Feed ciphertext received from a selector and run one non-blocking `SSL_read` step. -/
@@ -199,7 +199,7 @@ private def feedAndRead {t : Type} [Std.Http.Transport t] (ch : TlsChannel t)
   | some raw =>
     if raw.isEmpty then ch.handleTransportEof maxBytes
     else
-      tlsEngineFeed ch.engine raw
+      ch.engine.feed raw
       let (status, plain) ← ch.readEngine maxBytes
       match status with
       | 0 => return some plain
@@ -251,7 +251,7 @@ def sendAll {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) (chunks : Arra
       let stop := min (off + maxWriteSlice) chunk.size
       let slice := if off == 0 && stop == chunk.size then chunk else chunk.extract off stop
       ch.withWriteLock do
-        tlsEngineWrite ch.engine slice
+        ch.engine.write slice
         ch.flushOutUnlocked
       off := stop
 
@@ -260,7 +260,7 @@ def shutdown {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) : Async Bool 
   ch.withWriteLock do
     if ← ch.closed.get then return false
     try
-      let _ ← tlsEngineShutdown ch.engine
+      let _ ← ch.engine.shutdown
       ch.flushOutUnlocked
       Std.Http.Transport.shutdown ch.transport
     catch _ =>
@@ -269,7 +269,7 @@ def shutdown {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) : Async Bool 
 /-- Idempotently free the OpenSSL engine and close the underlying transport. -/
 def close {t : Type} [Std.Http.Transport t] (ch : TlsChannel t) : IO Unit := do
   if !(← ch.closed.swap true) then
-    try tlsEngineClose ch.engine catch _ => pure ()
+    try ch.engine.close catch _ => pure ()
     try Std.Http.Transport.close ch.transport catch _ => pure ()
 
 end TlsChannel

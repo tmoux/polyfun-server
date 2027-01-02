@@ -12,7 +12,8 @@ Exercises:
 * `Body MultipartForm` (`MultipartForm` empty, single, multi-part binary + filenames + content-type,
   boundary collision avoidance, quoted boundary extraction, malformed errors).
 * `parseAccept`, `negotiateMediaType`, and `JsonOrText`.
-* End-to-end `api_lawful`, `WellFormedAt`, and `httpClient_apply_httpServer` round-trips.
+* End-to-end `api_lawful`, `wellFormedAt`, and `clientCodecMiddleware_wrap_routerMiddleware`
+  round-trips.
 -/
 
 namespace PolyFunServer.ApiTest.Primitives
@@ -30,7 +31,7 @@ theorem form_roundtrip_witness (f : UrlEncodedForm) :
 structure Ping where
   /-- Ping message. -/
   msg : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 abbrev filesEp : Endpoint :=
   "files" :> CaptureAll "path" String :> Get (List String)
@@ -56,17 +57,17 @@ abbrev primitivesApi : ApiSpec :=
 
 theorem primitivesApi_lawful : primitivesApi.Lawful := by api_lawful
 
-theorem primitivesApi_wf : primitivesApi.WellFormedAt PUnit.unit = true := by decide
+theorem primitivesApi_wf : primitivesApi.wellFormedAt PUnit.unit = true := by decide
 
 -- `pathPatternWF` rejects non-terminal `CaptureAll`.
 example :
-    RequestSpec.pathPatternWF (RequestSpec.pathPattern [CaptureAll "rest" String, .lit "end"]) =
+    RequestParts.pathPatternWF (RequestParts.pathPattern [CaptureAll "rest" String, .lit "end"]) =
       false := by decide
 
 -- `partsWF` rejects slash in `.lit`, invalid RFC 9110 header name, and duplicate capture names.
-example : RequestSpec.partsWF [.lit "a/b"] = false := by decide
-example : RequestSpec.partsWF [Header "bad header" (Option String)] = false := by decide
-example : RequestSpec.partsWF [Capture "id" Nat, Capture "id" String] = false := by decide
+example : RequestParts.partsWF [.lit "a/b"] = false := by decide
+example : RequestParts.partsWF [Header "bad header" (Option String)] = false := by decide
+example : RequestParts.partsWF [Capture "id" Nat, Capture "id" String] = false := by decide
 
 -- `PathPattern.disjoint` separates `static/*` from `api/v1`, but rejects `files/*` vs `files/:id`.
 example :
@@ -76,7 +77,7 @@ example :
     PathPattern.disjoint [.lit "files", .captureAll "p"] [.lit "files", .capture "id"] = false := by
   decide
 
-def primitivesHandlers : primitivesApi.ServerT Id :=
+def primitivesHandlers : primitivesApi.Server Id :=
   (fun segs ↦ segs) :<|>
   (fun ids ↦ ids) :<|>
   (fun tags flags ↦ ⟨"tok=1;2", ⟨String.intercalate "," (tags ++ flags)⟩⟩) :<|>
@@ -87,22 +88,23 @@ def primitivesHandlers : primitivesApi.ServerT Id :=
     | _ => .json ⟨"pong"⟩)
 
 def primitivesHttp : Handler Id (HttpWire HttpBody) :=
-  (httpServer primitivesApi).apply primitivesHandlers.toPFunctorHandler
+  (routerMiddleware primitivesApi).wrap primitivesHandlers.toPFunctorHandler
 
-def primitivesClient : primitivesApi.ClientT Id ClientError :=
-  primitivesApi.toClient ((httpClient primitivesApi).apply primitivesHttp)
+def primitivesClient : primitivesApi.Client Id ResponseDecodeError :=
+  primitivesApi.toClient ((clientCodecMiddleware primitivesApi).wrap primitivesHttp)
 
 def uploadHttp : Handler Id (HttpWire HttpBody) :=
-  (httpServer (.ep uploadEp)).apply
-    (ApiSpec.ServerT.toPFunctorHandler (api := .ep uploadEp) fun form ↦
+  (routerMiddleware (.ep uploadEp)).wrap
+    (ApiSpec.Server.toPFunctorHandler (api := .ep uploadEp) fun form ↦
       (⟨(form.lookupPart "doc").map (fun p ↦ p.filename.getD "") |>.getD "missing"⟩ : PlainText))
 
 -- End-to-end theorem instantiation on `primitivesApi`.
 theorem primitives_roundtrip (req : primitivesApi.toPFunctor.A) :
-    ((httpClient primitivesApi).andThen (httpServer primitivesApi)).apply
+    ((clientCodecMiddleware primitivesApi).andThen (routerMiddleware primitivesApi)).wrap
       primitivesHandlers.toPFunctorHandler req =
       Except.ok <$> primitivesHandlers.toPFunctorHandler req :=
-  httpClient_apply_httpServer primitivesApi primitivesApi_lawful primitivesApi_wf _ req
+  clientCodecMiddleware_wrap_routerMiddleware
+    primitivesApi primitivesApi_lawful primitivesApi_wf _ req
 
 private def formAndMultipartSpec : Spec :=
   describe "UrlEncodedForm and MultipartForm" do

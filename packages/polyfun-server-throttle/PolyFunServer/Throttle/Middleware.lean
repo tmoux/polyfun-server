@@ -11,7 +11,7 @@ separating middleware logic from storage backends. Every request is mapped by `T
 to an optional bucket key and a cost:
 
 * unkeyed requests (`key a = none`) bypass the limiter and are forwarded directly;
-* keyed requests ask `RateLimitE` for a `Decision` (`allow` or `deny retryAt`); only `allow`
+* keyed requests ask `RateLimitE` for a `RateDecision` (`allow` or `deny retryAt`); only `allow`
   forwards to `Api`, and `deny retryAt` returns `.error ⟨retryAt⟩` without calling `Api`.
 
 ## Ordering with authentication
@@ -22,7 +22,7 @@ rejected before signature verification and nullifier checks.
 
 ## Main definitions
 
-* `Decision Time`, `RateLimited Time`, `RateLimitE Key Time`.
+* `RateDecision Time`, `RateLimited Time`, `RateLimitE Key Time`.
 * `ThrottleConfig Api Key`, `throttle`.
 
 ## Main statements
@@ -41,7 +41,7 @@ namespace PolyFunServer.Throttle
 open PFunctor PolyFunServer.Core
 
 /-- Decision returned by a rate-limiting backend. -/
-inductive Decision (Time : Type u) where
+inductive RateDecision (Time : Type u) where
   /-- The request may proceed. -/
   | allow
   /-- The request is rejected; the caller may retry at `retryAt`. -/
@@ -54,10 +54,10 @@ structure RateLimited (Time : Type u) where
   retryAt : Time
   deriving DecidableEq, Repr
 
-/-- The rate-limiting effect: charge `cost` units against `key`, receiving a `Decision`. -/
+/-- The rate-limiting effect: charge `cost` units against `key`, receiving a `RateDecision`. -/
 abbrev RateLimitE (Key Time : Type u) : PFunctor.{u, u} where
   A := Key × Nat
-  B _ := Decision Time
+  B _ := RateDecision Time
 
 /-- Policy describing how each request of `Api` is bucketed and charged. -/
 structure ThrottleConfig (Api : PFunctor.{uA, u}) (Key : Type u) where
@@ -94,22 +94,23 @@ variable {m : Type u → Type v} [Monad m]
 theorem throttle_unkeyed [LawfulMonad m] (cfg : ThrottleConfig Api Key)
     (app : Handler m Api) (limiter : Handler m (RateLimitE Key Time))
     (a : Api.A) (hk : cfg.key a = none) :
-    ((throttle (Time := Time) cfg).apply (Handler.sum app limiter)) a =
+    ((throttle (Time := Time) cfg).wrap (Handler.sum app limiter)) a =
       Except.ok <$> app a := by
-  simp only [Handler.comp_apply, throttle_apply, hk, freeM_liftM_liftBind, map_eq_pure_bind]
+  simp only [Handler.comp_apply, throttle_apply, hk, PFunctor.FreeM.liftM_liftBind,
+    map_eq_pure_bind]
   rfl
 
 /-- A keyed request consults `limiter` first and calls `app` only when allowed. -/
 theorem throttle_keyed (cfg : ThrottleConfig Api Key)
     (app : Handler m Api) (limiter : Handler m (RateLimitE Key Time))
     (a : Api.A) (k : Key) (hk : cfg.key a = some k) :
-    ((throttle (Time := Time) cfg).apply (Handler.sum app limiter)) a =
+    ((throttle (Time := Time) cfg).wrap (Handler.sum app limiter)) a =
       limiter (k, cfg.cost a) >>= fun
         | .allow => app a >>= fun b ↦ pure (.ok b)
         | .deny retryAt => pure (.error ⟨retryAt⟩) := by
-  simp only [Handler.comp_apply, throttle_apply, hk, freeM_liftM_liftBind]
+  simp only [Handler.comp_apply, throttle_apply, hk, PFunctor.FreeM.liftM_liftBind]
   refine bind_congr fun
-    | .allow => by simp only [freeM_liftM_liftBind]; rfl
+    | .allow => by simp only [PFunctor.FreeM.liftM_liftBind]; rfl
     | .deny _ => rfl
 
 /-- When the limiter allows a keyed request, it is forwarded to `app`. -/
@@ -117,7 +118,7 @@ theorem throttle_allow [LawfulMonad m] (cfg : ThrottleConfig Api Key)
     (app : Handler m Api) (limiter : Handler m (RateLimitE Key Time))
     (a : Api.A) (k : Key) (hk : cfg.key a = some k)
     (hallow : limiter (k, cfg.cost a) = pure .allow) :
-    ((throttle (Time := Time) cfg).apply (Handler.sum app limiter)) a =
+    ((throttle (Time := Time) cfg).wrap (Handler.sum app limiter)) a =
       Except.ok <$> app a := by
   rw [throttle_keyed cfg app limiter a k hk, hallow, pure_bind, map_eq_pure_bind]
 
@@ -127,7 +128,7 @@ theorem throttle_deny [LawfulMonad m] (cfg : ThrottleConfig Api Key)
     (app : Handler m Api) (limiter : Handler m (RateLimitE Key Time))
     (a : Api.A) (k : Key) (retryAt : Time) (hk : cfg.key a = some k)
     (hdeny : limiter (k, cfg.cost a) = pure (.deny retryAt)) :
-    ((throttle (Time := Time) cfg).apply (Handler.sum app limiter)) a =
+    ((throttle (Time := Time) cfg).wrap (Handler.sum app limiter)) a =
       pure (.error ⟨retryAt⟩) := by
   rw [throttle_keyed cfg app limiter a k hk, hdeny, pure_bind]
 

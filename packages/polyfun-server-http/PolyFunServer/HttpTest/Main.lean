@@ -27,8 +27,8 @@ structure Note where
   text : String
   deriving DecidableEq, Repr
 
-instance : HasSchema Note :=
-  HasSchema.ofRetraction (α := Nat × String) (fun (n : Note) ↦ (n.id, n.text))
+instance : WireCodec Note :=
+  WireCodec.ofRetraction (α := Nat × String) (fun (n : Note) ↦ (n.id, n.text))
     (fun (id, text) ↦ ⟨id, text⟩)
 
 /-- Typed domain error for loopback tests. -/
@@ -37,10 +37,10 @@ inductive NoteErr where
   | notFound
   deriving DecidableEq, Repr
 
-instance : HasSchema NoteErr :=
-  HasSchema.ofPrism (α := String)
+instance : WireCodec NoteErr :=
+  WireCodec.ofPrism (α := String)
     (fun | .notFound => "not_found")
-    (fun | "not_found" => .ok .notFound | s => .error (.parseError "NoteErr" s))
+    (fun | "not_found" => .ok .notFound | s => .error (.parse "NoteErr" s))
 
 instance : ErrorStatus NoteErr where
   toStatus | .notFound => .notFound
@@ -71,7 +71,7 @@ abbrev testApi : ApiSpec PUnit PUnit :=
   rootEp :<|> getNoteEp :<|> createNoteEp :<|> rawEchoEp :<|> pathEchoEp :<|> deleteNoteEp
 
 /-- Pure `IO` handlers for `testApi`. -/
-def testHandlers : testApi.ServerT IO :=
+def testHandlers : testApi.Server IO :=
   (pure (PlainText.mk "alive") : IO PlainText) :<|>
   (fun id tag full hdr ↦ do
      if id == 1 then
@@ -473,9 +473,9 @@ private def verifyCodecAndTimeoutRegressions : IO Unit := do
   checkEq "effectiveHttpConfig maxChunkSize bounded"
     smallSrvCfg.effectiveHttpConfig.maxChunkSize 4096
   for _ in [0:50] do
-    match ← Std.Async.Async.block (withTimeout (some 100) (pure (.ok (42 : Nat)))) with
-    | .ok n => checkEq "withTimeout stress value" n 42
-    | .error e => throw (IO.userError s!"spurious withTimeout error: {e}")
+    match ← Std.Async.Async.block (raceAsyncTimeout (some 100) (pure (.ok (42 : Nat)))) with
+    | .ok n => checkEq "raceAsyncTimeout stress value" n 42
+    | .error e => throw (IO.userError s!"spurious raceAsyncTimeout error: {e}")
   let connectHead : Std.Http.Request.Head :=
     { method := .connect, version := .v11
       uri := .originForm { segments := #[], absolute := true } none, headers := .empty }
@@ -488,9 +488,9 @@ private def verifyCodecAndTimeoutRegressions : IO Unit := do
   checkEq "validateRequestTarget rejects authorityForm" (validateRequestTarget authHead).isOk false
   checkEq "toStdRequestHead rejects [\"\"] path"
     (toStdRequestHead "127.0.0.1:80" ⟨.get, [""], [], [], .empty, none⟩).isOk false
-  match ← Std.Async.Async.block (toStdResponse? ⟨.ok, [("bad\r\nhdr", "x")], .empty⟩) with
+  match ← Std.Async.Async.block (tryToStdResponse ⟨.ok, [("bad\r\nhdr", "x")], .empty⟩) with
   | .error _ => pure ()
-  | .ok _ => throw (IO.userError "expected toStdResponse? error on invalid header")
+  | .ok _ => throw (IO.userError "expected tryToStdResponse error on invalid header")
   match ← Std.Async.Async.block (resolveTarget (ClientConfig.forHost "localhost" 8080)) with
   | .ok addrs => if addrs.isEmpty then throw (IO.userError "expected localhost DNS addresses")
   | .error e => throw (IO.userError s!"DNS resolve localhost failed: {e}")
@@ -500,16 +500,16 @@ private def verifyHostRetryAndApp : IO Unit := do
     (HttpApp.ofApi testApi testHandlers)
       |>.withStaticJsonRoute ["meta", "spec"] (Lean.Json.mkObj [("ok", true)])
       |>.withSecurityHeaders {}
-  let tc ← testClient app
+  let tc ← HttpClient.ofApp app
   match ← tc.send ⟨.get, ["meta", "spec"], [], [], .empty, none⟩ with
   | .ok r =>
-    checkEq "testClient static route 200" r.status.toCode 200
-    checkEq "testClient security header"
+    checkEq "HttpClient.ofApp static route 200" r.status.toCode 200
+    checkEq "HttpClient.ofApp security header"
       (lookupHeader r.headers "x-content-type-options") (some "nosniff")
-  | .error e => throw (IO.userError s!"testClient static route error: {e}")
-  match ← (tc.apiStatelessClient testApi).left with
-  | .ok body => checkEq "testClient typed apiStatelessClient" body.text "alive"
-  | .error e => throw (IO.userError s!"testClient typed error: {repr e}")
+  | .error e => throw (IO.userError s!"HttpClient.ofApp static route error: {e}")
+  match ← (tc.forApi testApi).left with
+  | .ok body => checkEq "HttpClient.ofApp typed forApi" body.text "alive"
+  | .error e => throw (IO.userError s!"HttpClient.ofApp typed error: {repr e}")
   checkEq "parseHostAddr localhost" (ClientConfig.parseHostAddr "localhost").isOk true
   checkEq "parseHostAddr IPv4" (ClientConfig.parseHostAddr "127.0.0.1").isOk true
   checkEq "parseHostAddr IPv6" (ClientConfig.parseHostAddr "::1").isOk true
@@ -549,11 +549,11 @@ private def verifyStub429AndOpenApi : IO Unit := do
   match ← (← pingVerified.testClient pingApp) with
   | .ok body => checkEq "VerifiedApi.testClient pong" body.text "pong"
   | .error e => throw (IO.userError s!"VerifiedApi.testClient error: {repr e}")
-  let openApiSvc : VerifiedService := { init := PUnit.unit, publicApi := pingApi }
+  let openApiSvc : VerifiedServiceSpec PUnit := { init := PUnit.unit, publicApi := pingApi }
   let openApiApp := (HttpApp.ofApi testApi testHandlers)
     |>.withOpenApi "test" "1.0" pingApi ["openapi.json"]
-    |>.withServiceOpenApi "svc" "1.0" openApiSvc ["svc-openapi.json"]
-  let otc ← testClient openApiApp
+    |>.withOpenApi "svc" "1.0" openApiSvc ["svc-openapi.json"]
+  let otc ← HttpClient.ofApp openApiApp
   for (path, keys) in [(["openapi.json"], ["openapi", "paths"]),
       (["svc-openapi.json"], ["openapi", "info", "paths"])] do
     match ← otc.send ⟨.get, path, [], [], .empty, none⟩ with
@@ -572,7 +572,7 @@ private def verifyCodecTimeoutAndAppRegressions : IO Unit := do
   verifyStub429AndOpenApi
 
 private def verifyTypedClientRoutes (clientCfg : ClientConfig) : IO Unit := do
-  let client := (HttpClient.ofConfig clientCfg).apiStatelessClient testApi
+  let client := (HttpClient.ofConfig clientCfg).forApi testApi
   match ← client.left with
   | .ok body => checkEq "GET /" body.text "alive"
   | .error e => throw (IO.userError s!"[GET /] unexpected error: {repr e}")
@@ -623,7 +623,7 @@ private def verifyRawWireCases (clientCfg : ClientConfig)
       ⟨.post, ["notes"], [], [("content-type", "application/json; charset=utf-8"),
         ("content-length", "999999")],
        .raw "application/json; charset=utf-8"
-         (HasSchema.encodeJson (Note.mk 7 "ok")).compress.toUTF8, none⟩ with
+         (WireCodec.encodeJson (Note.mk 7 "ok")).compress.toUTF8, none⟩ with
   | .ok r => checkEq "JSON charset + stripped Content-Length" r.status.toCode 201
   | .error e => throw (IO.userError s!"charset request error: {e}")
   let exact256 := ByteArray.mk (Array.replicate 256 0x41)
@@ -662,7 +662,7 @@ private def verifyTransportLimitsAndPool (localPort : UInt16) (clientCfg : Clien
   if (← remoteSeen.get).isNone then
     throw (IO.userError "expected RemoteAddr to be populated by Std.Http.Server")
   HttpClient.withLoopbackPool localPort fun poolHttp ↦ do
-    let poolCli := poolHttp.apiStatelessClient testApi
+    let poolCli := poolHttp.forApi testApi
     for _ in [0:5] do
       match ← poolCli.left with
       | .ok body => checkEq "pool keep-alive body" body.text "alive"
@@ -714,7 +714,7 @@ private def verifyLoopbackIntegration : IO Unit := do
   let handlerErrors ← IO.mkRef (0 : Nat)
   let slowGate1 ← IO.Promise.new (α := Unit)
   let slowGate2 ← IO.Promise.new (α := Unit)
-  let baseHandler := (httpServer testApi).apply testHandlers.toPFunctorHandler
+  let baseHandler := (routerMiddleware testApi).wrap testHandlers.toPFunctorHandler
   let instrumented := mkLoopbackHandler baseHandler remoteSeen slowGate1 slowGate2
   let cfg : ServerConfig :=
     { ServerConfig.loopbackEphemeral (maxBodyBytes := 256) with
@@ -751,7 +751,7 @@ structure Todo where
 
 inductive TodoErr where
   | notFound
-  deriving DecidableEq, Repr, Wire, HttpError
+  deriving DecidableEq, Repr, Wire, ErrorStatus
 
 routes TodoApi where
   health : GET "health" => PlainText | noRateLimit
@@ -783,16 +783,16 @@ private def mkTodoApp (items : IO.Ref (Array Todo)) : HttpApp :=
     |>.withSecurityHeaders
 
 private def verifyTodoArchetype : IO Unit := do
-  let matcher := TodoApi.api.metaRateMatcher [] (some 1)
+  let matcher := TodoApi.api.metaRateMatcher [] (.units 1)
   let mkReq (m : Std.Http.Method) (p : List String) : HttpRequest HttpBody :=
     ⟨m, p, [], [], .empty, none⟩
-  checkEq "TodoApi health rateCost" (matcher.lookup (mkReq .get ["health"])) (some none)
-  checkEq "TodoApi create rateCost" (matcher.lookup (mkReq .post ["todos"])) (some (some 3))
+  checkEq "TodoApi health rateCost" (matcher.lookup (mkReq .get ["health"])) (some .exempt)
+  checkEq "TodoApi create rateCost" (matcher.lookup (mkReq .post ["todos"])) (some (.units 3))
   checkEq "TodoApi delete rateCost"
-    (matcher.lookup (mkReq .delete ["todos", "1"])) (some (some 1))
+    (matcher.lookup (mkReq .delete ["todos", "1"])) (some (.units 1))
   let items ← IO.mkRef (#[] : Array Todo)
   let app := mkTodoApp items
-  let tc ← testClient app
+  let tc ← HttpClient.ofApp app
   match ← tc.send (mkReq .get ["openapi.json"]) with
   | .ok r =>
     checkEq "Todo OpenAPI 200" r.status.toCode 200
@@ -833,7 +833,7 @@ private def loopbackSpec : Spec :=
     ioCase "does not retry timed-out reused socket" verifyReusedTimeoutNoRetry
     ioCase "enforces maxInFlight barrier, acquire timeouts, and close wakeups"
       verifyPoolConcurrency
-    ioCase "covers codec validation, DNS resolution, withTimeout, and testClient"
+    ioCase "covers codec validation, DNS resolution, raceAsyncTimeout, and HttpClient.ofApp"
       verifyCodecTimeoutAndAppRegressions
     ioCase "runs stateless TodoRoutes archetype with refine, rate meta, OpenAPI, and client"
       verifyTodoArchetype

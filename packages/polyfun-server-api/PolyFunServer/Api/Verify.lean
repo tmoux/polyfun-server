@@ -8,7 +8,7 @@ public import PolyFunServer.Api.TrieRouter
 public import PolyFunServer.Api.Policy
 
 /-!
-# Verified API bundles, `VerifiedServiceGroup`, and diagnostic verification tactics
+# Verified API bundles, `VerifiedService`, and diagnostic verification tactics
 
 Bundles API specifications with their kernel-checked lawfulness, well-formedness, disjointness,
 and borrow-safety proofs so applications never need separate proof boilerplate files:
@@ -16,7 +16,7 @@ and borrow-safety proofs so applications never need separate proof boilerplate f
 * `api_wf`, `api_disjoint`, `api_borrow_safe`: tactics trying the kernel fast path (`decide` /
   `wellFormedAt_of_globallyWellFormed`) and printing precise bulleted diagnostics on failure.
 * `VerifiedApi`: bundles an `ApiSpec S_in S_out` with `lawful`, `wf`, and `borrowSafe`.
-* `VerifiedService` / `VerifiedServiceGroup`: bundles `init`, `publicApi`, and `sessionApi`
+* `VerifiedServiceSpec` / `VerifiedService`: bundles `init`, `publicApi`, and `sessionApi`
   with all soundness proofs discharged automatically.
 -/
 
@@ -28,16 +28,16 @@ universe v
 
 open PFunctor PolyFunServer.Core
 
-/-- Discharge `api.WellFormedAt s = true` or `∀ s, api.WellFormedAt s = true` via kernel
+/-- Discharge `api.wellFormedAt s = true` or `∀ s, api.wellFormedAt s = true` via kernel
 decidability, reporting concrete colliding/invalid routes on failure. -/
 syntax (name := tacticApiWf) "api_wf" : tactic
 
-/-- Discharge `api₁.DisjointWith api₂ = true` via kernel decidability, reporting concrete
+/-- Discharge `api₁.disjointWith api₂ = true` via kernel decidability, reporting concrete
 colliding `(method, path)` pairs on failure. -/
 syntax (name := tacticApiDisjoint) "api_disjoint" : tactic
 
 /-- Discharge `api.borrowSafe = true` via kernel decidability, reporting concrete `.borrow`
-routes nested inside unlawful `ApiSpec.focus` scopes on failure. -/
+routes nested inside unlawful `ApiSpec.focusTransition` scopes on failure. -/
 syntax (name := tacticApiBorrowSafe) "api_borrow_safe" : tactic
 
 /-- An `ApiSpec` bundled with kernel-checked lawfulness, state-local well-formedness, and
@@ -48,7 +48,7 @@ structure VerifiedApi (S_in : Type := PUnit) (S_out : Type := S_in) : Type 1 whe
   /-- All request-part and response codecs are lawful. -/
   lawful : api.Lawful := by api_lawful
   /-- Routes are well-formed and pairwise disjoint in every input state. -/
-  wf : ∀ s : S_in, api.WellFormedAt s = true := by api_wf
+  wf : ∀ s : S_in, api.wellFormedAt s = true := by api_wf
   /-- Every `.borrow` endpoint leaves outer state unchanged. -/
   borrowSafe : api.borrowSafe = true := by api_borrow_safe
 
@@ -59,64 +59,66 @@ instance instLawfulVerifiedApi {S_in S_out : Type} (v : VerifiedApi S_in S_out) 
 
 /-- A route-group value bundled with kernel-checked lawfulness, state-local well-formedness, and
 borrow-safety proofs. -/
-structure VerifiedApiGroup (G : Type 1) (S_in : Type := PUnit) (S_out : Type := S_in)
+structure VerifiedRouteGroup (G : Type 1) (S_in : Type := PUnit) (S_out : Type := S_in)
     [HasApiSpec G S_in S_out] : Type 1 where
   /-- Underlying route-group value. -/
   routes : G
   /-- All request-part and response codecs are lawful. -/
   lawful : (HasApiSpec.toApiSpec routes).Lawful := by api_lawful
   /-- Routes are well-formed and pairwise disjoint in every input state. -/
-  wf : ∀ s : S_in, (HasApiSpec.toApiSpec routes).WellFormedAt s = true := by api_wf
+  wf : ∀ s : S_in, (HasApiSpec.toApiSpec routes).wellFormedAt s = true := by api_wf
   /-- Every `.borrow` endpoint leaves outer state unchanged. -/
   borrowSafe : (HasApiSpec.toApiSpec routes).borrowSafe = true := by api_borrow_safe
 
-namespace VerifiedApiGroup
+namespace VerifiedRouteGroup
 
-/-- Construct a `VerifiedApiGroup` from a named `ApiGroup` value. -/
+/-- Construct a `VerifiedRouteGroup` from a named `RouteGroup` value. -/
 def ofGroup {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] (g : G)
     (hl : (HasApiSpec.toApiSpec g).Lawful := by api_lawful)
-    (hwf : ∀ s : S_in, (HasApiSpec.toApiSpec g).WellFormedAt s = true := by api_wf)
+    (hwf : ∀ s : S_in, (HasApiSpec.toApiSpec g).wellFormedAt s = true := by api_wf)
     (hb : (HasApiSpec.toApiSpec g).borrowSafe = true := by api_borrow_safe) :
-    VerifiedApiGroup G S_in S_out :=
+    VerifiedRouteGroup G S_in S_out :=
   { routes := g, lawful := hl, wf := hwf, borrowSafe := hb }
 
-/-- Compiled `ApiSpec` for a `VerifiedApiGroup`. -/
+/-- Compiled `ApiSpec` for a `VerifiedRouteGroup`. -/
 @[reducible] def api {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out]
-    (v : VerifiedApiGroup G S_in S_out) : ApiSpec S_in S_out :=
+    (v : VerifiedRouteGroup G S_in S_out) : ApiSpec S_in S_out :=
   HasApiSpec.toApiSpec v.routes
 
 /-- Forget the route-group index, yielding a plain `VerifiedApi`. -/
 def toVerifiedApi {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out]
-    (v : VerifiedApiGroup G S_in S_out) : VerifiedApi S_in S_out :=
+    (v : VerifiedRouteGroup G S_in S_out) : VerifiedApi S_in S_out :=
   { api := HasApiSpec.toApiSpec v.routes, lawful := v.lawful
     wf := v.wf, borrowSafe := v.borrowSafe }
 
 instance {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] :
-    CoeOut (VerifiedApiGroup G S_in S_out) (VerifiedApi S_in S_out) :=
+    CoeOut (VerifiedRouteGroup G S_in S_out) (VerifiedApi S_in S_out) :=
   ⟨toVerifiedApi⟩
 
-/-- Emit static route metadata for every endpoint in a `VerifiedApiGroup`. -/
+/-- Emit static route metadata for every endpoint in a `VerifiedRouteGroup`. -/
 def describe {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out]
-    (v : VerifiedApiGroup G S_in S_out) : List EndpointDoc :=
+    (v : VerifiedRouteGroup G S_in S_out) : List EndpointDoc :=
   v.api.describe
 
-end VerifiedApiGroup
+end VerifiedRouteGroup
 
-/-- Associates a route-group type `G` with its canonical instance and kernel-verified
-`VerifiedApiGroup`. -/
-class VerifiedRoutes (G : Type 1) (S_in : outParam Type) (S_out : outParam Type)
+/-- Associates a route-group type `G` with its kernel-verified `VerifiedRouteGroup`. -/
+class HasVerifiedRoutes (G : Type 1) (S_in : outParam Type) (S_out : outParam Type)
     [HasApiSpec G S_in S_out] : Type 1 where
-  /-- Canonical route-group instance for `G`. -/
-  routes : G
-  /-- Kernel-verified bundle for `routes`. -/
-  verified : VerifiedApiGroup G S_in S_out
+  /-- Kernel-verified bundle carrying the canonical route-group instance for `G`. -/
+  verified : VerifiedRouteGroup G S_in S_out
+
+/-- Canonical route-group instance projected from `HasVerifiedRoutes`. -/
+abbrev HasVerifiedRoutes.routes {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out]
+    [inst : HasVerifiedRoutes G S_in S_out] : G :=
+  inst.verified.routes
 
 namespace VerifiedApi
 
-/-- Construct a `VerifiedApi` from a named `ApiGroup`. -/
+/-- Construct a `VerifiedApi` from a named `RouteGroup`. -/
 def ofGroup {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] (g : G)
     (hl : (HasApiSpec.toApiSpec g).Lawful := by api_lawful)
-    (hwf : ∀ s : S_in, (HasApiSpec.toApiSpec g).WellFormedAt s = true := by api_wf)
+    (hwf : ∀ s : S_in, (HasApiSpec.toApiSpec g).wellFormedAt s = true := by api_wf)
     (hb : (HasApiSpec.toApiSpec g).borrowSafe = true := by api_borrow_safe) :
     VerifiedApi S_in S_out :=
   { api := HasApiSpec.toApiSpec g, lawful := hl, wf := hwf, borrowSafe := hb }
@@ -125,10 +127,10 @@ def ofGroup {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] (g : G)
 def toProtocol {S : Type} (v : VerifiedApi S S) (init : S) : Protocol.{0, 0, 0} S :=
   v.api.toProtocol init v.borrowSafe
 
-/-- Compile a stateless `VerifiedApi` into its trie-backed `httpServer` middleware. -/
+/-- Compile a stateless `VerifiedApi` into its trie-backed `routerMiddleware`. -/
 def toHttpServer (v : VerifiedApi PUnit PUnit) :
     Middleware (HttpWire HttpBody) v.api.toPFunctor :=
-  httpServer v.api
+  routerMiddleware v.api
 
 /-- Compile the static prefix-trie router for a `VerifiedApi`. -/
 def compileTrie {S_in S_out : Type} (v : VerifiedApi S_in S_out) : RouteTrie v.api :=
@@ -139,16 +141,17 @@ def describe {S_in S_out : Type} (v : VerifiedApi S_in S_out) : List EndpointDoc
   v.api.describe
 
 /-- End-to-end client-server round-trip theorem instantiated directly from `v`. -/
-theorem roundtrip {m : Type → Type v} [Monad m] [LawfulMonad m]
+theorem roundTrip {m : Type → Type v} [Monad m] [LawfulMonad m]
     (v : VerifiedApi PUnit PUnit) (srv : Handler m v.api.toPFunctor) (req : v.api.toPFunctor.A) :
-    ((httpClient v.api).andThen (httpServer v.api)).apply srv req = Except.ok <$> srv req :=
-  httpClient_apply_httpServer v.api v.lawful (v.wf PUnit.unit) srv req
+    ((clientCodecMiddleware v.api).andThen (routerMiddleware v.api)).wrap srv req =
+      Except.ok <$> srv req :=
+  clientCodecMiddleware_wrap_routerMiddleware v.api v.lawful (v.wf PUnit.unit) srv req
 
 end VerifiedApi
 
-/-- A service specification pairing a stateless public API and stateful session API with all
+/-- Erased service specification pairing a stateless public API and stateful session API with all
 lawfulness, well-formedness, borrow-safety, and cross-API disjointness proofs discharged. -/
-structure VerifiedService (S : Type := PUnit) : Type 1 where
+structure VerifiedServiceSpec (S : Type := PUnit) : Type 1 where
   /-- Initial session state for unauthenticated callers. -/
   init : S
   /-- Stateless public endpoints mounted without authentication. -/
@@ -158,29 +161,29 @@ structure VerifiedService (S : Type := PUnit) : Type 1 where
   /-- Lawfulness of all public codecs. -/
   publicLawful : publicApi.Lawful := by api_lawful
   /-- Well-formedness of all public routes. -/
-  publicWF : publicApi.WellFormedAt PUnit.unit = true := by api_wf
+  publicWF : publicApi.wellFormedAt PUnit.unit = true := by api_wf
   /-- Borrow safety for every `.borrow` endpoint in `publicApi`. -/
   publicBorrowSafe : publicApi.borrowSafe = true := by api_borrow_safe
   /-- Lawfulness of all session codecs. -/
   sessionLawful : sessionApi.Lawful := by api_lawful
   /-- Well-formedness of session routes in every state `s`. -/
-  sessionWF : ∀ s : S, sessionApi.WellFormedAt s = true := by api_wf
+  sessionWF : ∀ s : S, sessionApi.wellFormedAt s = true := by api_wf
   /-- Borrow safety for every `.borrow` endpoint in `sessionApi`. -/
   sessionBorrowSafe : sessionApi.borrowSafe = true := by api_borrow_safe
   /-- Public and session routes never collide on `(method, pathPattern)`. -/
-  disjoint : publicApi.DisjointWith sessionApi = true := by api_disjoint
+  disjoint : publicApi.disjointWith sessionApi = true := by api_disjoint
 
-/-- Public API lawfulness instance projected from a `VerifiedService`. -/
-instance instLawfulVerifiedServicePublic {S : Type} (svc : VerifiedService S) :
+/-- Public API lawfulness instance projected from a `VerifiedServiceSpec`. -/
+instance instLawfulVerifiedServiceSpecPublic {S : Type} (svc : VerifiedServiceSpec S) :
     svc.publicApi.Lawful := svc.publicLawful
 
-/-- Session API lawfulness instance projected from a `VerifiedService`. -/
-instance instLawfulVerifiedServiceSession {S : Type} (svc : VerifiedService S) :
+/-- Session API lawfulness instance projected from a `VerifiedServiceSpec`. -/
+instance instLawfulVerifiedServiceSpecSession {S : Type} (svc : VerifiedServiceSpec S) :
     svc.sessionApi.Lawful := svc.sessionLawful
 
-namespace VerifiedService
+namespace VerifiedServiceSpec
 
-variable {S : Type} (svc : VerifiedService S)
+variable {S : Type} (svc : VerifiedServiceSpec S)
 
 /-- Compiled `Protocol S` for the service's session API. -/
 def protocol : Protocol.{0, 0, 0} S := svc.sessionApi.toProtocol svc.init svc.sessionBorrowSafe
@@ -197,26 +200,26 @@ def sessionVerified : VerifiedApi S S :=
 def describe : List EndpointDoc := svc.publicApi.describe ++ svc.sessionApi.describe
 
 /-- Compile inline `EndpointMeta` rate-limit weights across both public and session routes. -/
-def metaRateMatcher (tagCosts : List (String × Option Nat) := [])
-    (defaultCost : Option Nat := some 1) : PolicyMatcher (Option Nat) :=
+def metaRateMatcher (tagCosts : List (String × RateCost) := [])
+    (defaultCost : RateCost := .units 1) : PolicyMatcher RateCost :=
   PolicyMatcher.ofEntries <|
     svc.publicApi.metaRateEntries tagCosts defaultCost ++
     svc.sessionApi.metaRateEntries tagCosts defaultCost
 
-end VerifiedService
+end VerifiedServiceSpec
 
 /-- Empty route group with arbitrary state index `S`, used for omitted `public` or `session`
 clauses in `service`. -/
-structure EmptyRoutes (S : Type := PUnit) : Type 1 where
+structure EmptyRouteGroup (S : Type := PUnit) : Type 1 where
 
-/-- `HasApiSpec` instance compiling `EmptyRoutes` to `ApiSpec.empty`. -/
-@[api_spec_simp] instance instHasApiSpecEmptyRoutes (S : Type) :
-    HasApiSpec (EmptyRoutes S) S S where
+/-- `HasApiSpec` instance compiling `EmptyRouteGroup` to `ApiSpec.empty`. -/
+@[api_spec_simp] instance instHasApiSpecEmptyRouteGroup (S : Type) :
+    HasApiSpec (EmptyRouteGroup S) S S where
   toApiSpec _ := .empty
 
-/-- `ApiGroup` instance projecting `EmptyRoutes` to `PUnit`. -/
-@[reducible] instance instApiGroupEmptyRoutes (S : Type) :
-    ApiGroup.{v} (EmptyRoutes S) S S where
+/-- `RouteGroup` instance projecting `EmptyRouteGroup` to `PUnit`. -/
+@[reducible] instance instRouteGroupEmptyRouteGroup (S : Type) :
+    RouteGroup.{v} (EmptyRouteGroup S) S S where
   Record _ _ := PUnit
   toAlt _ := PUnit.unit
   ofAlt _ := PUnit.unit
@@ -235,10 +238,10 @@ instance instInhabitedServicePair {α β : Type v} [Inhabited α] [Inhabited β]
     Inhabited (ServicePair α β) :=
   ⟨⟨default, default⟩⟩
 
-/-- Combine public and session `ApiGroup.Record` views without dummy `PUnit` wrappers on
+/-- Combine public and session `RouteGroup.Record` views without dummy `PUnit` wrappers on
 one-sided services and with optional flat joined records on inline dual services. -/
 class ServiceJoin.{v'} (G₁ G₂ : Type 1) (S : Type)
-    [inst₁ : ApiGroup.{v'} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v'} G₂ S S] where
+    [inst₁ : RouteGroup.{v'} G₁ PUnit PUnit] [inst₂ : RouteGroup.{v'} G₂ S S] where
   /-- Combined record type for `pubRoutes` and `sessRoutes`. -/
   Joined : (pubRoutes : G₁) → (sessRoutes : G₂) →
     (∀ {A B : Type}, StateOptic PUnit PUnit A B → Endpoint A B → Type v') →
@@ -254,8 +257,8 @@ attribute [reducible] ServiceJoin.Joined
 
 /-- Flat public-only `ServiceJoin` eliminating the unused `session : PUnit` field. -/
 @[reducible] instance (priority := default + 2) instServiceJoinPubOnly
-    {G₁ : Type 1} {S : Type} [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] :
-    ServiceJoin.{v} G₁ (EmptyRoutes S) S where
+    {G₁ : Type 1} {S : Type} [inst₁ : RouteGroup.{v} G₁ PUnit PUnit] :
+    ServiceJoin.{v} G₁ (EmptyRouteGroup S) S where
   Joined g₁ _ F₁ _ := inst₁.Record g₁ F₁
   mkJoined r₁ _ := r₁
   fstJoined r := r
@@ -263,8 +266,8 @@ attribute [reducible] ServiceJoin.Joined
 
 /-- Flat session-only `ServiceJoin` eliminating the unused `pub : PUnit` field. -/
 @[reducible] instance (priority := default + 1) instServiceJoinSessOnly
-    {G₂ : Type 1} {S : Type} [inst₂ : ApiGroup.{v} G₂ S S] :
-    ServiceJoin.{v} (EmptyRoutes PUnit) G₂ S where
+    {G₂ : Type 1} {S : Type} [inst₂ : RouteGroup.{v} G₂ S S] :
+    ServiceJoin.{v} (EmptyRouteGroup PUnit) G₂ S where
   Joined _ g₂ _ F₂ := inst₂.Record g₂ F₂
   mkJoined _ r₂ := r₂
   fstJoined _ := PUnit.unit
@@ -273,7 +276,7 @@ attribute [reducible] ServiceJoin.Joined
 /-- Default paired `ServiceJoin` yielding `{ pub, session }` for distinct route groups. -/
 @[reducible] instance (priority := low) instServiceJoinPair
     {G₁ G₂ : Type 1} {S : Type}
-    [inst₁ : ApiGroup.{v} G₁ PUnit PUnit] [inst₂ : ApiGroup.{v} G₂ S S] :
+    [inst₁ : RouteGroup.{v} G₁ PUnit PUnit] [inst₂ : RouteGroup.{v} G₂ S S] :
     ServiceJoin.{v} G₁ G₂ S where
   Joined g₁ g₂ F₁ F₂ := ServicePair (inst₁.Record g₁ F₁) (inst₂.Record g₂ F₂)
   mkJoined r₁ r₂ := ⟨r₁, r₂⟩
@@ -283,7 +286,7 @@ attribute [reducible] ServiceJoin.Joined
 /-- Verified service indexed directly by its public and session route-group values so `def`
 declarations keep proofs opaque while `.Server`, `.Policies`, `.publicApi`, and `.sessionApi`
 reduce cleanly. -/
-structure VerifiedServiceGroup (S : Type) {G₁ G₂ : Type 1}
+structure VerifiedService (S : Type) {G₁ G₂ : Type 1}
     [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S]
     (pubRoutes : G₁) (sessRoutes : G₂) : Type 1 where
   /-- Initial session state for unauthenticated callers. -/
@@ -291,124 +294,125 @@ structure VerifiedServiceGroup (S : Type) {G₁ G₂ : Type 1}
   /-- Lawfulness of all public codecs. -/
   publicLawful : (HasApiSpec.toApiSpec pubRoutes).Lawful := by api_lawful
   /-- Well-formedness of all public routes. -/
-  publicWF : (HasApiSpec.toApiSpec pubRoutes).WellFormedAt PUnit.unit = true := by api_wf
-  /-- Borrow safety for every `.borrow` endpoint in `publicRoutes`. -/
+  publicWF : (HasApiSpec.toApiSpec pubRoutes).wellFormedAt PUnit.unit = true := by api_wf
+  /-- Borrow safety for every `.borrow` endpoint in `pubRoutes`. -/
   publicBorrowSafe : (HasApiSpec.toApiSpec pubRoutes).borrowSafe = true := by api_borrow_safe
-  /-- Public routes never use state optics (`focus` / `focusOptic`). -/
+  /-- Public routes never use state optics (`focus` / `focusTransition`). -/
   publicFocusFree : (HasApiSpec.toApiSpec pubRoutes).isFocusFree = true := by
     dsimp only [api_spec_simp]; decide
   /-- Lawfulness of all session codecs. -/
   sessionLawful : (HasApiSpec.toApiSpec sessRoutes).Lawful := by api_lawful
   /-- Well-formedness of session routes in every state `s`. -/
-  sessionWF : ∀ s : S, (HasApiSpec.toApiSpec sessRoutes).WellFormedAt s = true := by api_wf
+  sessionWF : ∀ s : S, (HasApiSpec.toApiSpec sessRoutes).wellFormedAt s = true := by api_wf
   /-- Borrow safety for every `.borrow` endpoint in `sessRoutes`. -/
   sessionBorrowSafe : (HasApiSpec.toApiSpec sessRoutes).borrowSafe = true := by api_borrow_safe
   /-- Public and session routes never collide on `(method, pathPattern)`. -/
-  disjoint : (HasApiSpec.toApiSpec pubRoutes).DisjointWith
+  disjoint : (HasApiSpec.toApiSpec pubRoutes).disjointWith
       (HasApiSpec.toApiSpec sessRoutes) = true := by api_disjoint
 
-namespace VerifiedServiceGroup
+namespace VerifiedService
 
 section HasSpec
 
 variable {S : Type} {G₁ G₂ : Type 1} [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S]
 variable {pubRoutes : G₁} {sessRoutes : G₂}
 
-/-- Compiled public `ApiSpec` for a `VerifiedServiceGroup`. -/
-@[reducible] def publicApi (_ : VerifiedServiceGroup S pubRoutes sessRoutes) :
+/-- Compiled public `ApiSpec` for a `VerifiedService`. -/
+@[reducible] def publicApi (_ : VerifiedService S pubRoutes sessRoutes) :
     ApiSpec PUnit PUnit := HasApiSpec.toApiSpec pubRoutes
 
-/-- Compiled session `ApiSpec` for a `VerifiedServiceGroup`. -/
-@[reducible] def sessionApi (_ : VerifiedServiceGroup S pubRoutes sessRoutes) :
+/-- Compiled session `ApiSpec` for a `VerifiedService`. -/
+@[reducible] def sessionApi (_ : VerifiedService S pubRoutes sessRoutes) :
     ApiSpec S S := HasApiSpec.toApiSpec sessRoutes
 
-/-- Forget the route-group indices, yielding a plain `VerifiedService S`. -/
-def toVerifiedService (svc : VerifiedServiceGroup S pubRoutes sessRoutes) : VerifiedService S :=
+/-- Forget the route-group indices, yielding an erased `VerifiedServiceSpec S`. -/
+def toSpec (svc : VerifiedService S pubRoutes sessRoutes) : VerifiedServiceSpec S :=
   ⟨svc.init, HasApiSpec.toApiSpec pubRoutes, HasApiSpec.toApiSpec sessRoutes,
    svc.publicLawful, svc.publicWF, svc.publicBorrowSafe,
    svc.sessionLawful, svc.sessionWF, svc.sessionBorrowSafe, svc.disjoint⟩
 
-instance : CoeOut (VerifiedServiceGroup S pubRoutes sessRoutes) (VerifiedService S) :=
-  ⟨toVerifiedService⟩
+instance : CoeOut (VerifiedService S pubRoutes sessRoutes) (VerifiedServiceSpec S) :=
+  ⟨toSpec⟩
 
 /-- Compiled `Protocol S` for the service's session API. -/
-def protocol (svc : VerifiedServiceGroup S pubRoutes sessRoutes) : Protocol.{0, 0, 0} S :=
-  svc.toVerifiedService.protocol
+def protocol (svc : VerifiedService S pubRoutes sessRoutes) : Protocol.{0, 0, 0} S :=
+  svc.toSpec.protocol
 
 /-- Extract the public half as a `VerifiedApi PUnit PUnit`. -/
-def publicVerified (svc : VerifiedServiceGroup S pubRoutes sessRoutes) : VerifiedApi PUnit PUnit :=
-  svc.toVerifiedService.publicVerified
+def publicVerified (svc : VerifiedService S pubRoutes sessRoutes) : VerifiedApi PUnit PUnit :=
+  svc.toSpec.publicVerified
 
 /-- Extract the session half as a `VerifiedApi S S`. -/
-def sessionVerified (svc : VerifiedServiceGroup S pubRoutes sessRoutes) : VerifiedApi S S :=
-  svc.toVerifiedService.sessionVerified
+def sessionVerified (svc : VerifiedService S pubRoutes sessRoutes) : VerifiedApi S S :=
+  svc.toSpec.sessionVerified
 
 /-- Emit static metadata for both public and session routes. -/
-def describe (svc : VerifiedServiceGroup S pubRoutes sessRoutes) : List EndpointDoc :=
-  svc.toVerifiedService.describe
+def describe (svc : VerifiedService S pubRoutes sessRoutes) : List EndpointDoc :=
+  svc.toSpec.describe
 
 /-- Compile inline `EndpointMeta` rate-limit weights across both public and session routes. -/
-def metaRateMatcher (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
-    (tagCosts : List (String × Option Nat) := [])
-    (defaultCost : Option Nat := some 1) : PolicyMatcher (Option Nat) :=
-  svc.toVerifiedService.metaRateMatcher tagCosts defaultCost
+def metaRateMatcher (svc : VerifiedService S pubRoutes sessRoutes)
+    (tagCosts : List (String × RateCost) := [])
+    (defaultCost : RateCost := .units 1) : PolicyMatcher RateCost :=
+  svc.toSpec.metaRateMatcher tagCosts defaultCost
 
 /-- Certify that every endpoint in `svc.sessionApi` is `.borrow`. -/
-theorem allBorrow (svc : VerifiedServiceGroup S pubRoutes sessRoutes)
+theorem allBorrow (svc : VerifiedService S pubRoutes sessRoutes)
     (h : svc.sessionApi.allBorrow = true := by dsimp only [api_spec_simp]; decide) :
     ∀ s r, svc.protocol.usage s r = .borrow :=
-  svc.sessionApi.allBorrow_toTransitionSpec h
+  svc.sessionApi.toOpenProtocol_usage_of_allBorrow h
 
 end HasSpec
 
 /-- Named server handler bundle type for `svc` (flat for one-sided or inline dual services). -/
 abbrev Server {S : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
+    [RouteGroup.{v} G₁ PUnit PUnit] [RouteGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
     {pubRoutes : G₁} {sessRoutes : G₂}
-    (_ : VerifiedServiceGroup S pubRoutes sessRoutes) (m : Type → Type v) : Type v :=
-  sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.HandlerT m) (fun _ ep ↦ ep.HandlerT m)
+    (_ : VerifiedService S pubRoutes sessRoutes) (m : Type → Type v) : Type v :=
+  sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.Handler m) (fun _ ep ↦ ep.Handler m)
 
-/-- Project the public `ApiGroup.Server` from a `svc.Server m`. -/
-abbrev pubServer {S : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
+/-- Project the public `RouteGroup.Server` from a `svc.Server m`. -/
+abbrev publicServer {S : Type} {G₁ G₂ : Type 1}
+    [RouteGroup.{v} G₁ PUnit PUnit] [RouteGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
     {pubRoutes : G₁} {sessRoutes : G₂} {m : Type → Type v}
-    (_ : VerifiedServiceGroup S pubRoutes sessRoutes)
-    (h : sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.HandlerT m) (fun _ ep ↦ ep.HandlerT m)) :
-    ApiGroup.Server m pubRoutes :=
+    (_ : VerifiedService S pubRoutes sessRoutes)
+    (h : sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.Handler m) (fun _ ep ↦ ep.Handler m)) :
+    RouteGroup.Server m pubRoutes :=
   sj.fstJoined h
 
-/-- Project the session `ApiGroup.Server` from a `svc.Server m`. -/
-abbrev sessServer {S : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{v} G₁ PUnit PUnit] [ApiGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
+/-- Project the session `RouteGroup.Server` from a `svc.Server m`. -/
+abbrev sessionServer {S : Type} {G₁ G₂ : Type 1}
+    [RouteGroup.{v} G₁ PUnit PUnit] [RouteGroup.{v} G₂ S S] [sj : ServiceJoin.{v} G₁ G₂ S]
     {pubRoutes : G₁} {sessRoutes : G₂} {m : Type → Type v}
-    (_ : VerifiedServiceGroup S pubRoutes sessRoutes)
-    (h : sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.HandlerT m) (fun _ ep ↦ ep.HandlerT m)) :
-    ApiGroup.Server m sessRoutes :=
+    (_ : VerifiedService S pubRoutes sessRoutes)
+    (h : sj.Joined pubRoutes sessRoutes (fun _ ep ↦ ep.Handler m) (fun _ ep ↦ ep.Handler m)) :
+    RouteGroup.Server m sessRoutes :=
   sj.sndJoined h
 
-/-- Named per-endpoint policy bundle type for `svc` (flat for one-sided or inline dual services). -/
+/-- Named per-endpoint policy bundle type for `svc` (flat for one-sided or inline dual
+services). -/
 abbrev Policies {S : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
+    [RouteGroup.{0} G₁ PUnit PUnit] [RouteGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
     {pubRoutes : G₁} {sessRoutes : G₂}
-    (_ : VerifiedServiceGroup S pubRoutes sessRoutes) (P : Type) : Type :=
+    (_ : VerifiedService S pubRoutes sessRoutes) (P : Type) : Type :=
   sj.Joined pubRoutes sessRoutes (fun _ _ ↦ P) (fun _ _ ↦ P)
 
 /-- Populate every public and session policy slot in `svc.Policies P` with `val`. -/
 def constPolicies {S P : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
+    [RouteGroup.{0} G₁ PUnit PUnit] [RouteGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
     {pubRoutes : G₁} {sessRoutes : G₂}
-    (_ : VerifiedServiceGroup S pubRoutes sessRoutes) (val : P) :
+    (_ : VerifiedService S pubRoutes sessRoutes) (val : P) :
     sj.Joined pubRoutes sessRoutes (fun _ _ ↦ P) (fun _ _ ↦ P) :=
-  sj.mkJoined (ApiGroup.Policies.const val) (ApiGroup.Policies.const val)
+  sj.mkJoined (RouteGroup.Policies.const val) (RouteGroup.Policies.const val)
 
 /-- Compile a `svc.Policies P` table into a trie-backed `PolicyMatcher P`. -/
 def policyMatcher {S P : Type} {G₁ G₂ : Type 1}
-    [ApiGroup.{0} G₁ PUnit PUnit] [ApiGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
+    [RouteGroup.{0} G₁ PUnit PUnit] [RouteGroup.{0} G₂ S S] [sj : ServiceJoin.{0} G₁ G₂ S]
     {pubRoutes : G₁} {sessRoutes : G₂}
-    (svc : VerifiedServiceGroup S pubRoutes sessRoutes) (p : svc.Policies P) : PolicyMatcher P :=
-  ApiGroup.toPolicyMatcherPair (sj.fstJoined p) (sj.sndJoined p)
+    (svc : VerifiedService S pubRoutes sessRoutes) (p : svc.Policies P) : PolicyMatcher P :=
+  RouteGroup.toPolicyMatcherPair (sj.fstJoined p) (sj.sndJoined p)
 
-end VerifiedServiceGroup
+end VerifiedService
 
 end PolyFunServer.Api
 
@@ -424,8 +428,8 @@ open Lean Meta Elab Tactic
 private structure ExtractedRoute where
   methodName? : Option Name
   methodStr : String
-  pathPattern : List PathSeg
-  slots : List ReqSlot
+  pathPattern : PathPattern
+  slots : List RequestSlot
   invalidParts : List String
   isBorrow : Bool
   inUnlawfulFocus : Bool
@@ -512,16 +516,16 @@ private def decodePathSeg? (e : Expr) : MetaM (Option PathSeg) := do
     | _ => return none
   | _ => return none
 
-/-- Best-effort decoder for `Option ReqSlot`. -/
-private def decodeReqSlot? (e : Expr) : MetaM (Option ReqSlot) := do
+/-- Best-effort decoder for `Option RequestSlot`. -/
+private def decodeRequestSlot? (e : Expr) : MetaM (Option RequestSlot) := do
   let e ← whnf e
   match e.getAppFnArgs with
   | (``Option.some, #[_, slE]) =>
     let slE ← whnf slE
     match slE.getAppFnArgs with
-    | (``ReqSlot.query, #[s]) => return some (.query (← decodeStr s))
-    | (``ReqSlot.header, #[s]) => return some (.header (← decodeStr s))
-    | (``ReqSlot.body, #[]) => return some .body
+    | (``RequestSlot.query, #[s]) => return some (.query (← decodeStr s))
+    | (``RequestSlot.header, #[s]) => return some (.header (← decodeStr s))
+    | (``RequestSlot.body, #[]) => return some .body
     | _ => return none
   | _ => return none
 
@@ -552,20 +556,20 @@ private def decodePrefixList (e : Expr) : MetaM (List String × List String) := 
       segs := segs.push (← ppExpr el).pretty
   return (segs.toList, bad.toList)
 
-/-- Inspect a `List RoutePart` expression for path pattern, slots, and invalid part flags. -/
+/-- Inspect a `RequestParts` expression for path pattern, slots, and invalid part flags. -/
 private def extractParts (partsE : Expr) (pfx : List String) (pfxBad : List String) :
-    MetaM (List PathSeg × List ReqSlot × List String) := do
+    MetaM (PathPattern × List RequestSlot × List String) := do
   let elems ← decodeList partsE
   let mut pat : Array PathSeg := (pfx.map PathSeg.lit).toArray
-  let mut slots : Array ReqSlot := #[]
+  let mut slots : Array RequestSlot := #[]
   let mut bad : Array String := pfxBad.toArray
   for partE in elems do
     let partE ← whnf partE
-    let seg? ← decodePathSeg? (← mkAppM ``RoutePart.pathSeg? #[partE])
-    let slot? ← decodeReqSlot? (← mkAppM ``RoutePart.slot? #[partE])
+    let seg? ← decodePathSeg? (← mkAppM ``RequestPart.pathSeg? #[partE])
+    let slot? ← decodeRequestSlot? (← mkAppM ``RequestPart.slot? #[partE])
     if let some seg := seg? then pat := pat.push seg
     if let some sl := slot? then slots := slots.push sl
-    if (← decodeBool (← mkAppM ``RoutePart.wf #[partE])) == some false then
+    if (← decodeBool (← mkAppM ``RequestPart.wf #[partE])) == some false then
       let desc := match seg?, slot? with
         | some (.lit s), _ => s!"invalid literal segment \"{s}\" (contains '/')"
         | some (.capture n), _ => s!"invalid capture name \"{n}\""
@@ -599,9 +603,9 @@ private def extractRoutes (apiE : Expr) (pfx : List String) (inUnlawful : Bool)
     | (``ApiSpec.prefixPath, #[_, _, segsE, inner]) =>
       let (segs, bad) ← decodePrefixList segsE
       extractRoutes inner (pfx ++ segs) inUnlawful (pfxBad ++ bad) f
-    | (``ApiSpec.focusOptic, #[_, _, _, _, _, inner]) =>
+    | (``ApiSpec.focus, #[_, _, _, _, _, inner]) =>
       extractRoutes inner pfx inUnlawful pfxBad f
-    | (``ApiSpec.focus, #[_, _, _, _, _, _, inner]) =>
+    | (``ApiSpec.focusTransition, #[_, _, _, _, _, _, inner]) =>
       extractRoutes inner pfx true pfxBad f
     | _ => return []
 
@@ -617,8 +621,8 @@ private def diagnosePairs {α : Type} (f : α → α → Option String) : List �
   | [] => []
   | a :: rest => rest.filterMap (f a) ++ diagnosePairs f rest
 
-/-- Diagnose conflicting `ReqSlot` entries within one route without partial indexing. -/
-private def diagnoseSlots (label : String) : List ReqSlot → List String :=
+/-- Diagnose conflicting `RequestSlot` entries within one route without partial indexing. -/
+private def diagnoseSlots (label : String) : List RequestSlot → List String :=
   diagnosePairs fun a b ↦
     if !a.disjoint b then
       some s!"{label}: conflicting request slots\n    {repr a} and {repr b}"
@@ -634,9 +638,9 @@ private def diagnoseCollisions : List ExtractedRoute → List String :=
 private def diagnoseWF (routes : List ExtractedRoute) : List String :=
   routes.flatMap (fun r ↦
     let lbl := routeLabel r
-    (if !RequestSpec.pathPatternWF r.pathPattern then
+    (if !RequestParts.pathPatternWF r.pathPattern then
       [s!"{lbl}: catch-all segment must appear only in final position"] else []) ++
-    (findDuplicates (RequestSpec.captureNames r.pathPattern)).map
+    (findDuplicates (RequestParts.captureNames r.pathPattern)).map
       (s!"{lbl}: duplicate path capture name \"{·}\"") ++
     r.invalidParts.map (s!"{lbl}: {·}") ++
     diagnoseSlots lbl r.slots) ++
@@ -649,12 +653,12 @@ private def diagnoseDisjoint (rs1 rs2 : List ExtractedRoute) : List String :=
       some s!"cross-API collision: {routeLabel a} overlaps with {routeLabel b}"
     else none
 
-/-- Diagnose all `.borrow` routes nested inside unlawful `ApiSpec.focus` scopes. -/
+/-- Diagnose all `.borrow` routes nested inside unlawful `ApiSpec.focusTransition` scopes. -/
 private def diagnoseBorrowSafe (routes : List ExtractedRoute) : List String :=
   routes.filterMap fun r ↦
     if r.isBorrow && r.inUnlawfulFocus then
-      some s!"{routeLabel r}: `.borrow` endpoint inside unlawful `ApiSpec.focus`\n    \
-        (use `focusBorrow` / `focusOptic` or make it `.consume` / `.spawn`)"
+      some s!"{routeLabel r}: `.borrow` endpoint inside unlawful `ApiSpec.focusTransition`\n    \
+        (use `focusBorrow` / `focus` or make it `.consume` / `.spawn`)"
     else none
 
 /-- Render bulleted diagnostics into a single tactic error message. -/
@@ -717,9 +721,9 @@ def evalApiWf : Tactic := fun _ => do
   withFastPathOrDiagnose fast fun tgt ↦
     forallBoundedTelescope tgt (some 1) fun _ body ↦ do
       let apiE ← match decodeEqLhs? (← whnf body) with
-        | some (``ApiSpec.WellFormedAt, #[_, _, a, _]) => pure a
-        | some (``ApiSpec.GloballyWellFormed, #[_, _, a]) => pure a
-        | _ => throwError "api_wf: expected `api.WellFormedAt s = true` or `GloballyWellFormed`"
+        | some (``ApiSpec.wellFormedAt, #[_, _, a, _]) => pure a
+        | some (``ApiSpec.globallyWellFormed, #[_, _, a]) => pure a
+        | _ => throwError "api_wf: expected `api.wellFormedAt s = true` or `globallyWellFormed`"
       throwDiagnostics "api_wf failed:" (diagnoseWF (← extractRoutes apiE [] false))
 
 /-- Elaborator for `api_disjoint`: runs kernel `decide`, emits collisions on failure. -/
@@ -727,10 +731,10 @@ def evalApiWf : Tactic := fun _ => do
 def evalApiDisjoint : Tactic := fun _ => do
   withFastPathOrDiagnose (← `(tactic| decide)) fun tgt ↦ do
     match decodeEqLhs? tgt with
-    | some (``ApiSpec.DisjointWith, #[_, _, _, _, a1, a2]) =>
+    | some (``ApiSpec.disjointWith, #[_, _, _, _, a1, a2]) =>
       let msgs := diagnoseDisjoint (← extractRoutes a1 [] false) (← extractRoutes a2 [] false)
       throwDiagnostics "api_disjoint failed:" msgs
-    | _ => throwError "api_disjoint: expected `api₁.DisjointWith api₂ = true`"
+    | _ => throwError "api_disjoint: expected `api₁.disjointWith api₂ = true`"
 
 /-- Elaborator for `api_borrow_safe`: runs kernel `decide`, reports offending `.borrow` routes. -/
 @[tactic PolyFunServer.Api.tacticApiBorrowSafe]

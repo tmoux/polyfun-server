@@ -8,12 +8,12 @@ public import PolyFunServer.Schema
 
 Supports both error handling styles:
 
-* **Typed fallible endpoints (`Except E α`)**: `ErrorStatus E` pairs with `[HasSchema E]` to map
+* **Typed fallible endpoints (`Except E α`)**: `ErrorStatus E` pairs with `[WireCodec E]` to map
   domain errors to statically proven non-success HTTP status codes plus canonical JSON payloads.
 * **Ad-hoc handler errors (`ExceptT HttpError m`)**: `HttpError` carries status,
   machine-readable code, message, and optional extra headers.
 * **Routing and client errors**: `RouteError` (404 / 405 + `Allow` / 400) and
-  `ClientError`.
+  `ResponseDecodeError`.
 -/
 
 @[expose] public section
@@ -126,7 +126,7 @@ def toHttpResponse (e : RouteError) : HttpResponse HttpBody :=
 end RouteError
 
 /-- Errors surfaced by a typed HTTP client when decoding a server response. -/
-inductive ClientError : Type where
+inductive ResponseDecodeError : Type where
   /-- Response status, headers, or body failed to decode. -/
   | decodeError (detail : String)
   deriving DecidableEq, BEq, Repr
@@ -151,14 +151,14 @@ def ensure {E : Type} {f : Type → Type v} [Pure f] [MonadExceptOf E f]
   if cond then pure () else throwThe E err
 
 /-- Unwrap an `Option α`, throwing `err` on `none`. -/
-def Option.orThrow {E : Type} {f : Type → Type v} {α : Type} [Pure f] [MonadExceptOf E f]
+def _root_.Option.orThrow {E : Type} {f : Type → Type v} {α : Type} [Pure f] [MonadExceptOf E f]
     (o : Option α) (err : E) : f α :=
   match o with
   | some a => pure a
   | none => throwThe E err
 
 /-- Map a monadic `Bool` check directly into `Except E α`. -/
-def Except.condM {m : Type → Type v} [Functor m] {E α : Type}
+def _root_.Except.condM {m : Type → Type v} [Functor m] {E α : Type}
     (cond : m Bool) (onTrue : α) (onFalse : E) : m (Except E α) :=
   (fun b ↦ if b then .ok onTrue else .error onFalse) <$> cond
 

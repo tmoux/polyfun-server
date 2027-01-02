@@ -7,15 +7,15 @@ import PolyFunServer.Api
 Exercises:
 1. `routes` for stateless, stateful `.borrow`, stateful transitions (`when`+`consumeOnOk`,
    `guard`+`consume`, `guard`+`spawnOnOk`, `guard` borrow-only), two-index `(S_in -> S_out)`,
-   `refine`, `summary`, `tag`, `rateCost`, `noRateLimit`, `mount` (`at`, `| borrow`, `| focus`),
-   nested `group` with inferred state, `Name.verified`, and `private routes`.
-2. `service` for dual-API, inline flat dual, stateless, and session-only `VerifiedServiceGroup`.
-3. `ApiGroup.Policies`, `PolicyMatcher.compile`, `PolicyMatcher.compilePair`, `lookup`, and
-   instantiations of `lookup_some_implies` and `lookup_ofEntries_unique`.
-4. `deriving ApiGroup` with parameter literally named `v : Type` (`vId` collision test),
+   `refine`, `summary`, `tag`, `rateCost`, `noRateLimit`, `mount` (`at`, `| borrow`, `| focus`,
+   `| focusTransition`), nested `group` with inferred state, `Name.verified`, and `private routes`.
+2. `service` for dual-API, inline flat dual, stateless, and session-only `VerifiedService`.
+3. `RouteGroup.Policies`, `PolicyMatcher.compile`, `PolicyMatcher.compilePair`, `lookup`, and
+   instantiations of `mem_entries_of_lookup_eq_some` and `lookup_ofEntries_eq_some_of_disjoint`.
+4. `deriving RouteGroup` with parameter literally named `v : Type` (`vId` collision test),
    plus `when%`/`prism%` on partial and exhaustive state types with zero warnings.
 5. `#guard_msgs` negative tests for `api_wf`, `api_disjoint`, `api_borrow_safe`,
-   `deriving ApiGroup` on a `Prop` field, and duplicate `routes` modifiers.
+   `deriving RouteGroup` on a `Prop` field, and duplicate `routes` modifiers.
 -/
 
 namespace PolyFunServer.ApiTest.Syntax
@@ -35,13 +35,13 @@ inductive SvcState where
   | locked (uid : String)
   /-- Closed terminal state. -/
   | closed
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Minimal error type for fallible endpoint tests. -/
 inductive SvcErr where
   /-- Bad input or credentials. -/
   | denied
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 instance : ErrorStatus SvcErr where
   toStatus | .denied => .forbidden
@@ -122,7 +122,7 @@ routes AppRoutes (SvcState) where
   mount auth at "/auth" => AuthRoutes
   mount items at "/v1/items" | borrow (prism% | .active u => u) => ItemRoutes
 
-/-- Borrow-only mounted session routes for `VerifiedServiceGroup.allBorrow`. -/
+/-- Borrow-only mounted session routes for `VerifiedService.allBorrow`. -/
 routes BorrowOnlyRoutes (SvcState) where
   mount items at "/items" | borrow (prism% | .active u => u) => ItemRoutes
 
@@ -153,7 +153,7 @@ routes LockOnly (SvcState) where
     | consume fun _ _ ↦ .closed
 
 routes FocusedWrap (SvcState) where
-  mount closer at "sys" | focus (fun s ↦ some s) (fun _ s' ↦ s') => LockOnly
+  mount closer at "sys" | focusTransition (fun s ↦ some s) (fun _ s' ↦ s') => LockOnly
 
 private routes SecretRoutes where
   ping : GET "ping" => PlainText
@@ -161,7 +161,7 @@ private routes SecretRoutes where
 example : VerifiedApi PUnit PUnit := PubRoutes.verified
 example : VerifiedApi SvcState SvcState := NestedDslRoutes.verified
 
-/-! ## `service` declarations (`VerifiedServiceGroup`) -/
+/-! ## `service` declarations (`VerifiedService`) -/
 
 /-- Dual-API verified service combining `PubRoutes` and `AppRoutes`. -/
 service AppService (SvcState, .anon) where
@@ -213,28 +213,28 @@ example : AppService.Policies Nat := default
 example : InlineDualService.Policies Nat := default
 example : InlinePubService.Policies Nat := default
 example : InlineSessService.Policies Nat := default
-example : ApiGroup.Policies Nat PubRoutes.routes := default
-example := InlineDualService.pubServer inlineDualSrv
-example := InlineDualService.sessServer inlineDualSrv
+example : RouteGroup.Policies Nat PubRoutes.routes := default
+example := InlineDualService.publicServer inlineDualSrv
+example := InlineDualService.sessionServer inlineDualSrv
 
 example : Protocol.{0, 0, 0} SvcState := AppService.protocol
 example : ∀ s r, BorrowOnlyService.protocol.usage s r = .borrow := BorrowOnlyService.allBorrow
 example : AppService.publicVerified.api.Lawful := inferInstance
 example : AppService.sessionVerified.api.Lawful := inferInstance
 
-def pubHandlers : ApiGroup.Server Id PubRoutes.routes :=
+def pubHandlers : RouteGroup.Server Id PubRoutes.routes :=
   { health := (PlainText.mk "ok" : Id PlainText)
     root := (PlainText.mk "root" : Id PlainText)
     keys := ("keys" : Id String)
     echo := fun _ body ↦ (body : Id String) }
 
-def pubHandlersIO : ApiGroup.Server IO PubRoutes.routes :=
+def pubHandlersIO : RouteGroup.Server IO PubRoutes.routes :=
   { health := return "ok"
     root := return "root"
     keys := return "keys"
     echo := fun _ body ↦ pure body }
 
-def authHandlersIO : ApiGroup.Server IO AuthRoutes.routes :=
+def authHandlersIO : RouteGroup.Server IO AuthRoutes.routes :=
   { login := fun _ ↦ pure (.ok "alice")
     lock := fun _ ↦ pure ()
     child := fun u ↦ return .ok u
@@ -251,17 +251,17 @@ def appHandlersIO : AppService.Server IO :=
             del := fun _ _ ↦ pure () } } }
 
 example (req : PubRoutes.api.toPFunctor.A) :
-    ((httpClient PubRoutes.api).andThen (httpServer PubRoutes.api)).apply
-      (ApiGroup.toPFunctorHandler pubHandlers) req =
-      Except.ok <$> ApiGroup.toPFunctorHandler pubHandlers req :=
-  AppService.publicVerified.roundtrip (ApiGroup.toPFunctorHandler pubHandlers) req
+    ((clientCodecMiddleware PubRoutes.api).andThen (routerMiddleware PubRoutes.api)).wrap
+      (RouteGroup.toPFunctorHandler pubHandlers) req =
+      Except.ok <$> RouteGroup.toPFunctorHandler pubHandlers req :=
+  AppService.publicVerified.roundTrip (RouteGroup.toPFunctorHandler pubHandlers) req
 
-/-! ## `PolicyMatcher` and `VerifiedServiceGroup.Policies` -/
+/-! ## `PolicyMatcher` and `VerifiedService.Policies` -/
 
-def pubCosts : ApiGroup.Policies Nat PubRoutes.routes :=
+def pubCosts : RouteGroup.Policies Nat PubRoutes.routes :=
   { health := 0, root := 0, keys := 1, echo := 5 }
 
-def appCosts : ApiGroup.Policies Nat AppRoutes.routes :=
+def appCosts : RouteGroup.Policies Nat AppRoutes.routes :=
   { auth := { login := 10, lock := 1, child := 3, whoami := 1, logout := 1 }
     items := { list := 1, get := 2, del := 4 } }
 
@@ -270,17 +270,17 @@ def appPolicies : AppService.Policies Nat :=
 
 def combinedMatcher : PolicyMatcher Nat := AppService.policyMatcher appPolicies
 
-def pubMatcher : PolicyMatcher Nat := ApiGroup.toPolicyMatcher pubCosts
+def pubMatcher : PolicyMatcher Nat := RouteGroup.toPolicyMatcher pubCosts
 
 example (req : HttpRequest Unit) (p : Nat) (h : combinedMatcher.lookup req = some p) :
     ∃ e ∈ combinedMatcher.entries.toList,
       e.2 = p ∧ req.method = e.1.1 ∧ PathPattern.matchesPath e.1.2 req.path = true :=
-  combinedMatcher.lookup_some_implies req p h
+  combinedMatcher.mem_entries_of_lookup_eq_some req p h
 
 example :
     (PolicyMatcher.ofEntries [((.get, [.lit "a"]), 1), ((.post, [.lit "a"]), 2)]).lookup
       (⟨.get, ["a"], [], [], (), none⟩ : HttpRequest Unit) = some 1 :=
-  PolicyMatcher.lookup_ofEntries_unique
+  PolicyMatcher.lookup_ofEntries_eq_some_of_disjoint
     [((.get, [.lit "a"]), 1), ((.post, [.lit "a"]), 2)]
     ⟨.get, ["a"], [], [], (), none⟩ 0 (by decide) ⟨rfl, rfl⟩
     (fun j hj hne ↦ by
@@ -289,11 +289,11 @@ example :
       | 1, _, _ => rfl
       | _ + 2, hj, _ => simp at hj)
 
-/-! ## `deriving ApiGroup` universe-name collision check (`v : Type`) -/
+/-! ## `deriving RouteGroup` universe-name collision check (`v : Type`) -/
 
-structure ParamNamedV (v : Type) [HasSchema v] [LawfulHasSchema v] : Type 1 where
+structure ParamNamedV (v : Type) [WireCodec v] [LawfulWireCodec v] : Type 1 where
   getV : Endpoint := "v" :> Get v
-  deriving ApiGroup
+  deriving RouteGroup
 
 /-! ## Diagnostic tactic and derive negative tests -/
 
@@ -305,7 +305,7 @@ error: api_wf failed:
   - route collision: GET /dup overlaps with GET /dup
 -/
 #guard_msgs in
-example : dupApi.WellFormedAt PUnit.unit = true := by
+example : dupApi.wellFormedAt PUnit.unit = true := by
   dsimp only [dupApi]
   api_wf
 
@@ -317,7 +317,7 @@ error: api_wf failed:
   - GET /*rest/tail: catch-all segment must appear only in final position
 -/
 #guard_msgs in
-example : badCatchAllApi.WellFormedAt PUnit.unit = true := by
+example : badCatchAllApi.wellFormedAt PUnit.unit = true := by
   dsimp only [badCatchAllApi]
   api_wf
 
@@ -327,10 +327,10 @@ def badSlotApi : ApiSpec :=
 /--
 error: api_wf failed:
   - GET /: conflicting request slots
-    PolyFunServer.Api.ReqSlot.header "x-a" and PolyFunServer.Api.ReqSlot.header "x-a"
+    PolyFunServer.Api.RequestSlot.header "x-a" and PolyFunServer.Api.RequestSlot.header "x-a"
 -/
 #guard_msgs in
-example : badSlotApi.WellFormedAt PUnit.unit = true := by
+example : badSlotApi.wellFormedAt PUnit.unit = true := by
   dsimp only [badSlotApi]
   api_wf
 
@@ -342,17 +342,17 @@ error: api_disjoint failed:
   - cross-API collision: GET /shared overlaps with GET /shared
 -/
 #guard_msgs in
-example : clashLeft.DisjointWith clashRight = true := by
+example : clashLeft.disjointWith clashRight = true := by
   dsimp only [clashLeft, clashRight]
   api_disjoint
 
 def unsafeBorrowApi : ApiSpec SvcState :=
-  ApiSpec.focus (fun s ↦ some s) (fun _ s' ↦ s') (.ep ("oops" :> Get String))
+  ApiSpec.focusTransition (fun s ↦ some s) (fun _ s' ↦ s') (.ep ("oops" :> Get String))
 
 /--
 error: api_borrow_safe failed:
-  - GET /oops: `.borrow` endpoint inside unlawful `ApiSpec.focus`
-    (use `focusBorrow` / `focusOptic` or make it `.consume` / `.spawn`)
+  - GET /oops: `.borrow` endpoint inside unlawful `ApiSpec.focusTransition`
+    (use `focusBorrow` / `focus` or make it `.consume` / `.spawn`)
 -/
 #guard_msgs in
 example : unsafeBorrowApi.borrowSafe = true := by
@@ -360,13 +360,13 @@ example : unsafeBorrowApi.borrowSafe = true := by
   api_borrow_safe
 
 /--
-error: deriving ApiGroup: field 'bad' of type 'True' does not live in `Type 1`
-  (expected `Endpoint`, `ApiSpec`, or `ApiGroup`)
+error: deriving RouteGroup: field 'bad' of type 'True' does not live in `Type 1`
+  (expected `Endpoint`, `ApiSpec`, or `RouteGroup`)
 -/
 #guard_msgs in
 structure BadPropGroup : Type 1 where
   bad : True := trivial
-  deriving ApiGroup
+  deriving RouteGroup
 
 /--
 error: duplicate `summary` modifier on route
@@ -404,10 +404,10 @@ example : ApiSpec SvcState SvcState := EmptyState.api
 example : ApiSpec Nat String := EmptyHandoff.api
 example : ApiSpec SvcState SvcState := PrivateEmptyState.api
 
-/-- Lawful optic mount test (`| focusOptic`). -/
+/-- Lawful optic mount test (`| focus`). -/
 routes OpticWrap (SvcState × Nat) where
   mount auth at "auth"
-    | focusOptic (fun p ↦ some p.1) (fun p s' ↦ (s', p.2)) (fun _ _ h ↦ by cases h; rfl) =>
+    | focus (fun p ↦ some p.1) (fun p s' ↦ (s', p.2)) (fun _ _ h ↦ by cases h; rfl) =>
     AuthRoutes
 
 /-- Route group declared with an explicit `_root_` prefix. -/
@@ -415,7 +415,7 @@ routes _root_.PolyFunServerApiRootTest where
   /-- Root ping endpoint. -/
   ping : GET "root-ping" => PlainText
 
-/-- Primary-first fallback via `PolicyMatcher.orElse` on overlapping patterns. -/
+/-- Primary-first fallback via `PolicyMatcher.lookupOrElse` on overlapping patterns. -/
 def primaryMatcher : PolicyMatcher Nat :=
   PolicyMatcher.ofEntries [((.get, [.capture "id"]), 100)]
 def fallbackMatcher : PolicyMatcher Nat :=
@@ -429,7 +429,7 @@ error: api_wf failed:
   - GET /a/b/c: invalid literal segment "a/b" (contains '/')
 -/
 #guard_msgs in
-example : badPrefixApi.WellFormedAt PUnit.unit = true := by
+example : badPrefixApi.wellFormedAt PUnit.unit = true := by
   dsimp only [badPrefixApi]
   api_wf
 
@@ -442,17 +442,9 @@ error: api_wf failed:
   - route collision: GET /ab overlaps with GET /ab
 -/
 #guard_msgs in
-example : catDupApi.WellFormedAt PUnit.unit = true := by
+example : catDupApi.wellFormedAt PUnit.unit = true := by
   dsimp only [catDupApi]
   api_wf
-
-/--
-error: `consumeOnOkWith` / `spawnOnOkWith` requires a `| when` or `| guard` clause
--/
-#guard_msgs in
-routes BadConsumeOnOkWithNoGuard (SvcState) where
-  login : POST "login" => Except SvcErr String
-    | consumeOnOkWith fun _ _ ↦ .closed
 
 /--
 error: `| when` / `| guard` requires an endomorphic `routes Name (S)`
@@ -491,7 +483,7 @@ routes EmptyWithUnivV (SvcState) where
 /-- Non-empty route group derived while `universe v` is already in scope. -/
 structure GroupWithUnivV : Type 1 where
   ping : Endpoint := "ping" :> Get PlainText
-  deriving ApiGroup
+  deriving RouteGroup
 
 example : ApiSpec SvcState SvcState := EmptyWithUnivV.api
 example : ApiSpec PUnit PUnit := HasApiSpec.toApiSpec ({} : GroupWithUnivV)
@@ -510,7 +502,7 @@ private inductive CohesiveErr where
   | invalidCredentials
   | versionConflict
   | invalidInput (msg : String)
-  deriving DecidableEq, Repr, Wire, HttpError
+  deriving DecidableEq, Repr, Wire, ErrorStatus
 
 private routes SubItemsRoutes (String) where
   list : GET => String
@@ -544,7 +536,7 @@ routes CollidingStatelessRoutes where
   b : GET "items" => Nat
 
 private def policyMatcherSpec : Spec :=
-  it "matches policies with PolicyMatcher and orElse" do
+  it "matches policies with PolicyMatcher and lookupOrElse" do
     shouldBe (combinedMatcher.lookup
       (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
     shouldBe (combinedMatcher.lookup
@@ -557,17 +549,17 @@ private def policyMatcherSpec : Spec :=
       (⟨.get, ["unknown"], [], [], (), none⟩ : HttpRequest Unit)) none
     shouldBe (pubMatcher.lookup
       (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some 0)
-    shouldBe (primaryMatcher.orElse fallbackMatcher
+    shouldBe (primaryMatcher.lookupOrElse fallbackMatcher
       (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 100)
     shouldBe ((PolicyMatcher.ofEntries
       [((.get, [.capture "id"]), 100), ((.get, [.lit "fixed"]), 1)]).lookup
       (⟨.get, ["fixed"], [], [], (), none⟩ : HttpRequest Unit)) (some 1)
-    let mm := AppService.metaRateMatcher (tagCosts := [("auth", some 7), ("meta", some 2)])
-    shouldBe (mm.lookup (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some none)
-    shouldBe (mm.lookup (⟨.get, [], [], [], (), none⟩ : HttpRequest Unit)) (some (some 2))
+    let mm := AppService.metaRateMatcher (tagCosts := [("auth", .units 7), ("meta", .units 2)])
+    shouldBe (mm.lookup (⟨.get, ["health"], [], [], (), none⟩ : HttpRequest Unit)) (some .exempt)
+    shouldBe (mm.lookup (⟨.get, [], [], [], (), none⟩ : HttpRequest Unit)) (some (.units 2))
     shouldBe (mm.lookup (⟨.get, ["auth", "public-keys"], [], [], (), none⟩ : HttpRequest Unit))
-      (some (some 7))
-    shouldBe (mm.lookup (⟨.post, ["echo"], [], [], (), none⟩ : HttpRequest Unit)) (some (some 5))
+      (some (.units 7))
+    shouldBe (mm.lookup (⟨.post, ["echo"], [], [], (), none⟩ : HttpRequest Unit)) (some (.units 5))
     shouldBe InlineDualService.describe.length 2
     shouldBe InlinePubService.describe.length 2
     shouldBe InlineSessService.describe.length 1
@@ -578,7 +570,7 @@ private def policyMatcherSpec : Spec :=
     shouldBe (idm.lookup (⟨.get, ["me"], [], [], (), none⟩ : HttpRequest Unit)) (some 3)
 
 private def cohesiveDslSpec : Spec :=
-  it "supports deriving HttpError, PUnit-elided when, and cohesive services" do
+  it "supports deriving ErrorStatus, PUnit-elided when, and cohesive services" do
     shouldBe (ErrorStatus.toStatus CohesiveErr.notFound) .notFound
     shouldBe (ErrorStatus.toStatus CohesiveErr.invalidCredentials) .unauthorized
     shouldBe (ErrorStatus.toStatus CohesiveErr.versionConflict) .conflict
@@ -634,8 +626,19 @@ service BadMixedService where
     a : GET "a" => String
   b : GET "b" => String
 
-private structure ParamNamedP (P : Type) [HasSchema P] [LawfulHasSchema P] : Type 1 where
+private structure ParamNamedP (P : Type) [WireCodec P] [LawfulWireCodec P] : Type 1 where
   getP : Endpoint := "p" :> Get P
-  deriving ApiGroup
+  deriving RouteGroup
 
 end PolyFunServer.ApiTest.Syntax
+
+namespace PolyFunServer.ApiTest.DslOnly
+open PolyFunServer.Api
+open scoped PolyFunServer.Api.DSL
+
+private abbrev dslOnlyApi : ApiSpec :=
+  ("ping" :> Get PlainText) :<|> ("pong" :> Get PlainText)
+
+example : dslOnlyApi.endpoints.length = 2 := rfl
+
+end PolyFunServer.ApiTest.DslOnly

@@ -5,9 +5,9 @@ public import Std.Async.TCP
 public import Std.Async.Timer
 public import Std.Http.Protocol.H1
 public import Std.Http.Transport
-public import PolyFunServer.Api.Middleware
+public import PolyFunServer.Api.WireBridge
 public import PolyFunServer.Http.Config
-public import PolyFunServer.Http.Codec
+public import PolyFunServer.Http.StdBridge
 
 /-!
 # HTTP/1.1 Async transport client runtime
@@ -96,7 +96,7 @@ def computeDeadlineMs (requestTimeoutMs? : Option Nat) : IO (Option Nat) := do
 stopping the timer on completion. Uses a single `IO.Promise` guarded by an atomic `IO.Ref.swap`
 claim so at most one branch wins: once `op` claims ownership, the timer can neither invoke
 `onTimeout` nor return `.timedOut`. Returns `.error .timedOut` immediately for `some 0`. -/
-def withTimeout {α : Type} (timeoutMs? : Option Nat)
+def raceAsyncTimeout {α : Type} (timeoutMs? : Option Nat)
     (op : Async (Except TransportError α)) (onTimeout : IO Unit := pure ()) :
     Async (Except TransportError α) := do
   match timeoutMs? with
@@ -211,7 +211,7 @@ private def sendMachineOutput {t : Type} [Std.Http.Transport t] (config : Client
     catch err =>
       pure (.error (.ioError (toString err)))
   let closeConn : IO Unit := try (Std.Http.Transport.close conn : IO Unit) catch _ => pure ()
-  withTimeout sendTimeout? doSend closeConn
+  raceAsyncTimeout sendTimeout? doSend closeConn
 
 private def finalizeClientResponse (req : HttpRequest HttpBody) (effKeepAlive : Bool)
     (machine : H1.Machine .sending) (head? : Option Std.Http.Response.Head)
@@ -311,7 +311,7 @@ private def stripHostBrackets (s : String) : String :=
 IP parsing when possible and `Std.Async.DNS.getAddrInfo` for hostnames. -/
 def resolveTarget (config : ClientConfig) :
     Async (Except TransportError (Array Std.Net.SocketAddress)) := do
-  match config.hostName? with
+  match config.hostName with
   | none => return .ok #[config.socketAddress]
   | some raw =>
     let host := stripHostBrackets raw.trimAscii.toString
@@ -340,7 +340,7 @@ def connectSocket (addr : Std.Net.SocketAddress) (connectTimeoutMs? : Option Nat
       try sock.connect addr; sock.noDelay; pure (.ok ())
       catch err => pure (.error (.connectFailed (toString err)))
     let closeSock : IO Unit := try (sock.close : IO Unit) catch _ => pure ()
-    match ← withTimeout connectTimeoutMs? doConnect closeSock with
+    match ← raceAsyncTimeout connectTimeoutMs? doConnect closeSock with
     | .ok () => return .ok sock
     | .error err => closeSock; return .error err
 
@@ -349,7 +349,7 @@ def connectTarget (config : ClientConfig)
     (connectTimeoutMs? : Option Nat := config.connectTimeoutMs) :
     Async (Except TransportError Std.Async.TCP.Socket.Client) := do
   let deadlineMs? ← (computeDeadlineMs connectTimeoutMs? : IO (Option Nat))
-  let addrs ← match ← withTimeout connectTimeoutMs? (resolveTarget config) with
+  let addrs ← match ← raceAsyncTimeout connectTimeoutMs? (resolveTarget config) with
     | .ok list => pure list
     | .error err => return .error err
   let mut lastErr : TransportError := .connectFailed "no target addresses available"
@@ -398,7 +398,7 @@ def sendHttpRequest (config : ClientConfig) (req : HttpRequest HttpBody) :
 
 /-- Wire-level HTTP/1.1 TCP client as a `PFunctor.Handler` in `ExceptT TransportError IO`. -/
 @[expose, simps]
-def tcpHttpClient (config : ClientConfig) :
+def tcpWireHandler (config : ClientConfig) :
     Handler (ExceptT TransportError IO) (HttpWire HttpBody) where
   toFun req := ExceptT.mk (sendHttpRequest config req)
 

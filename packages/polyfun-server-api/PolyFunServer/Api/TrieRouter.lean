@@ -13,15 +13,15 @@ open PolyFunServer.Core
 structure CompiledRoute {S_in S_out : Type} (api : ApiSpec S_in S_out) : Type 1 where
   /-- Underlying mounted endpoint (carrying accumulated literal prefix and optic). -/
   mounted : MountedEndpoint S_in S_out
-  /-- Embedding matching `mounted` directly into `api.toTransitionSpec.Req s`. -/
-  matchAt : ∀ s : S_in, HttpRequest HttpBody → MatchResult (api.toTransitionSpec.Req s)
+  /-- Embedding matching `mounted` directly into `api.toOpenProtocol.Req s`. -/
+  matchAt : ∀ s : S_in, HttpRequest HttpBody → MatchResult (api.toOpenProtocol.Req s)
 namespace CompiledRoute
 /-- Static path pattern of a compiled route. -/
 def pathPattern {S_in S_out : Type} {api : ApiSpec S_in S_out} (r : CompiledRoute api) :
-    List PathSeg := RequestSpec.pathPattern r.mounted.parts
+    PathPattern := RequestParts.pathPattern r.mounted.parts
 /-- Post-compose a route's matcher with a request injection. -/
 def mapMatch {S_in S_out : Type} {a b : ApiSpec S_in S_out}
-    (f : ∀ s, a.toTransitionSpec.Req s → b.toTransitionSpec.Req s) (r : CompiledRoute a) :
+    (f : ∀ s, a.toOpenProtocol.Req s → b.toOpenProtocol.Req s) (r : CompiledRoute a) :
     CompiledRoute b := ⟨r.mounted, fun s req ↦ (r.matchAt s req).map (f s)⟩
 /-- Prepend literal prefix segments onto a compiled route. -/
 def prependPrefix {S_in S_out : Type} {inner : ApiSpec S_in S_out} (segs : List String)
@@ -33,7 +33,7 @@ def prependPrefix {S_in S_out : Type} {inner : ApiSpec S_in S_out} (segs : List 
 def focusRoute {S_in S_out P Q : Type} {inner : ApiSpec S_in S_out} {target : ApiSpec P Q}
     (preview : P → Option S_in) (update : P → S_out → Q)
     (embed : ∀ s s', preview s = some s' →
-      inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s)
+      inner.toOpenProtocol.Req s' → target.toOpenProtocol.Req s)
     (r : CompiledRoute inner) : CompiledRoute target :=
   ⟨r.mounted.mountFocus preview update, fun s req ↦
     match hp : preview s with
@@ -43,11 +43,11 @@ namespace ApiSpec
 /-- Flatten an `ApiSpec` into its list of compiled routes in declaration order. -/
 def compiledRoutes {S_in S_out : Type} : (api : ApiSpec S_in S_out) → List (CompiledRoute api)
   | .empty => []
-  | .ep e => [⟨⟨S_in, S_out, StateOptic.id, [], e⟩, fun _ req ↦ e.matchRequestAt req⟩]
+  | .ep e => [⟨⟨S_in, S_out, StateOptic.id, [], e⟩, fun _ req ↦ e.matchRequest req⟩]
   | .alt l r => l.compiledRoutes.map (CompiledRoute.mapMatch fun _ ↦ Sum.inl) ++
       r.compiledRoutes.map (CompiledRoute.mapMatch fun _ ↦ Sum.inr)
   | .prefixPath segs inner => inner.compiledRoutes.map (CompiledRoute.prependPrefix segs)
-  | .focusOptic p u _ inner | .focus p u inner =>
+  | .focus p u _ inner | .focusTransition p u inner =>
     inner.compiledRoutes.map (CompiledRoute.focusRoute p u fun _ _ hp r ↦ ⟨⟨_, hp⟩, r⟩)
 @[simp] theorem map_mounted_compiledRoutes {S_in S_out : Type} :
     ∀ (api : ApiSpec S_in S_out), api.compiledRoutes.map (·.mounted) = api.endpoints
@@ -58,7 +58,7 @@ def compiledRoutes {S_in S_out : Type} : (api : ApiSpec S_in S_out) → List (Co
   | .prefixPath _ inner => by
     simp only [compiledRoutes, endpoints, List.map_map]
     rw [← map_mounted_compiledRoutes inner]; simp [Function.comp_def, CompiledRoute.prependPrefix]
-  | .focusOptic _ _ _ inner | .focus _ _ inner => by
+  | .focus _ _ _ inner | .focusTransition _ _ inner => by
     simp only [compiledRoutes, endpoints, List.map_map]
     rw [← map_mounted_compiledRoutes inner]; simp [Function.comp_def, CompiledRoute.focusRoute]
 end ApiSpec
@@ -82,7 +82,7 @@ def lookupSorted (ft : FlatTrie) (segs : List String) : List Nat :=
   (ft.lookup segs).mergeSort (· ≤ ·)
 
 /-- Insert route index `idx` at static path pattern `pat`. -/
-def insert (idx : Nat) : List PathSeg → FlatTrie → FlatTrie
+def insert (idx : Nat) : PathPattern → FlatTrie → FlatTrie
   | [], .node ex ca cap lits => .node (idx :: ex) ca cap lits
   | [.captureAll _], .node ex ca cap lits => .node ex (idx :: ca) cap lits
   | .lit s :: r, .node ex ca cap lits =>
@@ -92,12 +92,12 @@ def insert (idx : Nat) : List PathSeg → FlatTrie → FlatTrie
   | .captureAll _ :: _ :: _, t => t
 
 /-- Build a `FlatTrie` from `pats`, numbering entries starting at `i`. -/
-def buildFrom : Nat → List (List PathSeg) → FlatTrie
+def buildFrom : Nat → List PathPattern → FlatTrie
   | _, [] => empty
   | i, p :: ps => (buildFrom (i + 1) ps).insert i p
 
 /-- Build a `FlatTrie` directly from a list of route static path patterns. -/
-def ofPatterns (pats : List (List PathSeg)) : FlatTrie := buildFrom 0 pats
+def ofPatterns (pats : List PathPattern) : FlatTrie := buildFrom 0 pats
 
 /-- Recursive hash-map well-formedness invariant on `FlatTrie`. -/
 inductive WF : FlatTrie → Prop where
@@ -116,7 +116,7 @@ theorem wf_empty : empty.WF :=
   .mk Std.HashMap.Raw.WF.emptyWithCapacity (by simp)
     (fun _ _ h ↦ by rw [Std.HashMap.Raw.getElem?_emptyWithCapacity] at h; cases h)
 
-theorem wf_insert (idx : Nat) : ∀ (pat : List PathSeg) {t : FlatTrie}, t.WF →
+theorem wf_insert (idx : Nat) : ∀ (pat : PathPattern) {t : FlatTrie}, t.WF →
     (t.insert idx pat).WF
   | [], _, .mk hl hc hls => .mk hl hc hls
   | [.captureAll _], _, .mk hl hc hls => .mk hl hc hls
@@ -142,7 +142,7 @@ private theorem optLookup_eq_getD (c? : Option FlatTrie) (rest : List String) :
   cases c? <;> simp [lookup_empty]
 
 theorem lookup_insert_perm (idx : Nat) :
-    ∀ (pat : List PathSeg) {t : FlatTrie}, t.WF → ∀ segs,
+    ∀ (pat : PathPattern) {t : FlatTrie}, t.WF → ∀ segs,
       ((t.insert idx pat).lookup segs).Perm
         ((if PathPattern.matchesPath pat segs then [idx] else []) ++ t.lookup segs)
   | [], .node _ _ _ _, _, segs => by
@@ -184,12 +184,12 @@ theorem lookup_insert_perm (idx : Nat) :
       exact h1.trans (by simp [List.append_assoc])
     · simpa [hm] using h1
 
-theorem wf_buildFrom : ∀ (ps : List (List PathSeg)) (i : Nat), (buildFrom i ps).WF
+theorem wf_buildFrom : ∀ (ps : List PathPattern) (i : Nat), (buildFrom i ps).WF
   | [], _ => wf_empty
   | p :: ps, i => wf_insert i p (wf_buildFrom ps (i + 1))
 
 theorem lookup_buildFrom_perm :
-    ∀ (ps : List (List PathSeg)) (i : Nat) (segs : List String),
+    ∀ (ps : List PathPattern) (i : Nat) (segs : List String),
       ((buildFrom i ps).lookup segs).Perm
         (((List.range ps.length).filter fun k ↦
           (ps[k]?.map (PathPattern.matchesPath · segs)).getD false).map (i + ·))
@@ -208,14 +208,14 @@ theorem lookup_buildFrom_perm :
       (List.Perm.append_left _ (lookup_buildFrom_perm ps (i + 1) segs))
 
 /-- `FlatTrie.ofPatterns` returns a permutation of matching declaration-ordered indices. -/
-theorem lookup_ofPatterns_perm (pats : List (List PathSeg)) (segs : List String) :
+theorem lookup_ofPatterns_perm (pats : List PathPattern) (segs : List String) :
     ((ofPatterns pats).lookup segs).Perm
       ((List.range pats.length).filter fun j ↦
         (pats[j]?.map (PathPattern.matchesPath · segs)).getD false) := by
   simpa [ofPatterns] using lookup_buildFrom_perm pats 0 segs
 
 /-- Membership characterization for `FlatTrie.ofPatterns`. -/
-theorem mem_lookup_ofPatterns (pats : List (List PathSeg)) (segs : List String) (x : Nat) :
+theorem mem_lookup_ofPatterns (pats : List PathPattern) (segs : List String) (x : Nat) :
     x ∈ (ofPatterns pats).lookup segs ↔
       ∃ (hx : x < pats.length), PathPattern.matchesPath pats[x] segs = true := by
   rw [(lookup_ofPatterns_perm pats segs).mem_iff]; simp only [List.mem_filter, List.mem_range]
@@ -241,7 +241,7 @@ def compile {S_in S_out : Type} (api : ApiSpec S_in S_out) : RouteTrie api :=
 /-- Match and decode `req` at state `s` using a compiled `RouteTrie`. -/
 def matchRequestAt {S_in S_out : Type} {api : ApiSpec S_in S_out}
     (rt : RouteTrie api) (s : S_in) (req : HttpRequest HttpBody) :
-    MatchResult (api.toTransitionSpec.Req s) :=
+    MatchResult (api.toOpenProtocol.Req s) :=
   MatchResult.foldOrElse
     (((rt.trie.lookupSorted req.path).filterMap (rt.routes[·]?)).map (·.matchAt s req))
 
@@ -266,7 +266,7 @@ private theorem foldOrElse_notFound {α : Type _} {β : Type} (xs : List α)
 
 private theorem focus_foldOrElse_eq {S_in S_out P Q : Type}
     {inner : ApiSpec S_in S_out} {target : ApiSpec P Q} {p : P → Option S_in} {u : P → S_out → Q}
-    {embed : ∀ s s', p s = some s' → inner.toTransitionSpec.Req s' → target.toTransitionSpec.Req s}
+    {embed : ∀ s s', p s = some s' → inner.toOpenProtocol.Req s' → target.toOpenProtocol.Req s}
     (ih : ∀ s' req, inner.matchRequestAt s' req =
       MatchResult.foldOrElse (inner.compiledRoutes.map (·.matchAt s' req)))
     (s : P) (req : HttpRequest HttpBody) :
@@ -294,7 +294,7 @@ theorem api_matchRequestAt_eq_foldOrElse {S_in S_out : Type} :
   | .empty, _, _ => rfl
   | .ep e, _, req => by
     simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.map_cons, List.map_nil,
-      MatchResult.foldOrElse]; cases e.matchRequestAt req <;> rfl
+      MatchResult.foldOrElse]; cases e.matchRequest req <;> rfl
   | .alt l r, s, req => by
     simp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes, List.map_append,
       MatchResult.foldOrElse_append, List.map_map, Function.comp_def, CompiledRoute.mapMatch]
@@ -307,15 +307,15 @@ theorem api_matchRequestAt_eq_foldOrElse {S_in S_out : Type} :
     | none =>
       exact (foldOrElse_notFound _ _ fun _ _ ↦ by simp [CompiledRoute.prependPrefix, hs]).symm
     | some tail =>
-      simpa only [ApiSpec.toTransitionSpec, CompiledRoute.prependPrefix, hs] using
+      simpa only [ApiSpec.toOpenProtocol, CompiledRoute.prependPrefix, hs] using
         api_matchRequestAt_eq_foldOrElse inner s { req with path := tail }
-  | .focusOptic p u gp inner, s, req => by
+  | .focus p u gp inner, s, req => by
     dsimp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes]; rw [List.map_map]
-    exact focus_foldOrElse_eq (target := .focusOptic p u gp inner) (u := u)
+    exact focus_foldOrElse_eq (target := .focus p u gp inner) (u := u)
       (embed := fun _ x h r ↦ ⟨⟨x, h⟩, r⟩) (api_matchRequestAt_eq_foldOrElse inner) s req
-  | .focus p u inner, s, req => by
+  | .focusTransition p u inner, s, req => by
     dsimp only [ApiSpec.matchRequestAt, ApiSpec.compiledRoutes]; rw [List.map_map]
-    exact focus_foldOrElse_eq (target := .focus p u inner) (u := u)
+    exact focus_foldOrElse_eq (target := .focusTransition p u inner) (u := u)
       (embed := fun _ x h r ↦ ⟨⟨x, h⟩, r⟩) (api_matchRequestAt_eq_foldOrElse inner) s req
 
 private theorem compiledRoute_notFound {S_in S_out : Type} :
@@ -324,8 +324,8 @@ private theorem compiledRoute_notFound {S_in S_out : Type} :
   | .empty, _, hc, _, _, _ => by cases hc
   | .ep e, _, hc, _, req, hnm => by
     simp only [ApiSpec.compiledRoutes, List.mem_singleton] at hc; subst hc
-    dsimp only [CompiledRoute.matchAt]; unfold Endpoint.matchRequestAt
-    have hf : PathPattern.matchesPath (RequestSpec.pathPattern e.parts) req.path = false := hnm
+    dsimp only [CompiledRoute.matchAt]; unfold Endpoint.matchRequest
+    have hf : PathPattern.matchesPath (RequestParts.pathPattern e.parts) req.path = false := hnm
     simp [hf]; rfl
   | .alt _ _, _, hc, s, req, hnm => by
     rcases (by simpa [ApiSpec.compiledRoutes] using hc) with ⟨c', hc', rfl⟩ | ⟨c', hc', rfl⟩ <;>
@@ -339,7 +339,7 @@ private theorem compiledRoute_notFound {S_in S_out : Type} :
         simpa [CompiledRoute.pathPattern, CompiledRoute.prependPrefix, MountedEndpoint.mountPrefix,
           MountedEndpoint.parts, List.append_assoc, pathPattern_map_lit_append,
           matchesPath_append_lit, hs] using hnm)
-  | .focusOptic _ _ _ _, _, hc, _, _, hnm | .focus _ _ _, _, hc, _, _, hnm => by
+  | .focus _ _ _ _, _, hc, _, _, hnm | .focusTransition _ _ _, _, hc, _, _, hnm => by
     obtain ⟨c', hc', rfl⟩ := List.mem_map.mp (by simpa [ApiSpec.compiledRoutes] using hc)
     simp only [CompiledRoute.focusRoute]; split
     · rfl
@@ -384,8 +384,8 @@ theorem matchRequestAt_compile_eq {S_in S_out : Type}
 
 /-- Round-trip matching theorem for a compiled `RouteTrie`. -/
 theorem matchRequestAt_compile_encodeRequestAt {S_in S_out : Type}
-    (api : ApiSpec S_in S_out) (hl : api.Lawful) (s : S_in) (hwf : api.WellFormedAt s = true)
-    (req : api.toTransitionSpec.Req s) :
+    (api : ApiSpec S_in S_out) (hl : api.Lawful) (s : S_in) (hwf : api.wellFormedAt s = true)
+    (req : api.toOpenProtocol.Req s) :
     (compile api).matchRequestAt s (api.encodeRequestAt s req) = .ok req := by
   rw [matchRequestAt_compile_eq]; exact ApiSpec.matchRequestAt_encodeRequestAt api hl s hwf req
 
@@ -404,16 +404,16 @@ theorem routeHintIgnoringGuards_compile_eq {S_in S_out : Type}
   dsimp only [routeHintIgnoringGuards, ApiSpec.routeHintIgnoringGuards]
   have hm : (((compile api).trie.lookupSorted req.path).filterMap ((compile api).routes[·]?)).map
       (·.mounted) = api.endpoints.filter
-        (fun m ↦ PathPattern.matchesPath (RequestSpec.pathPattern m.parts) req.path) := by
+        (fun m ↦ PathPattern.matchesPath (RequestParts.pathPattern m.parts) req.path) := by
     rw [candidates_eq_filter, ← ApiSpec.map_mounted_compiledRoutes api, List.filter_map]; rfl
   simp only [← hm, List.isEmpty_map, List.any_map, List.map_map, Function.comp_def]
 
 /-- Any `.ok` match from a compiled `RouteTrie` witnesses an active matching endpoint. -/
 theorem matchRequestAt_compile_ok_witness {S_in S_out : Type}
     (api : ApiSpec S_in S_out) (s : S_in) (req : HttpRequest HttpBody)
-    (v : api.toTransitionSpec.Req s) (hmatch : (compile api).matchRequestAt s req = .ok v) :
+    (v : api.toOpenProtocol.Req s) (hmatch : (compile api).matchRequestAt s req = .ok v) :
     ∃ ep ∈ api.endpoints, ep.isActive s = true ∧ ep.method = req.method ∧
-      PathPattern.matchesPath (RequestSpec.pathPattern ep.parts) req.path = true := by
+      PathPattern.matchesPath (RequestParts.pathPattern ep.parts) req.path = true := by
   rw [matchRequestAt_compile_eq] at hmatch
   obtain ⟨ep, hact, hmeth, hpat⟩ := ApiSpec.matchRequestAt_witness_active api s req v hmatch
   obtain ⟨hep, hia⟩ := List.mem_filter.mp hact

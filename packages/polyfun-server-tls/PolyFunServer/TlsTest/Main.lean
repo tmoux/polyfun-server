@@ -5,7 +5,7 @@ import PolyFunServer.Tls
 # Live loopback and zero-socket integration tests for `PolyFunServer.Tls`
 
 Generates an ephemeral self-signed X.509 certificate with SAN `DNS:localhost,IP:127.0.0.1` via
-`openssl req` and verifies trusted CA/SNI validation, typed `httpsClient` calls, IPv6 host
+`openssl req` and verifies trusted CA/SNI validation, typed `httpsWireHandler` calls, IPv6 host
 bracketing, `413` limits, zero-socket `Std.Http.Internal.Mock` TLS handshakes, `TlsPool`
 keep-alive and concurrent large transfers, and streaming SSE responses over TLS.
 -/
@@ -19,7 +19,7 @@ open scoped PolyFunServer.Api.Notation
 structure EchoMsg where
   /-- Message text. -/
   msg : String
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, WireCodec, LawfulWireCodec
 
 private abbrev echoApi : ApiSpec PUnit PUnit :=
   .ep ("echo" :> Body EchoMsg :> Post EchoMsg)
@@ -46,8 +46,8 @@ private def genTempCert (certPath keyPath : String) : IO Unit := do
     throw (IO.userError s!"openssl req failed: {res.stderr}")
 
 private def runMockTlsTest (certPath keyPath : String) : IO Unit := do
-  let sctx ← tlsServerCtxNew certPath keyPath
-  let cctx ← tlsClientCtxNew (some certPath) false
+  let sctx ← TlsServerCtx.new certPath keyPath
+  let cctx ← TlsClientCtx.new (some certPath) false
   let (mockCli, mockSrv) ← Std.Http.Internal.Mock.new
   let chCli ← TlsChannel.connect cctx mockCli "localhost"
   let chSrv ← TlsChannel.accept sctx mockSrv
@@ -58,7 +58,8 @@ private def runMockTlsTest (certPath keyPath : String) : IO Unit := do
       let ctx ← Std.CancellationContext.new
       (Std.Http.Server.serveConnection chSrv stdH {}) ctx
   let cliCfg : TlsClientConfig :=
-    { host := "127.0.0.1", port := 443, serverName := "localhost", caCertPath := some certPath }
+    { host := "127.0.0.1", port := 443, serverName := "localhost"
+      caCertPemPath := some certPath }
   try
     let resp? ← Std.Async.Async.block do
       chCli.handshake (some 5000)
@@ -75,7 +76,8 @@ private def runMockTlsTest (certPath keyPath : String) : IO Unit := do
 
 private def verifyBasicTlsClient (baseClient : TlsClientConfig)
     (remoteSeen : IO.Ref (Option String)) : IO Unit := do
-  let typedCli := echoApi.toClient ((httpClient echoApi).apply (httpsClient baseClient))
+  let typedCli := echoApi.toClient
+    ((clientCodecMiddleware echoApi).wrap (httpsWireHandler baseClient))
   match ← ExceptT.run (typedCli ⟨"secret"⟩) with
   | .ok (.ok reply) => checkEq "HTTPS typed echo" reply.msg "echo:secret"
   | other => throw (IO.userError s!"HTTPS typed echo failed: {repr other}")
@@ -85,11 +87,11 @@ private def verifyBasicTlsClient (baseClient : TlsClientConfig)
       ⟨.get, ["echo"], [], [], .empty, none⟩ with
   | .error (.connectFailed _) => pure ()
   | other => throw (IO.userError s!"expected hostname failure, got {repr other}")
-  match ← sendHttpsRequest { baseClient with caCertPath := none }
+  match ← sendHttpsRequest { baseClient with caCertPemPath := none }
       ⟨.get, ["echo"], [], [], .empty, none⟩ with
   | .error (.connectFailed _) => pure ()
   | other => throw (IO.userError s!"expected CA verification failure, got {repr other}")
-  let ipSanCfg := { baseClient with serverName := "127.0.0.1", ioTimeoutMs := 0 }
+  let ipSanCfg := { baseClient with serverName := "127.0.0.1", ioTimeoutMs := none }
   match ← sendHttpsRequest ipSanCfg
       ⟨.post, ["echo"], [], [], .json (Lean.Json.mkObj [("msg", "ip")]), none⟩ with
   | .ok r => checkEq "HTTPS IP-literal SAN status" r.status.toCode 200
@@ -109,8 +111,8 @@ private def verifyBasicTlsClient (baseClient : TlsClientConfig)
 private def runBasicLoopbackTest (certPath keyPath : String) : IO Unit := do
   let remoteSeen ← IO.mkRef (none : Option String)
   let apiHandler : Handler IO (HttpWire HttpBody) :=
-    (httpServer echoApi).apply
-      (ApiSpec.ServerT.toPFunctorHandler (api := echoApi) fun body ↦ pure ⟨s!"echo:{body.msg}"⟩)
+    (routerMiddleware echoApi).wrap
+      (ApiSpec.Server.toPFunctorHandler (api := echoApi) fun body ↦ pure ⟨s!"echo:{body.msg}"⟩)
   let serverHandler : Handler IO (HttpWire HttpBody) :=
     ⟨fun req ↦ do remoteSeen.set req.remoteAddr; apiHandler req⟩
   let srvCfg : TlsServerConfig :=
@@ -119,7 +121,7 @@ private def runBasicLoopbackTest (certPath keyPath : String) : IO Unit := do
   withTlsServer srvCfg serverHandler fun srv ↦ do
     let baseClient : TlsClientConfig :=
       { host := "127.0.0.1", port := srv.localPort, serverName := "localhost"
-        caCertPath := some certPath }
+        caCertPemPath := some certPath }
     verifyBasicTlsClient baseClient remoteSeen
 
 private def runPoolAndConcurrencyTest (certPath keyPath : String) : IO Unit := do
@@ -130,7 +132,7 @@ private def runPoolAndConcurrencyTest (certPath keyPath : String) : IO Unit := d
   withTlsServer srvCfg bigEcho fun srv ↦ do
     let baseClient : TlsClientConfig :=
       { host := "127.0.0.1", port := srv.localPort, serverName := "localhost"
-        caCertPath := some certPath }
+        caCertPemPath := some certPath }
     TlsPool.withPool baseClient (poolCfg := { client := baseClient.toClientConfig, maxIdle := 4 })
       fun pool ↦ do
         for i in [0:4] do
@@ -162,7 +164,7 @@ private def runStreamingTlsTest (certPath keyPath : String) : IO Unit := do
   withTlsStreamingServer srvCfg streamH fun srv ↦ do
     let cliCfg : TlsClientConfig :=
       { host := "127.0.0.1", port := srv.localPort, serverName := "localhost"
-        caCertPath := some certPath }
+        caCertPemPath := some certPath }
     match ← sendHttpsRequest cliCfg ⟨.get, ["events"], [], [], .empty, none⟩ with
     | .ok r =>
       checkEq "TLS SSE status" r.status.toCode 200
@@ -173,8 +175,8 @@ private def runStreamingTlsTest (certPath keyPath : String) : IO Unit := do
     | .error e => throw (IO.userError s!"TLS SSE error: {e}")
 
 private def runEofTruncationTest (certPath keyPath : String) : IO Unit := do
-  let sctx ← tlsServerCtxNew certPath keyPath
-  let cctx ← tlsClientCtxNew (some certPath) false
+  let sctx ← TlsServerCtx.new certPath keyPath
+  let cctx ← TlsClientCtx.new (some certPath) false
   let runPair (sendCloseNotify : Bool) : IO (Except IO.Error (Option ByteArray)) := do
     let (mockCli, mockSrv) ← Std.Http.Internal.Mock.new
     let chCli ← TlsChannel.connect cctx mockCli "localhost"

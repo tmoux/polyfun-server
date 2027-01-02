@@ -6,10 +6,10 @@ import PolyFunServer.Api
 
 Exercises prefix-trie compilation across a 16-route API, an overlapping literal / capture /
 catch-all / root / duplicate-literal / non-terminal catch-all API, a stateful `ApiSpec`,
-reversed-order `400` vs `405` precedence, `Allow` header deduplication, trie-backed `httpServer` /
-`httpServerExcept`, `ApiGroup.toHttpServer` / `ApiGroup.toHttpServerExcept`, and theorem
-instantiations for `.ok`, `400`, `404`, `405`, lookup membership, charge bounds, and end-to-end
-client-server round-trips.
+reversed-order `400` vs `405` precedence, `Allow` header deduplication, trie-backed
+`routerMiddleware` / `fallibleRouterMiddleware`, `RouteGroup.toWireHandler` /
+`RouteGroup.toFallibleWireHandler`, and theorem instantiations for `.ok`, `400`, `404`, `405`,
+lookup membership, charge bounds, and end-to-end client-server round-trips.
 -/
 
 namespace PolyFunServer.ApiTest.TrieRouter
@@ -37,7 +37,7 @@ abbrev richApi : ApiSpec PUnit PUnit :=
   :<|> ("api" :> "v2" :> "users" :> Get String)
   :<|> ("api" :> "v2" :> "status" :> Get String)
 
-private theorem richApi_wf : richApi.WellFormedAt PUnit.unit = true := by
+private theorem richApi_wf : richApi.wellFormedAt PUnit.unit = true := by
   decide
 
 private theorem richApi_lawful : richApi.Lawful := by
@@ -112,59 +112,63 @@ example (req : richApi.toPFunctor.A) :
     richTrie.matchRequestAt PUnit.unit (richApi.encodeRequestAt PUnit.unit req) = .ok req :=
   RouteTrie.matchRequestAt_compile_encodeRequestAt richApi richApi_lawful PUnit.unit richApi_wf req
 
-example : (httpServer richApi).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
-  httpServer_withinCharge richApi
+example : (routerMiddleware richApi).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
+  routerMiddleware_withinCharge richApi
 
-example : (httpServerExcept richApi).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
-  httpServerExcept_withinCharge richApi
+example : (fallibleRouterMiddleware richApi).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
+  fallibleRouterMiddleware_withinCharge richApi
 
 example (srv : Handler Id richApi.toPFunctor) (req : richApi.toPFunctor.A) :
-    ((httpClient richApi).andThen (httpServer richApi)).apply srv req = Except.ok <$> srv req :=
-  httpClient_apply_httpServer richApi richApi_lawful richApi_wf srv req
+    ((clientCodecMiddleware richApi).andThen (routerMiddleware richApi)).wrap srv req =
+      Except.ok <$> srv req :=
+  clientCodecMiddleware_wrap_routerMiddleware richApi richApi_lawful richApi_wf srv req
 
 example (srv : Handler Id (richApi.toPFunctor.withExcept HttpError)) (req : richApi.toPFunctor.A)
     (val : richApi.toPFunctor.B req) (hok : srv req = pure (.ok val)) :
-    ((httpClient richApi).andThen (httpServerExcept richApi)).apply srv req = pure (.ok val) :=
-  httpClient_apply_httpServerExcept_ok richApi richApi_lawful richApi_wf srv req val hok
+    ((clientCodecMiddleware richApi).andThen (fallibleRouterMiddleware richApi)).wrap srv req =
+      pure (.ok val) :=
+  clientCodecMiddleware_wrap_fallibleRouterMiddleware_ok
+    richApi richApi_lawful richApi_wf srv req val hok
 
 private abbrev miniApi : ApiSpec PUnit PUnit :=
   ("ping" :> Get String) :<|> ("fail" :> Get String)
 
 private theorem miniApi_lawful : miniApi.Lawful := by api_lawful
-private theorem miniApi_wf : miniApi.WellFormedAt PUnit.unit = true := by decide
+private theorem miniApi_wf : miniApi.wellFormedAt PUnit.unit = true := by decide
 
 example (srv : Handler Id miniApi.toPFunctor) (req : miniApi.toPFunctor.A) :
-    ((httpClient miniApi).andThen (httpServer miniApi)).apply srv req = Except.ok <$> srv req :=
-  httpClient_apply_httpServer miniApi miniApi_lawful miniApi_wf srv req
+    ((clientCodecMiddleware miniApi).andThen (routerMiddleware miniApi)).wrap srv req =
+      Except.ok <$> srv req :=
+  clientCodecMiddleware_wrap_routerMiddleware miniApi miniApi_lawful miniApi_wf srv req
 
 private def miniSrv : Handler Id (HttpWire HttpBody) :=
-  (httpServer miniApi).apply ⟨fun | .inl _ => "pong" | .inr _ => "should-not-fail"⟩
+  (routerMiddleware miniApi).wrap ⟨fun | .inl _ => "pong" | .inr _ => "should-not-fail"⟩
 
 private def miniExceptSrv : Handler Id (HttpWire HttpBody) :=
-  (httpServerExcept miniApi).apply ⟨fun
+  (fallibleRouterMiddleware miniApi).wrap ⟨fun
     | .inl _ => .ok "ok-pong"
     | .inr _ => .error (HttpError.forbidden "denied")⟩
 
 private structure TrieGroup where
   ping : Endpoint := "ping" :> Get String
   echo : Endpoint := "echo" :> Body String :> Post String
-  deriving ApiGroup
+  deriving RouteGroup
 
 private abbrev trieGroup : TrieGroup := {}
 
-private def trieGroupHandlers : ApiGroup.Server Id trieGroup :=
+private def trieGroupHandlers : RouteGroup.Server Id trieGroup :=
   { ping := "pong"
     echo := fun s ↦ s }
 
-private def trieGroupExceptHandlers : ApiGroup.ServerExcept Id trieGroup :=
+private def trieGroupExceptHandlers : RouteGroup.FallibleServer Id trieGroup :=
   { ping := pure "pong"
     echo := fun _ ↦ throw (HttpError.badRequest "nope") }
 
 private def trieGroupSrv : Handler Id (HttpWire HttpBody) :=
-  ApiGroup.toHttpServer trieGroupHandlers
+  RouteGroup.toWireHandler trieGroupHandlers
 
 private def trieGroupExceptSrv : Handler Id (HttpWire HttpBody) :=
-  ApiGroup.toHttpServerExcept trieGroupExceptHandlers
+  RouteGroup.toFallibleWireHandler trieGroupExceptHandlers
 
 private def richReqs : List (HttpRequest HttpBody) :=
   [ ⟨.get, ["health"], [], [], .empty, none⟩
@@ -217,7 +221,7 @@ private def richAndOverlapSpec : Spec :=
         , ⟨.patch, ["a", "a"], [], [], .empty, none⟩ ]
       for req in overlapReqs do
         expect (checkParity overlapApi overlapTrie PUnit.unit req)
-      expect (match nonTerminalEp.matchRequestAt ⟨.get, ["x", "tail"], [], [], .empty, none⟩ with
+      expect (match nonTerminalEp.matchRequest ⟨.get, ["x", "tail"], [], [], .empty, none⟩ with
         | .notFound => true | _ => false)
       expect (match (RouteTrie.compile (.ep nonTerminalEp)).matchRequestAt PUnit.unit
           ⟨.get, ["x", "tail"], [], [], .empty, none⟩ with
@@ -238,7 +242,7 @@ private def statefulAndServerSpec : Spec :=
         , (.open, ⟨.delete, ["door", "peek"], [], [], .empty, none⟩) ]
       for (st, req) in cases do
         expect (checkParity doorApi doorTrie st req)
-    it "dispatches httpServer, httpServerExcept, and ApiGroup servers" do
+    it "dispatches routerMiddleware, fallibleRouterMiddleware, and RouteGroup servers" do
       let rPing := miniSrv ⟨.get, ["ping"], [], [], .empty, none⟩
       expect (rPing.status.toCode == 200 && rPing.body == .json (.str "pong"))
       shouldBe (miniSrv ⟨.get, ["missing"], [], [], .empty, none⟩).status.toCode 404

@@ -25,10 +25,10 @@ axioms about JSON text parsing.
 * `HttpRequest`, `HttpResponse`: pure HTTP messages reusing `Std.Http.Method` and
   `Std.Http.Status`, parameterized over their body representation with `mapBody`.
 * `HttpWire`: the polynomial functor `HttpRequest Body → HttpResponse Body`.
-* `validHttpToken`, `validHeaderName`: RFC 9110 `tchar` token validators.
+* `isValidHttpToken`, `isValidHeaderName`: RFC 9110 `tchar` token validators.
 * `normalizeHeaderName`, `lookupHeader`, `lookupHeaderAll`, `extractHeader`, `lookupQuery`,
   `lookupQueryAll`, `hasQueryFlag`, `mediaTypeEssence`: header, query, and media-type helpers.
-* `parseIpAddr`, `hasValidPortDigits`, `stripAddressPort`: canonical IP/port parsing via
+* `parseIpAddr`, `hasValidPortDigits`, `parseCanonicalHostIp?`: canonical IP/port parsing via
   `Std.Net.IPAddr`.
 -/
 
@@ -102,12 +102,12 @@ abbrev HttpWire (Body : Type := HttpBody) : PFunctor.{0, 0} where
   B _ := HttpResponse Body
 
 /-- Validate a non-empty RFC 9110 HTTP token (`tchar+`). -/
-def validHttpToken (s : String) : Bool :=
+def isValidHttpToken (s : String) : Bool :=
   !s.isEmpty && s.toList.all Std.Http.Internal.Char.tchar
 
 /-- Validate an HTTP header field name (`tchar+`). -/
-abbrev validHeaderName (name : String) : Bool :=
-  validHttpToken name
+abbrev isValidHeaderName (name : String) : Bool :=
+  isValidHttpToken name
 
 /-- Exposed 2xx success predicate on `Std.Http.Status` (kernel-reducible, matching
 `Std.Http.Status.isSuccess`). -/
@@ -221,7 +221,7 @@ def trimAsciiWs (s : String) : String :=
 
 /-- Extract the lowercase media type essence before any `;` parameters (kernel-reducible). -/
 def mediaTypeEssence (contentType : String) : String :=
-  let head := (PolyFunServer.Schema.splitOnChar ';' contentType.toList).headD []
+  let head := (PolyFunServer.Schema.splitCharsOn ';' contentType.toList).headD []
   asciiToLower (trimAsciiWs (String.ofList head))
 
 /-- Return all values for headers whose normalized name matches `normalizeHeaderName name`,
@@ -327,7 +327,7 @@ def hasValidPortDigits (port : String) : Bool :=
 /-- Strip an optional valid numeric `:port` suffix (`≤ 65535`) from an IPv4 or bracketed IPv6
 address and canonicalize the resulting host via `Std.Net.IPAddr`. Returns `none` on empty or
 malformed IPs (including IPv4 addresses wrapped in brackets). -/
-def stripAddressPort (addr : String) : Option String :=
+def parseCanonicalHostIp? (addr : String) : Option String :=
   let s := addr.trimAscii.toString
   if s.isEmpty then none
   else if s.startsWith "[" then

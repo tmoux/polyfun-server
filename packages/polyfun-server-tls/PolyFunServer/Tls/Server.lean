@@ -47,11 +47,11 @@ structure TlsServer where
   /-- Bound local TCP port. -/
   localPort : UInt16
   /-- Cancellation context shared by the accept loop and active connection tasks. -/
-  context : Std.CancellationContext
+  private context : Std.CancellationContext
   /-- Number of active tasks (accept loop plus in-flight TLS connections). -/
-  activeConnections : Std.Mutex Nat
+  private activeConnections : Std.Mutex Nat
   /-- Optional connection concurrency semaphore derived from `Std.Http.Config.maxConnections`. -/
-  connectionLimit : Option Std.Semaphore
+  private connectionLimit : Option Std.Semaphore
   /-- Signalled once shutdown is requested and all active tasks have exited. -/
   private shutdownDone : Std.CancellationToken
 
@@ -63,6 +63,11 @@ def TlsServer.shutdown (srv : TlsServer) : IO Unit :=
 def TlsServer.shutdownAndWait (srv : TlsServer) : IO Unit :=
   Async.block do
     srv.context.cancel .shutdown
+    await (← srv.shutdownDone.wait)
+
+/-- Wait until `srv` finishes shutting down. -/
+def TlsServer.waitShutdown (srv : TlsServer) : IO Unit :=
+  Async.block do
     await (← srv.shutdownDone.wait)
 
 /-- Release an optional connection permit if acquired. -/
@@ -97,7 +102,7 @@ private def serveAcceptedTls {σ : Type} [Std.Http.Server.Handler σ]
     try client.close catch _ => pure ()
     return ()
   let ok ← try
-      ch.handshake (some cfg.handshakeTimeoutMs) (some (← ContextAsync.doneSelector))
+      ch.handshake cfg.handshakeTimeoutMs (some (← ContextAsync.doneSelector))
       pure true
     catch err =>
       if !(← ContextAsync.isCancelled) then try cfg.onHandlerError err catch _ => pure ()
@@ -136,9 +141,9 @@ private def runAcceptLoop {σ : Type} [Std.Http.Server.Handler σ]
       try listener.close catch _ => pure ())
 
 /-- Start an OpenSSL-backed HTTPS/1.1 server for any `Std.Http.Server.Handler`. -/
-def startTlsStdServer {σ : Type} [Std.Http.Server.Handler σ]
+def startStdTlsServer {σ : Type} [Std.Http.Server.Handler σ]
     (cfg : TlsServerConfig) (handler : σ) : IO TlsServer := do
-  let sctx ← tlsServerCtxNew cfg.certPemPath cfg.keyPemPath
+  let sctx ← TlsServerCtx.new cfg.certPemPath cfg.keyPemPath
   let effCfg := cfg.effectiveHttpConfig
   let bindAddr ← Async.block (resolveBindAddr cfg.host cfg.port)
   let listener ← Socket.Server.mk
@@ -166,12 +171,18 @@ def startTlsStdServer {σ : Type} [Std.Http.Server.Handler σ]
 /-- Start an OpenSSL-backed HTTPS/1.1 server for a `PFunctor.Handler IO (HttpWire HttpBody)`. -/
 def startTlsServer (cfg : TlsServerConfig) (handler : Handler IO (HttpWire HttpBody)) :
     IO TlsServer :=
-  startTlsStdServer cfg (toStdHandler handler cfg.maxBodyBytes cfg.onHandlerError)
+  startStdTlsServer cfg (toStdHandler handler cfg.maxBodyBytes cfg.onHandlerError)
+
+/-- Start an OpenSSL-backed HTTPS/1.1 server and block until it shuts down. -/
+def serveTlsBlocking (cfg : TlsServerConfig) (handler : Handler IO (HttpWire HttpBody)) :
+    IO Unit := do
+  let srv ← startTlsServer cfg handler
+  srv.waitShutdown
 
 /-- Start an OpenSSL-backed streaming HTTPS/1.1 server (supports chunked bodies and SSE). -/
 def startTlsStreamingServer (cfg : TlsServerConfig)
     (handler : StreamingRequest → Async StreamingResponse) : IO TlsServer :=
-  startTlsStdServer cfg (toStdStreamingHandler handler cfg.onHandlerError)
+  startStdTlsServer cfg (toStdStreamingHandler handler cfg.onHandlerError)
 
 /-- Bracket `action` with a running `TlsServer`, propagating action exceptions after shutdown. -/
 private def bracketTlsServer {α : Type} (start : IO TlsServer) (action : TlsServer → IO α) :

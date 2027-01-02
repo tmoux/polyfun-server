@@ -23,12 +23,13 @@ private def containsSubstr (haystack needle : String) : Bool :=
 
 /-- Sample record schema with field docstrings and nullable nested option. -/
 private def sampleRecordSchema : Schema :=
-  .named "Item" (some "A stored item") <|
-    .record <|
+  .named "Item"
+    (.record <|
       .cons "id" (some "Unique identifier") (.scalar .nat) <|
       .cons "note" none (.option (.option (.scalar .string))) <|
       .cons "tags" none (.array (.scalar .string)) <|
-      .nil
+      .nil)
+    (some "A stored item")
 
 /-- Sample tagged-union schema. -/
 private def sampleUnionSchema : Schema :=
@@ -60,7 +61,7 @@ private abbrev demoApi : ApiSpec Phase :=
     "raw" :> RawBody "application/octet-stream" :> Post PlainText
       |>.consume (fun u _ ↦ .authed u))
 
-private abbrev demoSvc : VerifiedService Phase :=
+private abbrev demoSvc : VerifiedServiceSpec Phase :=
   { init := .anon
     publicApi := .ep ("health" :> Get PlainText)
     sessionApi :=
@@ -79,7 +80,7 @@ private def internalUnionSchema : Schema :=
 private def namedInternalUnion : Schema :=
   .tagged <|
     .cons "user" (some "Outer desc")
-      (.named "User" (some "Inner desc") (.record (.cons "id" none (.scalar .nat) .nil)))
+      (.named "User" (.record (.cons "id" none (.scalar .nat) .nil)) (some "Inner desc"))
       .nil
 
 private def shouldBeJson (actual expected : Json) : AssertM Unit :=
@@ -105,7 +106,7 @@ private def scalarAndOptionSpec : Spec :=
         containsSubstr nestedOpt "\"additionalProperties\":false")
       let optUnit := (Schema.toJsonSchema (.option (.scalar .unit))).compress
       expect (containsSubstr optUnit "\"anyOf\"" && containsSubstr optUnit "\"some\"")
-      let optNamedUnit := (Schema.toJsonSchema (.option (.named "U" none (.scalar .unit)))).compress
+      let optNamedUnit := (Schema.toJsonSchema (.option (.named "U" (.scalar .unit)))).compress
       expect (containsSubstr optNamedUnit "\"anyOf\"" && containsSubstr optNamedUnit "\"some\"")
       let optStr := (Schema.toJsonSchema (.option (.scalar .string))).compress
       expect (containsSubstr optStr "\"anyOf\"" && !containsSubstr optStr "\"some\"")
@@ -118,14 +119,15 @@ private def scalarAndOptionSpec : Spec :=
 private def recordAndUnionSpec : Spec :=
   describe "Named, record, union, and response schemas" do
     it "overrides nested metadata and field docstrings" do
-      let nested := Schema.named "Outer" (some "Outer doc")
-        (.named "Inner" (some "Inner doc") (.scalar .string))
+      let nested := Schema.named "Outer"
+        (.named "Inner" (.scalar .string) (some "Inner doc"))
+        (some "Outer doc")
       let js := Schema.toJsonSchema nested
       expect (js.getObjValAs? String "title" == .ok "Outer" &&
         js.getObjValAs? String "description" == .ok "Outer doc")
       let recSchema := Schema.record <|
         .cons "field" (some "Field doc")
-          (.named "FieldType" (some "Type doc") (.scalar .int)) .nil
+          (.named "FieldType" (.scalar .int) (some "Type doc")) .nil
       let fieldDescOk := match (Schema.toJsonSchema recSchema).getObjVal? "properties" with
         | .ok props =>
           match props.getObjVal? "field" with
@@ -147,17 +149,17 @@ private def recordAndUnionSpec : Spec :=
         containsSubstr unionTxt "\"const\":\"err\"" &&
         containsSubstr unionTxt "\"description\":\"Success\"")
     it "exports all ResponseSchema constructors" do
-      expect ((ResponseSchema.toJsonSchema .empty).getObjValAs? String "kind" == .ok "empty")
-      expect ((ResponseSchema.toJsonSchema (.json (.scalar .string))).getObjValAs?
+      expect ((ResponseSchema.toJson .empty).getObjValAs? String "kind" == .ok "empty")
+      expect ((ResponseSchema.toJson (.json (.scalar .string))).getObjValAs?
         String "contentType" == .ok "application/json")
-      expect ((ResponseSchema.toJsonSchema .plainText).getObjValAs? String "contentType" ==
+      expect ((ResponseSchema.toJson .plainText).getObjValAs? String "contentType" ==
         .ok "text/plain; charset=utf-8")
-      expect ((ResponseSchema.toJsonSchema (.withHeader "x-id" .nat .empty)).getObjValAs?
+      expect ((ResponseSchema.toJson (.withHeader "x-id" .nat .empty)).getObjValAs?
         String "header" == .ok "x-id")
-      expect (containsSubstr (ResponseSchema.toJsonSchema (.negotiated (.scalar .bool))).compress
+      expect (containsSubstr (ResponseSchema.toJson (.negotiated (.scalar .bool))).compress
         "\"variants\"")
       expect (containsSubstr
-        (ResponseSchema.toJsonSchema (.fallible (.scalar .string) (.json (.scalar .nat)))).compress
+        (ResponseSchema.toJson (.fallible (.scalar .string) (.json (.scalar .nat)))).compress
         "\"error\"")
 
 private def manifestAndTableSpec : Spec :=
@@ -197,7 +199,7 @@ private def manifestAndTableSpec : Spec :=
         containsSubstr cookieDoc "\"name\":\"sid\"" &&
         containsSubstr cookieDoc "\"cookieAuth\":[]")
       let nesSch := (inferInstance : HasResponseSchema .ok NonEmptyString).responseSchema
-      expect (containsSubstr (nesSch.toJsonSchema.compress) "\"minLength\":1")
+      expect (containsSubstr (nesSch.toJson.compress) "\"minLength\":1")
       let active := demoApi.activeRoutesFrom [("anon", .anon), ("authed", .authed 1)]
       shouldBe (active.map fun (s, d) ↦ (s, d.path))
         [("anon", "/login"), ("authed", "/items/:id"), ("authed", "/files/*rest"),
@@ -231,8 +233,8 @@ private def dynamicAndPointerSpec : Spec :=
       let dictTxt := (Schema.toJsonSchema (.dict (.scalar .nat))).compress
       expect (containsSubstr dictTxt "\"type\":\"object\"" &&
         containsSubstr dictTxt "\"additionalProperties\"" && containsSubstr dictTxt "\"minimum\":0")
-      let folderRec : RecSchema :=
-        .recDef "Folder"
+      let folderRec : RecursiveSchema :=
+        .defs "Folder"
           [ ( "Folder"
             , .record
                 [ ("name", .scalar .string), ("meta", .dict (.scalar .string))
@@ -242,26 +244,26 @@ private def dynamicAndPointerSpec : Spec :=
         containsSubstr recTxt "\"$id\":\"urn:polyfun:rec:Folder\"" &&
         containsSubstr recTxt "\"$defs\"" && containsSubstr recTxt "\"additionalProperties\"" &&
         containsSubstr recTxt "\"children\"")
-    it "exports JsonVal and RecSchema primitives with RFC 6901 escaping" do
-      shouldBeJson (Schema.toJsonSchema (HasSchema.schema (α := JsonVal))) (Json.bool true)
-      shouldBeJson (RecSchema.toJsonSchema .any) (Json.bool true)
-      shouldBeJson (RecSchema.toJsonSchema (.tagged [])) (Json.bool false)
-      shouldBeJson (RecSchema.toJsonSchema (.scalar .bool))
+    it "exports WireVal and RecursiveSchema primitives with RFC 6901 escaping" do
+      shouldBeJson (Schema.toJsonSchema (WireCodec.schema (α := WireVal))) (Json.bool true)
+      shouldBeJson (RecursiveSchema.toJsonSchema .any) (Json.bool true)
+      shouldBeJson (RecursiveSchema.toJsonSchema (.tagged [])) (Json.bool false)
+      shouldBeJson (RecursiveSchema.toJsonSchema (.scalar .bool))
         (Json.mkObj [("type", Json.str "boolean")])
-      expect (containsSubstr (RecSchema.toJsonSchema (.option (.scalar .string))).compress
+      expect (containsSubstr (RecursiveSchema.toJsonSchema (.option (.scalar .string))).compress
         "\"anyOf\"")
-      let tagTxt :=
-        (RecSchema.toJsonSchema (.tagged [("a", .scalar .nat), ("b", .scalar .bool)])).compress
+      let tagSchema : RecursiveSchema := .tagged [("a", .scalar .nat), ("b", .scalar .bool)]
+      let tagTxt := (RecursiveSchema.toJsonSchema tagSchema).compress
       expect (containsSubstr tagTxt "\"oneOf\"" && containsSubstr tagTxt "\"const\":\"a\"" &&
         containsSubstr tagTxt "\"const\":\"b\"")
-      let escTxt := (RecSchema.toJsonSchema (.recDef "a/b~c %#" [("a/b~c %#", .any)])).compress
+      let escTxt := (RecursiveSchema.toJsonSchema (.defs "a/b~c %#" [("a/b~c %#", .any)])).compress
       expect (containsSubstr escTxt "\"$ref\":\"#/$defs/a~1b~0c%20%25%23\"" &&
         containsSubstr escTxt "\"$id\":\"urn:polyfun:rec:a~1b~0c%20%25%23\"")
 
 private def encodingOptionsSpec : Spec :=
-  describe "JsonEncodingOptions tag and option styles" do
+  describe "JsonOptions tag and option styles" do
     it "exports external, internal, adjacent, and wrapped styles" do
-      expect (internalUnionSchema.WFFor { tagStyle := .internal "kind" })
+      expect (internalUnionSchema.isWFFor { tagStyle := .internal "kind" })
       let extTxt := (Schema.toJsonSchema sampleUnionSchema { tagStyle := .external }).compress
       expect (containsSubstr extTxt "\"oneOf\"" &&
         containsSubstr extTxt "\"properties\":{\"ok\":" &&
@@ -269,7 +271,7 @@ private def encodingOptionsSpec : Spec :=
         containsSubstr extTxt "\"properties\":{\"err\":" &&
         containsSubstr extTxt "\"required\":[\"err\"]" &&
         containsSubstr extTxt "\"description\":\"Success\"")
-      let intOpts : JsonEncodingOptions := { tagStyle := .internal "kind" }
+      let intOpts : JsonOptions := { tagStyle := .internal "kind" }
       let intTxt := (Schema.toJsonSchema internalUnionSchema intOpts).compress
       expect (containsSubstr intTxt "\"kind\":{\"const\":\"ping\"}" &&
         containsSubstr intTxt "\"required\":[\"kind\"]" &&
@@ -292,15 +294,15 @@ private def encodingOptionsSpec : Spec :=
       expect (containsSubstr wrapTxt "\"anyOf\"" && containsSubstr wrapTxt "\"some\"" &&
         containsSubstr wrapTxt "\"additionalProperties\":false")
     it "propagates options through named records, ResponseSchema, and manifests" do
-      expect (namedInternalUnion.WFFor { tagStyle := .internal "kind" })
+      expect (namedInternalUnion.isWFFor { tagStyle := .internal "kind" })
       let txt := (Schema.toJsonSchema namedInternalUnion { tagStyle := .internal "kind" }).compress
       expect (containsSubstr txt "\"title\":\"User\"" &&
         containsSubstr txt "\"additionalProperties\":false" &&
         containsSubstr txt "\"kind\":{\"const\":\"user\"}" &&
         containsSubstr txt "\"required\":[\"kind\",\"id\"]" &&
         containsSubstr txt "\"description\":\"Outer desc\"")
-      let opts : JsonEncodingOptions := { tagStyle := .external }
-      let rsTxt := (ResponseSchema.toJsonSchema (.json sampleUnionSchema) opts).compress
+      let opts : JsonOptions := { tagStyle := .external }
+      let rsTxt := (ResponseSchema.toJson (.json sampleUnionSchema) opts).compress
       let sumApi : ApiSpec Unit := ApiSpec.ep ("u" :> Body (Sum String Int) :> Post PlainText)
       let mTxt := (sumApi.toOpenApi "demo" "1.0.0" opts).compress
       expect (containsSubstr rsTxt "\"properties\":{\"ok\":" &&
@@ -310,18 +312,18 @@ private def encodingOptionsSpec : Spec :=
 private def constraintsSpec : Spec :=
   describe "ScalarConstraints JSON Schema export" do
     it "emits minLength, maxLength, minimum, maximum, and pattern for refined types" do
-      let ne := Schema.toJsonSchema (HasSchema.schema (α := NonEmptyString))
-      let bnd := Schema.toJsonSchema (HasSchema.schema (α := BoundedString 3 12))
-      let nn := Schema.toJsonSchema (HasSchema.schema (α := NoNulString))
-      let fin5 := Schema.toJsonSchema (HasSchema.schema (α := Fin 5))
-      let fin0 := Schema.toJsonSchema (HasSchema.schema (α := Fin 0))
-      let u8 := Schema.toJsonSchema (HasSchema.schema (α := UInt8))
-      let u16 := Schema.toJsonSchema (HasSchema.schema (α := UInt16))
-      let u32 := Schema.toJsonSchema (HasSchema.schema (α := UInt32))
-      let u64 := Schema.toJsonSchema (HasSchema.schema (α := UInt64))
-      let usz := Schema.toJsonSchema (HasSchema.schema (α := USize))
+      let ne := Schema.toJsonSchema (WireCodec.schema (α := NonEmptyString))
+      let bnd := Schema.toJsonSchema (WireCodec.schema (α := BoundedString 3 12))
+      let nn := Schema.toJsonSchema (WireCodec.schema (α := NoNulString))
+      let fin5 := Schema.toJsonSchema (WireCodec.schema (α := Fin 5))
+      let fin0 := Schema.toJsonSchema (WireCodec.schema (α := Fin 0))
+      let u8 := Schema.toJsonSchema (WireCodec.schema (α := UInt8))
+      let u16 := Schema.toJsonSchema (WireCodec.schema (α := UInt16))
+      let u32 := Schema.toJsonSchema (WireCodec.schema (α := UInt32))
+      let u64 := Schema.toJsonSchema (WireCodec.schema (α := UInt64))
+      let usz := Schema.toJsonSchema (WireCodec.schema (α := USize))
       let subU8 := Schema.toJsonSchema
-        (HasSchema.schema (α := { x : UInt8 // x.toNat < 10 }))
+        (WireCodec.schema (α := { x : UInt8 // x.toNat < 10 }))
       expect (ne.getObjValAs? Nat "minLength" == .ok 1 &&
         (ne.getObjVal? "title" matches .error _) &&
         bnd.getObjValAs? Nat "minLength" == .ok 3 &&
@@ -337,56 +339,53 @@ private def constraintsSpec : Spec :=
         u64.getObjValAs? Int "maximum" == .ok 18446744073709551615 &&
         (usz.getObjVal? "maximum" matches .error _) &&
         subU8.getObjValAs? Int "maximum" == .ok 255)
-      expect ((HasSchema.decodeJson (α := NonEmptyString) (.str "") matches .error _) &&
-        (HasSchema.decodeJson (α := NonEmptyString) (.str "ok") |>.toOption.map (·.val)) ==
+      expect ((WireCodec.decodeJson (α := NonEmptyString) (.str "") matches .error _) &&
+        (WireCodec.decodeJson (α := NonEmptyString) (.str "ok") |>.toOption.map (·.val)) ==
           some "ok" &&
-        (HasSchema.decodeJson (α := BoundedString 2 4) (.str "a") matches .error _) &&
-        (HasSchema.decodeJson (α := BoundedString 2 4) (.str "abc") |>.toOption.map (·.val)) ==
+        (WireCodec.decodeJson (α := BoundedString 2 4) (.str "a") matches .error _) &&
+        (WireCodec.decodeJson (α := BoundedString 2 4) (.str "abc") |>.toOption.map (·.val)) ==
           some "abc" &&
-        (HasSchema.decodeJson (α := NoNulString) (.str "a\x00b") matches .error _))
-      let recStr := RecSchema.toJsonSchema
+        (WireCodec.decodeJson (α := NoNulString) (.str "a\x00b") matches .error _))
+      let recStr := RecursiveSchema.toJsonSchema
         (.scalar .string { minLength? := some 1, maxLength? := some 32 })
       expect (recStr.getObjValAs? Nat "minLength" == .ok 1 &&
         recStr.getObjValAs? Nat "maxLength" == .ok 32)
 
 private def recEncodingOptionsSpec : Spec :=
-  describe "Nested constraints and RecSchema encoding options" do
-    it "intersects nested constraints and handles anonymous .named wrappers" do
-      let anonDoc := Schema.toJsonSchema (.named "" (some "desc") (.scalar .string) {})
+  describe "Scalar constraints and RecursiveSchema encoding options" do
+    it "emits scalar constraints directly and handles named wrappers" do
+      let anonDoc := Schema.toJsonSchema (.named "" (.scalar .string) (some "desc"))
       let titled := Schema.toJsonSchema
-        (.named "Title" none (.named "" none (.scalar .string) { minLength? := some 2 }) {})
-      let tightened := Schema.toJsonSchema
-        (.named "" none
-          (.named "" none (.scalar .string) { minLength? := some 5, maxLength? := some 10,
-                                              pattern? := some "^a" })
-          { minLength? := some 2, maxLength? := some 20, pattern? := some "b$" })
-      let patTxt := tightened.compress
+        (.named "Title" (.scalar .string { minLength? := some 2 }))
+      let constrained := Schema.toJsonSchema
+        (.scalar .string { minLength? := some 5, maxLength? := some 10, pattern? := some "^a" })
+      let patTxt := constrained.compress
       expect ((anonDoc.getObjVal? "title" matches .error _) &&
         anonDoc.getObjValAs? String "description" == .ok "desc" &&
         titled.getObjValAs? String "title" == .ok "Title" &&
         titled.getObjValAs? Nat "minLength" == .ok 2 &&
-        tightened.getObjValAs? Int "minLength" == .ok 5 &&
-        tightened.getObjValAs? Int "maxLength" == .ok 10 &&
-        containsSubstr patTxt "\"allOf\"" &&
-        containsSubstr patTxt "\"pattern\":\"^a\"" &&
-        containsSubstr patTxt "\"pattern\":\"b$\"")
-    it "honors tagStyle and optionStyle in RecSchema.toJsonSchema" do
-      let recUnion : RecSchema := .tagged
+        constrained.getObjValAs? Int "minLength" == .ok 5 &&
+        constrained.getObjValAs? Int "maxLength" == .ok 10 &&
+        containsSubstr patTxt "\"pattern\":\"^a\"")
+    it "honors tagStyle and optionStyle in RecursiveSchema.toJsonSchema" do
+      let recUnion : RecursiveSchema := .tagged
         [ ("ok", .record [("id", .scalar .nat)])
         , ("bad", .record [("kind", .scalar .string)]) ]
       let ext := (Schema.toJsonSchema (.dynamic recUnion) { tagStyle := .external }).compress
       let int := (Schema.toJsonSchema (.dynamic recUnion) { tagStyle := .internal "kind" }).compress
       let valCol :=
-        (RecSchema.toJsonSchema (.tagged [("v", .scalar .nat)])
+        (RecursiveSchema.toJsonSchema (.tagged [("v", .scalar .nat)])
           { tagStyle := .internal "value" }).compress
       let adj :=
         (Schema.toJsonSchema (.dynamic recUnion) { tagStyle := .adjacent "t" "v" }).compress
       let optWrap :=
-        (RecSchema.toJsonSchema (.option (.scalar .string)) { optionStyle := .wrapped }).compress
+        (RecursiveSchema.toJsonSchema (.option (.scalar .string))
+          { optionStyle := .wrapped }).compress
       let optNull :=
-        (RecSchema.toJsonSchema (.option (.scalar .string)) { optionStyle := .nullable }).compress
+        (RecursiveSchema.toJsonSchema (.option (.scalar .string))
+          { optionStyle := .nullable }).compress
       let optRef :=
-        (RecSchema.toJsonSchema (.option (.ref "T")) { optionStyle := .nullable }).compress
+        (RecursiveSchema.toJsonSchema (.option (.ref "T")) { optionStyle := .nullable }).compress
       expect (containsSubstr ext "\"properties\":{\"ok\":" &&
         containsSubstr int "\"required\":[\"kind\",\"id\"]" &&
         containsSubstr int "\"value\":{" &&

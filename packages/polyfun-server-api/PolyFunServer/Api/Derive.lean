@@ -6,47 +6,21 @@ public meta import PolyFunServer.Schema.Derive
 public import PolyFunServer.Api.Group
 
 /-!
-# Deriving handler for `ApiGroup` and inline `when%` / `prism%` macros
+# Deriving handlers for `RouteGroup` and `ErrorStatus`
 
-* `deriving ApiGroup`: generates `@[api_spec_simp]`-tagged `<Struct>.toApiSpec`,
-  `<Struct>.Record.{v}`, and `instance : ApiGroup.{v} <Struct> S_in S_out` for any non-indexed,
+* `deriving RouteGroup`: generates `@[api_spec_simp]`-tagged `<Struct>.toApiSpec`,
+  `<Struct>.Record.{v}`, and `instance : RouteGroup.{v} <Struct> S_in S_out` for any non-indexed,
   monomorphic `Type 1` structure (optionally parameterized) whose fields live in `Type 1` and
-  implement `ApiGroup S_in S_out`.
-* `when%` / `prism%`: inline multi-constructor state guard macros.
+  implement `RouteGroup S_in S_out`.
+* `deriving ErrorStatus`: maps error constructor names to conventional 4xx/5xx HTTP statuses.
 -/
-
-@[expose] public section
-
-namespace PolyFunServer.Api
-
-/-- Inline predicate guard matching one or more patterns, automatically appending `| _ => false`
-when the arms are not already exhaustive: `when% | .unauth | .closed`. -/
-syntax (name := whenGuard) "when%" withPosition((colGe "| " term)+) : term
-
-/-- Try elaborating `t` as a predicate `S → Bool`; on failure, elaborate `when% | t`. -/
-syntax (name := whenAutoGuard) "whenAuto%" term : term
-
-/-- Inline prism guard matching patterns and extracting context, wrapping each right-hand side
-in `some (...)` and automatically appending `| _ => none` when the arms are not already exhaustive:
-`prism% | .active u | .locked u | .stepUp u => u`. -/
-syntax (name := prismGuard) "prism%" withPosition((colGe "| " sepBy1(term, " | ") " => " term)+) :
-  term
-
-/-- Apply a transition builder `fn` (`consume`, `consumeOnOkWith`, `spawn`, `spawnOnOkWith`)
-under a 0-capture `| when` guard, synthesizing `ep`'s response typeclass first so `cb` gets
-a concrete expected type whether written 1-arg (`fun r ↦ ...`), 0-arg (`.closed`), or 2-arg. -/
-syntax (name := unitTransTerm) "unitTrans%" ident term:max term:max term : term
-
-end PolyFunServer.Api
-
-end
 
 public meta section
 
 namespace PolyFunServer.Api.Deriving
 
 open Lean Elab Meta Command Term Lean.Parser.Term
-open PolyFunServer.Schema.Deriving (nameLeafStr freshFieldName exprToTerm)
+open PolyFunServer.Schema.Deriving (nameLeafStr freshName exprToTerm)
 
 /-! ## Shared helpers -/
 
@@ -69,32 +43,6 @@ private def mkOptVis (isPriv : Bool) :
     TermElabM (Option (TSyntax ``Lean.Parser.Command.visibility)) :=
   if isPriv then some <$> `(Lean.Parser.Command.visibility| private) else pure none
 
-/-- Elaborate `primary` in an isolated message log; if it succeeds without errors or synthetic
-error terms, keep it. Otherwise restore state and run `fallback`. -/
-private def elabWithFallbackM (primary : Term) (fallback : TermElabM Expr)
-    (expectedType? : Option Expr) : TermElabM Expr := do
-  let saved ← saveState
-  let savedLog ← Core.getMessageLog
-  Core.resetMessageLog
-  try
-    let e ← withoutErrToSorry <| withSynthesize <| elabTermEnsuringType primary expectedType?
-    let e ← instantiateMVars e
-    let specLog ← Core.getMessageLog
-    if !specLog.hasErrors && !e.hasSorry && !e.hasExprMVar then
-      Core.setMessageLog (savedLog.append specLog)
-      return e
-  catch ex =>
-    if ex.isInterrupt || ex.isRuntime then
-      restoreState saved
-      throw ex
-  restoreState saved
-  fallback
-
-/-- Elaborate `primary`, falling back cleanly to `fallback` term on failure. -/
-private def elabWithFallback (primary fallback : Term) (expectedType? : Option Expr) :
-    TermElabM Expr :=
-  elabWithFallbackM primary (elabTerm fallback expectedType?) expectedType?
-
 /-- Collected fresh parameter binders and arguments for a deriving target inductive. -/
 private structure ParamInfo where
   paramFVars : Array Expr
@@ -112,7 +60,7 @@ private def collectParams (indVal : InductiveVal) (params : Array Expr) :
   let mut paramNames : Array Name := #[]
   for i in [:paramFVars.size] do
     let decl ← paramFVars[i]!.fvarId!.getDecl
-    let freshStr := freshFieldName usedNames (nameLeafStr decl.userName s!"p{i}")
+    let freshStr := freshName usedNames (nameLeafStr decl.userName s!"p{i}")
     usedNames := usedNames.push freshStr
     let freshNm := Name.mkSimple freshStr
     paramNames := paramNames.push freshNm
@@ -130,88 +78,11 @@ private def collectParams (indVal : InductiveVal) (params : Array Expr) :
       argTerms := argTerms.push pId
     return { paramFVars, usedNames, lctx, binders, argTerms }
 
-/-! ## Inline `when%`, `whenAuto%`, and `prism%` guard macros -/
+/-! ## `deriving RouteGroup` -/
 
-/-- Build exhaustive and non-exhaustive `match` expressions for `when%`. -/
-private def mkWhenGuardTerms (pats : Array Term) : TermElabM (Term × Term) := do
-  let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
-  for pat in pats do
-    alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $pat => true))
-  let altsWith := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => false))
-  return (← `(fun s ↦ match s with $alts:matchAlt*),
-          ← `(fun s ↦ match s with $altsWith:matchAlt*))
-
-/-- Term elaborator for `when% | pat₁ | pat₂ ...` predicate state guards. -/
-@[term_elab PolyFunServer.Api.whenGuard]
-def elabWhenGuard : TermElab := fun stx expectedType? => do
-  match stx with
-  | `(when% $[| $pats:term]*) =>
-    let (withoutCA, withCA) ← mkWhenGuardTerms pats
-    elabWithFallback withoutCA withCA expectedType?
-  | _ => throwUnsupportedSyntax
-
-/-- Term elaborator for `whenAuto% t`, trying predicate elaboration before `when% | t`. -/
-@[term_elab PolyFunServer.Api.whenAutoGuard]
-def elabWhenAutoGuard : TermElab := fun stx expectedType? => do
-  match stx with
-  | `(whenAuto% $t:term) =>
-    let (withoutCA, withCA) ← mkWhenGuardTerms #[t]
-    elabWithFallbackM t (elabWithFallback withoutCA withCA expectedType?) expectedType?
-  | _ => throwUnsupportedSyntax
-
-/-- Term elaborator for `unitTrans% fn ep sOut cb`: synthesizes `ep`'s response typeclass first
-so `cb` receives a concrete expected type for 1-arg (`fun r ↦ ...`), 0-arg (`.closed`), or 2-arg. -/
-@[term_elab PolyFunServer.Api.unitTransTerm]
-def elabUnitTrans : TermElab := fun stx expectedType? => do
-  match stx with
-  | `(unitTrans% $fn:ident $ep:term $sOut:term $cb:term) =>
-    let lamStx ← `(fun cb ↦
-      $fn (S_in := PUnit) (S_out := PUnit) (S_out' := $sOut)
-        ($ep : PolyFunServer.Api.Endpoint PUnit PUnit) cb)
-    let fExpr ← instantiateMVars (← withoutErrToSorry <| withSynthesize <| elabTerm lamStx none)
-    let cbTy ← match fExpr with
-      | .lam _ d _ _ => pure d
-      | _ =>
-        match ← whnf (← inferType fExpr) with
-        | .forallE _ d _ _ => pure d
-        | t => throwErrorAt stx "unitTrans%: expected function type, got {t}"
-    let oneArg ← `(fun (_ : PUnit) ↦ $cb)
-    let zeroArg ← `(fun (_ : PUnit) _ ↦ $cb)
-    let zeroArg3 ← `(fun (_ : PUnit) _ _ ↦ $cb)
-    let cbExpr ←
-      if cb.raw.isOfKind ``Lean.Parser.Term.fun then
-        elabWithFallback cb oneArg (some cbTy)
-      else
-        elabWithFallbackM oneArg
-          (elabWithFallbackM zeroArg (elabWithFallback zeroArg3 cb (some cbTy)) (some cbTy))
-          (some cbTy)
-    let res := match fExpr with
-      | .lam _ _ body _ => body.instantiate1 cbExpr
-      | _ => mkApp fExpr cbExpr
-    ensureHasType expectedType? res
-  | _ => throwUnsupportedSyntax
-
-/-- Term elaborator for `prism% | pat => rhs ...` prism state functions (`S → Option C`). -/
-@[term_elab PolyFunServer.Api.prismGuard]
-def elabPrismGuard : TermElab := fun stx expectedType? => do
-  match stx with
-  | `(prism% $[| $[$pats:term]|* => $rhss:term]*) =>
-    let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
-    for i in [:pats.size] do
-      let rhs := rhss[i]!
-      for pat in pats[i]! do
-        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $pat => some ($rhs)))
-    let altsWith := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => none))
-    elabWithFallback
-      (← `(fun s ↦ match s with $alts:matchAlt*))
-      (← `(fun s ↦ match s with $altsWith:matchAlt*))
-      expectedType?
-  | _ => throwUnsupportedSyntax
-
-/-! ## `deriving ApiGroup` -/
-
-/-- Collected parameter metadata and collision-free local identifiers for `deriving ApiGroup`. -/
-private structure ApiGroupCtx where
+/-- Collected parameter metadata and collision-free local identifiers for
+`deriving RouteGroup`. -/
+private structure RouteGroupCtx where
   paramBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)
   argTerms : Array Term
   fieldNames : Array Name
@@ -227,14 +98,14 @@ private structure ApiGroupCtx where
   vId : Ident
   pId : Ident
 
-/-- Build nested `HandlerAlt.right*`/`HandlerAlt.left?` projection for field index `i`. -/
+/-- Build nested `AltPair.right*`/`AltPair.left?` projection for field index `i`. -/
 private def mkAltProj (xId : Ident) (count i : Nat) : TermElabM Term := do
   let mut cur : Term := xId
   if count > 1 then
     for _ in [:i] do
-      cur ← `(PolyFunServer.Api.HandlerAlt.right $cur)
+      cur ← `(PolyFunServer.Api.AltPair.right $cur)
     if i + 1 < count then
-      cur ← `(PolyFunServer.Api.HandlerAlt.left $cur)
+      cur ← `(PolyFunServer.Api.AltPair.left $cur)
   return cur
 
 /-- Build the right-nested `ApiSpec.alt` chain for `<Struct>.toApiSpec`. -/
@@ -248,18 +119,18 @@ private def mkToApiSpecBody (gId : Ident) (fieldNames : Array Name) : TermElabM 
     acc ← `(PolyFunServer.Api.ApiSpec.alt (PolyFunServer.Api.HasApiSpec.toApiSpec $gId.$fn) $acc)
   return acc
 
-/-- Build the right-nested `HandlerAlt.mk` chain for `ApiGroup.toAlt`. -/
+/-- Build the right-nested `AltPair.mk` chain for `RouteGroup.toAlt`. -/
 private def mkToAltBody (rId : Ident) (fieldNames : Array Name) : TermElabM Term := do
   if fieldNames.isEmpty then
     return ← `(PUnit.unit)
   let last := mkIdent fieldNames[fieldNames.size - 1]!
-  let mut acc ← `(PolyFunServer.Api.ApiGroup.toAlt $rId.$last)
+  let mut acc ← `(PolyFunServer.Api.RouteGroup.toAlt $rId.$last)
   for i in [:fieldNames.size - 1] do
     let fn := mkIdent fieldNames[fieldNames.size - 2 - i]!
-    acc ← `(PolyFunServer.Api.HandlerAlt.mk (PolyFunServer.Api.ApiGroup.toAlt $rId.$fn) $acc)
+    acc ← `(PolyFunServer.Api.AltPair.mk (PolyFunServer.Api.RouteGroup.toAlt $rId.$fn) $acc)
   return acc
 
-/-- Build the `toAlt_ofAlt` and `ofAlt_toAlt` proof terms for `ApiGroup`. -/
+/-- Build the `toAlt_ofAlt` and `ofAlt_toAlt` proof terms for `RouteGroup`. -/
 private def mkAltLawBodies (gId xId : Ident) (fieldNames : Array Name) :
     TermElabM (Term × Term) := do
   if fieldNames.isEmpty then
@@ -268,24 +139,24 @@ private def mkAltLawBodies (gId xId : Ident) (fieldNames : Array Name) :
     let f0 := mkIdent fieldNames[0]!
     let toOf ← `(fun {$gId _} $xId ↦ by
       dsimp only
-      exact PolyFunServer.Api.ApiGroup.toAlt_ofAlt (g := ($gId.$f0)) $xId)
+      exact PolyFunServer.Api.RouteGroup.toAlt_ofAlt (g := ($gId.$f0)) $xId)
     let ofTo ← `(fun {$gId _} r ↦ by
       cases r; dsimp only
-      exact congrArg _ (PolyFunServer.Api.ApiGroup.ofAlt_toAlt _))
+      exact congrArg _ (PolyFunServer.Api.RouteGroup.ofAlt_toAlt _))
     return (toOf, ofTo)
-  let mut acc ← `(PolyFunServer.Api.ApiGroup.toAlt_ofAlt
+  let mut acc ← `(PolyFunServer.Api.RouteGroup.toAlt_ofAlt
     $(← mkAltProj xId fieldNames.size (fieldNames.size - 1)))
   for i in [:fieldNames.size - 1] do
-    let lhs ← `(PolyFunServer.Api.ApiGroup.toAlt_ofAlt
+    let lhs ← `(PolyFunServer.Api.RouteGroup.toAlt_ofAlt
       $(← mkAltProj xId fieldNames.size (fieldNames.size - 2 - i)))
-    acc ← `(congrArg₂ PolyFunServer.Api.HandlerAlt.mk $lhs $acc)
+    acc ← `(congrArg₂ PolyFunServer.Api.AltPair.mk $lhs $acc)
   let ofTo ← `(fun {$gId _} r ↦ by
     cases r; dsimp only
-    congr <;> exact PolyFunServer.Api.ApiGroup.ofAlt_toAlt _)
+    congr <;> exact PolyFunServer.Api.RouteGroup.ofAlt_toAlt _)
   return (← `(fun $xId ↦ $acc), ofTo)
 
-/-- Emit a structure-headed `Inhabited` instance for a derived `ApiGroup.Record`. -/
-private def mkRecordInhabitedCmd (ctx : ApiGroupCtx)
+/-- Emit a structure-headed `Inhabited` instance for a derived `RouteGroup.Record`. -/
+private def mkRecordInhabitedCmd (ctx : RouteGroupCtx)
     (vis? : Option (TSyntax ``Lean.Parser.Command.visibility)) (recApp : Term) :
     TermElabM Command := do
   let (gId, vId, pId, pb, targetTy) := (ctx.gId, ctx.vId, ctx.pId, ctx.paramBinders, ctx.targetTy)
@@ -293,12 +164,12 @@ private def mkRecordInhabitedCmd (ctx : ApiGroupCtx)
   `(universe $vId in $[$vis?:visibility]? instance $instId:ident $pb:bracketedBinder*
     {$pId : Type $vId} [Inhabited $pId] {$gId : $targetTy} :
     Inhabited ($recApp $gId (fun _ _ ↦ $pId)) :=
-    ⟨PolyFunServer.Api.ApiGroup.ofAlt
+    ⟨PolyFunServer.Api.RouteGroup.ofAlt
       (PolyFunServer.Api.ApiSpec.constMapAlt default
         (PolyFunServer.Api.HasApiSpec.toApiSpec $gId))⟩)
 
-/-- Emit `<G>.toApiSpec`, `HasApiSpec`, `<G>.Record`, `ApiGroup`, and `Inhabited` commands. -/
-private def buildApiGroupCommands (ctx : ApiGroupCtx) :
+/-- Emit `<G>.toApiSpec`, `HasApiSpec`, `<G>.Record`, `RouteGroup`, and `Inhabited` commands. -/
+private def buildRouteGroupCommands (ctx : RouteGroupCtx) :
     TermElabM (Array (Command × Array (Name × String))) := do
   let toApiSpecName := ctx.userStructName ++ `toApiSpec
   let recordName := ctx.userStructName ++ `Record
@@ -309,9 +180,9 @@ private def buildApiGroupCommands (ctx : ApiGroupCtx) :
   let recFields ← ctx.fieldNames.mapM fun fn =>
     let fnId := mkIdent fn
     `(Lean.Parser.Command.structSimpleBinder|
-      $fnId:ident : PolyFunServer.Api.ApiGroup.Record.{$vId} ($gId.$fnId) $fId)
+      $fnId:ident : PolyFunServer.Api.RouteGroup.Record.{$vId} ($gId.$fnId) $fId)
   let ofAltArgs ← (Array.range ctx.fieldNames.size).mapM fun i => do
-    `(PolyFunServer.Api.ApiGroup.ofAlt $(← mkAltProj xId ctx.fieldNames.size i))
+    `(PolyFunServer.Api.RouteGroup.ofAlt $(← mkAltProj xId ctx.fieldNames.size i))
   let ofAltBody ← if ctx.fieldNames.isEmpty then `({}) else `($rRecMk $ofAltArgs*)
   let (toApiSpecBody, toAltBody) := (← mkToApiSpecBody gId ctx.fieldNames,
     ← mkToAltBody rId ctx.fieldNames)
@@ -328,7 +199,7 @@ private def buildApiGroupCommands (ctx : ApiGroupCtx) :
     ($fId : ∀ {A B : Type}, PolyFunServer.Api.StateOptic $sIn $sOut A B →
       PolyFunServer.Api.Endpoint A B → Type $vId) : Type $vId where $[$recFields]*)
   let instCmd ← `(universe $vId in @[reducible] $[$vis?:visibility]? instance $pb:bracketedBinder* :
-    PolyFunServer.Api.ApiGroup.{$vId} $targetTy $sIn $sOut where
+    PolyFunServer.Api.RouteGroup.{$vId} $targetTy $sIn $sOut where
       Record := $recApp
       toAlt := fun {$gId $fId} $rId ↦ $toAltBody
       ofAlt := fun {$gId $fId} $xId ↦ $ofAltBody
@@ -336,15 +207,15 @@ private def buildApiGroupCommands (ctx : ApiGroupCtx) :
       ofAlt_toAlt := $ofToBody)
   let inhabCmd ← mkRecordInhabitedCmd ctx vis? recApp
   let mut recDocs := #[(recordName,
-    s!"Named record view for `{ctx.userStructName}` (derived by `ApiGroup`).")]
+    s!"Named record view for `{ctx.userStructName}` (derived by `RouteGroup`).")]
   for fn in ctx.fieldNames do
     recDocs := recDocs.push (recordName ++ fn,
-      s!"Projected entry for route `{fn}` in `{ctx.userStructName}` (derived by `ApiGroup`).")
-  let specDoc := s!"Compiled `ApiSpec` for `{ctx.userStructName}` (derived by `ApiGroup`)."
+      s!"Projected entry for route `{fn}` in `{ctx.userStructName}` (derived by `RouteGroup`).")
+  let specDoc := s!"Compiled `ApiSpec` for `{ctx.userStructName}` (derived by `RouteGroup`)."
   return #[(toApiCmd, #[(toApiSpecName, specDoc)]), (hasApiCmd, #[]),
            (recCmd, recDocs), (instCmd, #[]), (inhabCmd, #[])]
 
-/-- Validate field sorts (`Type 1`) and unify shared `(S_in, S_out)` across all `ApiGroup`
+/-- Validate field sorts (`Type 1`) and unify shared `(S_in, S_out)` across all `RouteGroup`
 fields. -/
 private def inferGroupStates (structName : Name) (fieldNames : Array Name) (ctorType : Expr) :
     TermElabM (Expr × Expr) :=
@@ -357,32 +228,32 @@ private def inferGroupStates (structName : Name) (fieldNames : Array Name) (ctor
       let fType ← inferType fields[i]!
       let fSort ← inferType fType
       if !(← isDefEq fSort (mkSort (Level.succ Level.one))) then
-        throwError "deriving ApiGroup: field '{fieldNames[i]!}' of type '{fType}' does not live \
-          in `Type 1`\n  (expected `Endpoint`, `ApiSpec`, or `ApiGroup`)"
-      let cls := mkApp3 (Lean.mkConst ``PolyFunServer.Api.ApiGroup [Level.zero]) fType sIn sOut
+        throwError "deriving RouteGroup: field '{fieldNames[i]!}' of type '{fType}' does not live \
+          in `Type 1`\n  (expected `Endpoint`, `ApiSpec`, or `RouteGroup`)"
+      let cls := mkApp3 (Lean.mkConst ``PolyFunServer.Api.RouteGroup [Level.zero]) fType sIn sOut
       try
         let _ ← synthInstance cls
       catch ex =>
         if ex.isInterrupt || ex.isRuntime then throw ex
-        throwError "deriving ApiGroup: field '{fieldNames[i]!}' of type '{fType}' is not a \
-          compatible `ApiGroup`"
+        throwError "deriving RouteGroup: field '{fieldNames[i]!}' of type '{fType}' is not a \
+          compatible `RouteGroup`"
     let sIn ← instantiateMVars sIn
     let sOut ← instantiateMVars sOut
     if sIn.hasMVar || sOut.hasMVar then
-      throwError "deriving ApiGroup: could not infer state types for '{structName}'"
+      throwError "deriving RouteGroup: could not infer state types for '{structName}'"
     return (sIn, sOut)
 
-/-- Generate `<G>.toApiSpec`, `<G>.Record.{v}`, and `instance : ApiGroup.{v} <G> S_in S_out`. -/
-private def mkApiGroupCmds (indVal : InductiveVal) (levelNames : List Name) :
+/-- Generate `<G>.toApiSpec`, `<G>.Record.{v}`, and `instance : RouteGroup.{v} <G> S_in S_out`. -/
+private def mkRouteGroupCmds (indVal : InductiveVal) (levelNames : List Name) :
     TermElabM (Array (Command × Array (Name × String))) := do
   let env ← getEnv
   if !isStructure env indVal.name then
-    throwError "deriving ApiGroup: '{indVal.name}' is not a structure"
+    throwError "deriving RouteGroup: '{indVal.name}' is not a structure"
   if indVal.numIndices != 0 || !indVal.levelParams.isEmpty then
-    throwError "deriving ApiGroup: '{indVal.name}' must be a non-indexed, monomorphic structure"
+    throwError "deriving RouteGroup: '{indVal.name}' must be a non-indexed, monomorphic structure"
   forallTelescopeReducing indVal.type fun params resSort => do
     if !(← isDefEq resSort (mkSort (Level.succ Level.one))) then
-      throwError "deriving ApiGroup: '{indVal.name}' must live in `Type 1` \
+      throwError "deriving RouteGroup: '{indVal.name}' must live in `Type 1` \
         (e.g. `structure Foo : Type 1 where` for empty route groups)"
     let pInfo ← collectParams indVal params
     withLCtx pInfo.lctx (← getLocalInstances) do
@@ -396,7 +267,7 @@ private def mkApiGroupCmds (indVal : InductiveVal) (levelNames : List Name) :
                      else `(@$structIdent $(pInfo.argTerms)*)
       let used0 := fieldNames.foldl (fun acc fn ↦ acc.push (nameLeafStr fn "")) pInfo.usedNames
       let fresh (base : String) (u : Array String) :=
-        let s := freshFieldName u base
+        let s := freshName u base
         (mkIdent (Name.mkSimple s), u.push s)
       let (gId, used1) := fresh "g" used0
       let (fId, used2) := fresh "F" used1
@@ -405,7 +276,7 @@ private def mkApiGroupCmds (indVal : InductiveVal) (levelNames : List Name) :
       let usedV := levelNames.foldl (fun acc n ↦ acc.push n.toString) used4
       let (vId, used5) := fresh "v" usedV
       let (pId, _) := fresh "P" used5
-      buildApiGroupCommands {
+      buildRouteGroupCommands {
         paramBinders := pInfo.binders
         argTerms := pInfo.argTerms
         fieldNames
@@ -452,7 +323,7 @@ private def mkErrorStatusCmd (indVal : InductiveVal) : TermElabM Command := do
   `($[$vis?:visibility]? instance : PolyFunServer.Api.ErrorStatus $tyId where
       toStatus := fun e ↦ match e with $alts:matchAlt*)
 
-/-- Deriving handler for `ErrorStatus` (and `HttpError` alias). -/
+/-- Deriving handler for `ErrorStatus`. -/
 def mkErrorStatusHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size != 1 then return false
   let some (.inductInfo indVal) := (← getEnv).find? declNames[0]! | return false
@@ -460,18 +331,17 @@ def mkErrorStatusHandler (declNames : Array Name) : CommandElabM Bool := do
   elabCommand cmd
   return true
 
-/-- Deriving handler for `PolyFunServer.Api.ApiGroup`. -/
-def mkApiGroupHandler (declNames : Array Name) : CommandElabM Bool := do
+/-- Deriving handler for `PolyFunServer.Api.RouteGroup`. -/
+def mkRouteGroupHandler (declNames : Array Name) : CommandElabM Bool := do
   if declNames.size != 1 then return false
   let some (.inductInfo indVal) := (← getEnv).find? declNames[0]! | return false
   let levelNames ← getLevelNames
-  let cmds ← liftTermElabM (mkApiGroupCmds indVal levelNames)
+  let cmds ← liftTermElabM (mkRouteGroupCmds indVal levelNames)
   elabCmdsWithDocs (isPrivateName indVal.name) cmds
   return true
 
 initialize
-  registerDerivingHandler ``PolyFunServer.Api.ApiGroup mkApiGroupHandler
+  registerDerivingHandler ``PolyFunServer.Api.RouteGroup mkRouteGroupHandler
   registerDerivingHandler ``PolyFunServer.Api.ErrorStatus mkErrorStatusHandler
-  registerDerivingHandler ``PolyFunServer.Api.HttpError mkErrorStatusHandler
 
 end PolyFunServer.Api.Deriving

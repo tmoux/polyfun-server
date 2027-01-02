@@ -17,11 +17,11 @@ Adapts `PolyFunServer.Throttle` onto `PolyFunServer.Api.HttpWire HttpBody`:
   fixed-window policy helper.
 * `httpThrottle`: `Middleware (HttpWire HttpBody) (HttpWire HttpBody + RateLimitE Key Retry)`
   built by composing `mapRateLimitResponse` (`Middleware.ofLens`) with `throttle`.
-* `extractClientIp`: delegates to canonical `PolyFunServer.Api.stripAddressPort`.
+* `extractClientIp`: delegates to canonical `PolyFunServer.Api.parseCanonicalHostIp?`.
 
 ## Main statements
 
-* `httpThrottle_apply_eq`: clean equational characterization of `httpThrottle`.
+* `httpThrottle_wrap_eq`: clean equational characterization of `httpThrottle`.
 * `httpThrottle_unkeyed`, `httpThrottle_allow`, `httpThrottle_deny`: exact forwarding and
   `429` short-circuiting behavior (including `retry-after` header verification).
 * `httpThrottle_withinCharge`: every HTTP request invokes the downstream handler at most
@@ -50,10 +50,10 @@ structure HttpThrottleConfig (Key Retry : Type) where
   message : String := "Too many requests"
 
 /-- Extract the canonical client IP address from `HttpRequest.remoteAddr` using
-`PolyFunServer.Api.stripAddressPort`. Falls back to `fallback` when `remoteAddr` is `none`,
+`PolyFunServer.Api.parseCanonicalHostIp?`. Falls back to `fallback` when `remoteAddr` is `none`,
 empty, or malformed. -/
 def extractClientIp (remoteAddr : Option String) (fallback : String := "unknown") : String :=
-  (remoteAddr.bind stripAddressPort).getD fallback
+  (remoteAddr.bind parseCanonicalHostIp?).getD fallback
 
 namespace HttpThrottleConfig
 
@@ -104,14 +104,17 @@ def perIp (limit windowMs : Nat)
     maxKeys := maxKeys }
 
 /-- Construct a per-IP millisecond fixed-window `ThrottlePolicy` from a typed
-`PolicyMatcher (Option Nat)` (`some none` exempts, `some (some c)` charges `c`, `none` charges
+`PolicyMatcher RateCost` (`some .exempt` exempts, `some (.units c)` charges `c`, `none` charges
 `defaultCost`). -/
-def ofMatcher (limit windowMs : Nat) (matcher : PolicyMatcher (Option Nat))
+def ofMatcher (limit windowMs : Nat) (matcher : PolicyMatcher RateCost)
     (defaultCost : Nat := 1) (maxKeys : Nat := defaultMaxLimiterKeys)
     (message : String := "Rate limit exceeded") : ThrottlePolicy :=
   perIp limit windowMs
-    (exempt := fun req ↦ matcher.lookup req matches some none)
-    (cost := fun req ↦ (matcher.lookup req).join.getD defaultCost)
+    (exempt := fun req ↦ matcher.lookup req matches some .exempt)
+    (cost := fun req ↦ match matcher.lookup req with
+      | some (.units c) => c
+      | some .exempt => 0
+      | none => defaultCost)
     maxKeys message
 
 end ThrottlePolicy
@@ -119,17 +122,16 @@ end ThrottlePolicy
 /-- Reusable per-IP rate-limit window configuration extendable by service configs. -/
 structure RateLimitConfig where
   /-- Rate-limit quota per window per client IP. -/
-  rateLimitPerWindow : Nat := 120
+  limit : Nat := 120
   /-- Rate-limit window length in milliseconds. -/
-  rateLimitWindowMs : Nat := 60000
+  windowMs : Nat := 60000
   /-- Maximum distinct client IP keys tracked. -/
-  maxRateLimitKeys : Nat := defaultMaxLimiterKeys
+  maxKeys : Nat := defaultMaxLimiterKeys
 
-/-- Build a `ThrottlePolicy` from `cfg` and a typed `PolicyMatcher (Option Nat)`. -/
-def RateLimitConfig.toPolicy (cfg : RateLimitConfig) (matcher : PolicyMatcher (Option Nat))
+/-- Build a `ThrottlePolicy` from `cfg` and a typed `PolicyMatcher RateCost`. -/
+def RateLimitConfig.toPolicy (cfg : RateLimitConfig) (matcher : PolicyMatcher RateCost)
     (defaultCost : Nat := 1) (message : String := "Rate limit exceeded") : ThrottlePolicy :=
-  ThrottlePolicy.ofMatcher cfg.rateLimitPerWindow cfg.rateLimitWindowMs matcher
-    defaultCost cfg.maxRateLimitKeys message
+  ThrottlePolicy.ofMatcher cfg.limit cfg.windowMs matcher defaultCost cfg.maxKeys message
 
 /-- Encode a `RateLimited Retry` error as a `429 Too Many Requests` JSON response with a
 `retry-after` header. -/
@@ -173,8 +175,8 @@ def httpThrottle {Key Retry : Type} (cfg : HttpThrottleConfig Key Retry) :
 The `clock` action must use the same time unit as `policy.window` and `policy.toRetry`. -/
 def ThrottlePolicy.wrap (policy : ThrottlePolicy) (clock : IO Nat)
     (inner : Handler IO (HttpWire HttpBody)) : IO (Handler IO (HttpWire HttpBody)) := do
-  let limiter ← mkConcurrentFixedWindow policy.window clock policy.toRetry policy.maxKeys
-  pure ((httpThrottle policy.http).apply (Handler.sum inner limiter))
+  let limiter ← mkConcurrentBoundedWindow policy.window clock policy.toRetry policy.maxKeys
+  pure ((httpThrottle policy.http).wrap (Handler.sum inner limiter))
 
 /-- Wrap an `HttpApp` with a bounded per-key fixed-window rate limiter. -/
 def _root_.PolyFunServer.Http.HttpApp.withThrottle (app : PolyFunServer.Http.HttpApp)
@@ -184,59 +186,59 @@ def _root_.PolyFunServer.Http.HttpApp.withThrottle (app : PolyFunServer.Http.Htt
 
 /-- Compile any API, route group, verified service, or prebuilt `PolicyMatcher` into a
 per-endpoint rate-limit matcher using inline `EndpointMeta` annotations. -/
-class HasRateMatcher.{u} (α : Type u) where
+class HasRateLimitMatcher.{u} (α : Type u) where
   /-- Compile `spec` with optional tag defaults and fallback cost. -/
-  toRateMatcher : α → List (String × Option Nat) → Option Nat → PolicyMatcher (Option Nat)
+  toRateMatcher : α → List (String × RateCost) → RateCost → PolicyMatcher RateCost
 
-instance : HasRateMatcher.{0} (PolicyMatcher (Option Nat)) where
+instance : HasRateLimitMatcher.{0} (PolicyMatcher RateCost) where
   toRateMatcher m _ _ := m
 
-instance {S_in S_out : Type} : HasRateMatcher.{1} (VerifiedApi S_in S_out) where
+instance {S_in S_out : Type} : HasRateLimitMatcher.{1} (VerifiedApi S_in S_out) where
   toRateMatcher v tags dflt := v.api.metaRateMatcher tags dflt
 
 instance {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] :
-    HasRateMatcher.{1} (VerifiedApiGroup G S_in S_out) where
+    HasRateLimitMatcher.{1} (VerifiedRouteGroup G S_in S_out) where
   toRateMatcher v tags dflt := v.api.metaRateMatcher tags dflt
 
-instance {S : Type} : HasRateMatcher.{1} (VerifiedService S) where
+instance {S : Type} : HasRateLimitMatcher.{1} (VerifiedServiceSpec S) where
   toRateMatcher svc tags dflt := svc.metaRateMatcher tags dflt
 
 instance {S : Type} {G₁ G₂ : Type 1} [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S]
     {pubRoutes : G₁} {sessRoutes : G₂} :
-    HasRateMatcher.{1} (VerifiedServiceGroup S pubRoutes sessRoutes) where
+    HasRateLimitMatcher.{1} (VerifiedService S pubRoutes sessRoutes) where
   toRateMatcher svc tags dflt := svc.metaRateMatcher tags dflt
 
 instance (priority := low) {G : Type 1} {S_in S_out : Type} [HasApiSpec G S_in S_out] :
-    HasRateMatcher.{1} G where
+    HasRateLimitMatcher.{1} G where
   toRateMatcher g tags dflt := (HasApiSpec.toApiSpec g).metaRateMatcher tags dflt
 
 /-- Attach zero-table per-IP fixed-window rate limiting driven by inline route metadata on an
 explicit `spec` (`| tag`, `| rateCost`, `| noRateLimit`). -/
-def _root_.PolyFunServer.Http.HttpApp.withRateLimitFor.{u} {α : Type u} [HasRateMatcher α]
+def _root_.PolyFunServer.Http.HttpApp.withRateLimitFor.{u} {α : Type u} [HasRateLimitMatcher α]
     (app : PolyFunServer.Http.HttpApp) (spec : α) (cfg : RateLimitConfig := {})
-    (tagCosts : List (String × Option Nat) := []) (defaultCost : Option Nat := some 1)
+    (tagCosts : List (String × RateCost) := []) (defaultCost : RateCost := .units 1)
     (unmatchedCost : Nat := 1) (clock : IO Nat := PolyFunServer.Http.monotonicMillisClock) :
     PolyFunServer.Http.HttpApp :=
-  app.withThrottle (cfg.toPolicy (HasRateMatcher.toRateMatcher spec tagCosts defaultCost)
+  app.withThrottle (cfg.toPolicy (HasRateLimitMatcher.toRateMatcher spec tagCosts defaultCost)
     unmatchedCost) clock
 
 /-- Attach zero-table per-IP fixed-window rate limiting using the route metadata captured on `app`
 by `HttpApp.ofApi`, `HttpApp.ofGroup`, `HttpApp.ofRoutes`, or `HttpApp.ofService`. Unmatched routes
 (such as static JSON routes added via `withStaticJsonRoute` / `withOpenApi`) are charged
 `unmatchedCost`. When `app.rateMatcher? = none` (e.g. `HttpApp.ofHandler`), `tagCosts` are unused
-and `defaultCost` (`some c` → cost `c`, `none` → exempt) applies uniformly; use `withRateLimitFor`
-when route/tag matching is needed on a raw handler app. -/
+and `defaultCost` (`.units c` → cost `c`, `.exempt` → exempt) applies uniformly; use
+`withRateLimitFor` when route/tag matching is needed on a raw handler app. -/
 def _root_.PolyFunServer.Http.HttpApp.withRateLimit
     (app : PolyFunServer.Http.HttpApp) (cfg : RateLimitConfig := {})
-    (tagCosts : List (String × Option Nat) := []) (defaultCost : Option Nat := some 1)
+    (tagCosts : List (String × RateCost) := []) (defaultCost : RateCost := .units 1)
     (unmatchedCost : Nat := 1) (clock : IO Nat := PolyFunServer.Http.monotonicMillisClock) :
     PolyFunServer.Http.HttpApp :=
   let policy := match app.rateMatcher? with
     | some mkM => cfg.toPolicy (mkM tagCosts defaultCost) unmatchedCost
     | none =>
-      let (ex, cost) := match defaultCost with | some c => (false, c) | none => (true, 0)
-      ThrottlePolicy.perIp cfg.rateLimitPerWindow cfg.rateLimitWindowMs
-        (exempt := fun _ ↦ ex) (cost := fun _ ↦ cost) cfg.maxRateLimitKeys
+      let (ex, cost) := match defaultCost with | .units c => (false, c) | .exempt => (true, 0)
+      ThrottlePolicy.perIp cfg.limit cfg.windowMs
+        (exempt := fun _ ↦ ex) (cost := fun _ ↦ cost) cfg.maxKeys
   app.withThrottle policy clock
 
 section Laws
@@ -244,22 +246,22 @@ section Laws
 variable {Key Retry : Type} {m : Type → Type v} [Monad m]
 
 /-- Applying `httpThrottle` maps `mapRateLimitLens` over the underlying `throttle` handler. -/
-theorem httpThrottle_apply_eq [LawfulMonad m] (cfg : HttpThrottleConfig Key Retry)
+theorem httpThrottle_wrap_eq [LawfulMonad m] (cfg : HttpThrottleConfig Key Retry)
     (app : Handler m (HttpWire HttpBody)) (limiter : Handler m (RateLimitE Key Retry))
     (req : HttpRequest HttpBody) :
-    ((httpThrottle cfg).apply (Handler.sum app limiter)) req =
+    ((httpThrottle cfg).wrap (Handler.sum app limiter)) req =
       (mapRateLimitLens cfg).toFunB req <$>
-        ((throttle cfg.toThrottleConfig).apply (Handler.sum app limiter) req) := by
-  rw [httpThrottle, mapRateLimitResponse, Middleware.apply_andThen,
-    Middleware.ofLens_apply, Handler.comapLens_apply]
+        ((throttle cfg.toThrottleConfig).wrap (Handler.sum app limiter) req) := by
+  rw [httpThrottle, mapRateLimitResponse, Middleware.wrap_andThen,
+    Middleware.ofLens_wrap, Handler.comapLens_apply]
   rfl
 
 /-- An unkeyed HTTP request bypasses the rate limiter and forwards directly to `app`. -/
 theorem httpThrottle_unkeyed [LawfulMonad m] (cfg : HttpThrottleConfig Key Retry)
     (app : Handler m (HttpWire HttpBody)) (limiter : Handler m (RateLimitE Key Retry))
     (req : HttpRequest HttpBody) (hk : cfg.key req = none) :
-    ((httpThrottle cfg).apply (Handler.sum app limiter)) req = app req := by
-  rw [httpThrottle_apply_eq, throttle_unkeyed cfg.toThrottleConfig app limiter req hk]
+    ((httpThrottle cfg).wrap (Handler.sum app limiter)) req = app req := by
+  rw [httpThrottle_wrap_eq, throttle_unkeyed cfg.toThrottleConfig app limiter req hk]
   simp [mapRateLimitLens]
 
 /-- When the limiter allows a keyed HTTP request, it forwards directly to `app`. -/
@@ -267,8 +269,8 @@ theorem httpThrottle_allow [LawfulMonad m] (cfg : HttpThrottleConfig Key Retry)
     (app : Handler m (HttpWire HttpBody)) (limiter : Handler m (RateLimitE Key Retry))
     (req : HttpRequest HttpBody) (k : Key) (hk : cfg.key req = some k)
     (hallow : limiter (k, cfg.cost req) = pure .allow) :
-    ((httpThrottle cfg).apply (Handler.sum app limiter)) req = app req := by
-  rw [httpThrottle_apply_eq, throttle_allow cfg.toThrottleConfig app limiter req k hk hallow]
+    ((httpThrottle cfg).wrap (Handler.sum app limiter)) req = app req := by
+  rw [httpThrottle_wrap_eq, throttle_allow cfg.toThrottleConfig app limiter req k hk hallow]
   simp [mapRateLimitLens]
 
 /-- When the limiter denies a keyed HTTP request, `httpThrottle` returns a `429` response
@@ -277,9 +279,9 @@ theorem httpThrottle_deny [LawfulMonad m] (cfg : HttpThrottleConfig Key Retry)
     (app : Handler m (HttpWire HttpBody)) (limiter : Handler m (RateLimitE Key Retry))
     (req : HttpRequest HttpBody) (k : Key) (retryAt : Retry) (hk : cfg.key req = some k)
     (hdeny : limiter (k, cfg.cost req) = pure (.deny retryAt)) :
-    ((httpThrottle cfg).apply (Handler.sum app limiter)) req =
+    ((httpThrottle cfg).wrap (Handler.sum app limiter)) req =
       pure (rateLimitedResponse cfg ⟨retryAt⟩) := by
-  rw [httpThrottle_apply_eq, throttle_deny cfg.toThrottleConfig app limiter req k retryAt hk hdeny]
+  rw [httpThrottle_wrap_eq, throttle_deny cfg.toThrottleConfig app limiter req k retryAt hk hdeny]
   simp [mapRateLimitLens]
 
 /-- Under any application cost assignment `appCost` (with zero cost for limiter calls),

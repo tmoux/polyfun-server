@@ -2,7 +2,7 @@ module
 
 public import Std.Http.Server
 public import PolyFunServer.Http.Config
-public import PolyFunServer.Http.Codec
+public import PolyFunServer.Http.StdBridge
 public import PolyFunServer.Http.Middleware
 
 /-!
@@ -43,7 +43,7 @@ def empty : BodyStream where
   nextChunk := pure none
 
 instance : EmptyCollection BodyStream := ⟨empty⟩
-instance : FromWireError BodyStream := ⟨fun _ ↦ empty⟩
+instance : ToWireErrorBody BodyStream := ⟨fun _ ↦ empty⟩
 
 /-- Construct a `BodyStream` yielding each non-empty chunk in `chunks` sequentially. -/
 def ofList (chunks : List ByteArray) : IO BodyStream := do
@@ -190,7 +190,7 @@ private def finishStreamingResp (sResp : StreamingResponse) (omitBody : Bool)
   if sResp.status.isInformational then
     try onHandlerError (IO.userError "handler returned interim 1xx status") catch _ => pure ()
     return ← invalid
-  let headers ← match pairsToHeaders? sResp.headers with
+  let headers ← match pairsToHeaders sResp.headers with
     | .ok hs => pure (stripFramingHeaders hs)
     | .error msg =>
       try onHandlerError (IO.userError msg) catch _ => pure ()

@@ -2,16 +2,16 @@ module
 
 public import PolyFun.PFunctor.Handler.Charge
 public import PolyFunServer.Core
-public import PolyFunServer.Api.Middleware
+public import PolyFunServer.Api.WireBridge
 public import PolyFunServer.Api.Negotiation
-public import PolyFunServer.Http.Codec
+public import PolyFunServer.Http.StdBridge
 
 /-!
 # Pure HTTP server middleware
 
 Polynomial-functor middleware over `HttpWire` with kernel-verified charge bounds:
 
-* `FromWireError`: adapts structured `HttpError` values into wire body types.
+* `ToWireErrorBody`: adapts structured `HttpError` values into wire body types.
 * `CorsConfig` / `corsMiddleware`: body-polymorphic CORS handling including `OPTIONS` preflight
   short-circuiting (`204 No Content`), explicit origin allowlists, method validation against
   `allowedMethods`, duplicate-`Origin` rejection, strict `allowCredentials` safety, and
@@ -34,11 +34,11 @@ namespace PolyFunServer.Http
 open PFunctor PolyFunServer.Core PolyFunServer.Api
 
 /-- Convert an `HttpError` into the body representation used by a middleware stack. -/
-class FromWireError (Body : Type) where
+class ToWireErrorBody (Body : Type) where
   /-- Render `err` as a wire body payload (e.g. JSON for `HttpBody`, empty for streams). -/
   errorBody : HttpError → Body
 
-instance : FromWireError HttpBody := ⟨fun err ↦ err.toHttpResponse.body⟩
+instance : ToWireErrorBody HttpBody := ⟨fun err ↦ err.toHttpResponse.body⟩
 
 /-! ## Shared header helpers -/
 
@@ -169,20 +169,20 @@ def corsAddOriginVary {Body : Type} (cfg : CorsConfig) (resp : HttpResponse Body
   else resp
 
 /-- Build a `403 Forbidden` CORS preflight response with full cache-safe `Vary` headers. -/
-def corsPreflightError {Body : Type} [FromWireError Body]
+def corsPreflightError {Body : Type} [ToWireErrorBody Body]
     (cfg : CorsConfig) (msg : String) : HttpResponse Body :=
   let err := HttpError.forbidden msg
   let base : HttpResponse Body :=
     { status := err.status
       headers := err.headers
-      body := FromWireError.errorBody err }
+      body := ToWireErrorBody.errorBody err }
   let resp := corsAddOriginVary cfg base
   let hdrs := appendVaryHeader resp.headers "Access-Control-Request-Method"
   { resp with headers := appendVaryHeader hdrs "Access-Control-Request-Headers" }
 
 /-- Pure CORS decision for a request: `.error resp` short-circuits preflight requests, while
 `.ok f` transforms the downstream response. -/
-def corsDispatch {Body : Type} [EmptyCollection Body] [FromWireError Body]
+def corsDispatch {Body : Type} [EmptyCollection Body] [ToWireErrorBody Body]
     (cfg : CorsConfig) (req : HttpRequest Body) :
     Except (HttpResponse Body) (HttpResponse Body → HttpResponse Body) :=
   let reqMethods :=
@@ -217,7 +217,7 @@ with `204` (or `403` for disallowed origins, disallowed or duplicate
 `Access-Control-Request-Method`, or duplicate `Origin` headers), and attaches deduplicated CORS
 and cache-safe `Vary` headers. -/
 @[simps]
-def corsMiddleware {Body : Type} [EmptyCollection Body] [FromWireError Body]
+def corsMiddleware {Body : Type} [EmptyCollection Body] [ToWireErrorBody Body]
     (cfg : CorsConfig) : Middleware (HttpWire Body) (HttpWire Body) where
   toFun req :=
     match corsDispatch cfg req with
@@ -226,7 +226,7 @@ def corsMiddleware {Body : Type} [EmptyCollection Body] [FromWireError Body]
 
 /-- `corsMiddleware` invokes the downstream handler at most once per request. -/
 theorem corsMiddleware_withinCharge {Body : Type} [EmptyCollection Body]
-    [FromWireError Body] (cfg : CorsConfig) :
+    [ToWireErrorBody Body] (cfg : CorsConfig) :
     (corsMiddleware (Body := Body) cfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) := by
   intro req; simp only [corsMiddleware_apply]
   cases corsDispatch cfg req <;> [exact Nat.zero_le _; exact ⟨Nat.le_refl _, fun _ ↦ Nat.le_refl _⟩]
@@ -276,7 +276,7 @@ theorem securityHeadersMiddleware_withinCharge {Body : Type}
 
 /-! ## Trusted-proxy IP extraction middleware -/
 
-export PolyFunServer.Api (parseIpAddr hasValidPortDigits stripAddressPort)
+export PolyFunServer.Api (parseIpAddr hasValidPortDigits parseCanonicalHostIp?)
 
 /-- Canonicalize an IP address string via `Std.Net.IPAddr` when valid, falling back to trimmed
 ASCII lowercase text. -/
@@ -298,13 +298,13 @@ when the direct peer IP matches `cfg.trustedProxies` under canonical `Std.Net.IP
 def extractTrustedClientIp {Body : Type} (cfg : TrustedProxyConfig)
     (req : HttpRequest Body) : Option String :=
   let trusted := cfg.trustedProxies.map normalizeIp
-  match req.remoteAddr.bind stripAddressPort with
+  match req.remoteAddr.bind parseCanonicalHostIp? with
   | none => none
   | some peerIp =>
     if !trusted.contains peerIp then some peerIp
     else
       let hops := (lookupHeaderAll req.headers "x-forwarded-for").flatMap fun v ↦
-        (v.splitOn ",").filterMap stripAddressPort
+        (v.splitOn ",").filterMap parseCanonicalHostIp?
       match (hops.reverse.take cfg.maxHops).find? (fun ip ↦ !trusted.contains ip) with
       | some clientIp => some clientIp
       | none => some peerIp
@@ -331,7 +331,7 @@ theorem trustedProxyMiddleware_withinCharge {Body : Type} (cfg : TrustedProxyCon
 /-- Direct peers outside `cfg.trustedProxies` always ignore `X-Forwarded-For`. -/
 theorem extractTrustedClientIp_untrusted {Body : Type} (cfg : TrustedProxyConfig)
     (req : HttpRequest Body) (peerIp : String)
-    (hPeer : req.remoteAddr.bind stripAddressPort = some peerIp)
+    (hPeer : req.remoteAddr.bind parseCanonicalHostIp? = some peerIp)
     (hUntrusted : (cfg.trustedProxies.map normalizeIp).contains peerIp = false) :
     extractTrustedClientIp cfg req = some peerIp := by
   unfold extractTrustedClientIp
