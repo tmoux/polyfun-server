@@ -62,13 +62,14 @@ def prune [BEq Kid] (kr : KeyRing Kid SignKey VerifyKey) (kid : Kid) :
 def DistinctKids (kr : KeyRing Kid SignKey VerifyKey) : Prop :=
   (kr.activeKid :: kr.retiredKeys.map Prod.fst).Nodup
 
-/-- Decidable check that all key IDs in `xs` are pairwise distinct. -/
+/-- Internal decidable check that all key IDs in `xs` are pairwise distinct; kept public for
+`@[expose]` reduction of `hasDistinctKids`. -/
 def listNodupB [BEq Kid] : List Kid → Bool
   | [] => true
   | x :: xs => !xs.contains x && listNodupB xs
 
 /-- Soundness and completeness of `listNodupB`. -/
-theorem listNodupB_eq_true_iff [BEq Kid] [LawfulBEq Kid] (xs : List Kid) :
+private theorem listNodupB_eq_true_iff [BEq Kid] [LawfulBEq Kid] (xs : List Kid) :
     listNodupB xs = true ↔ xs.Nodup := by
   induction xs with
   | nil => simp [listNodupB]

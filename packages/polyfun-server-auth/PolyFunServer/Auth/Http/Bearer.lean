@@ -238,7 +238,9 @@ tokens. -/
 def parseAllowHeader (val : String) : List Std.Http.Method :=
   (val.splitOn ",").filterMap fun seg ↦ Std.Http.Method.ofString? seg.trimAscii.toString
 
-/-- Decode protocol-level authentication or routing errors from `authErrorHeader` when present. -/
+/-- Decode protocol-level authentication or routing errors from `authErrorHeader` when present.
+`some .policyError` intentionally maps to `.badToken` on the client ADT to keep `AuthError`
+unchanged (while the server emits HTTP `500` with `x-auth-error: policy_error`). -/
 def decodeAuthErrorHeader (authErrorHeader : String) (resp : HttpResponse HttpBody) :
     Option (AuthError String RouteError) :=
   match lookupHeader resp.headers authErrorHeader with

@@ -22,12 +22,13 @@ private structure CliCtx where
   uidRef : IO.Ref String
   client : VaultStoredClient
 private local instance pairCodec : TokenTextCodec (String × KeyedToken) where
-  toText := fun (uid, tok) ↦ s!"{uid}\n{tok.toText}\n"
-  ofText raw := match raw.trimAscii.toString.splitOn "\n" with
+  toText := fun (uid, tok) ↦
+    if isValidTokenString uid maxUsernameBytes then s!"{uid}\n{tok.toText}" else ""
+  ofText raw := match raw.splitOn "\n" with
     | [uid, tokText] =>
-      let uid := uid.trimAscii.toString
-      if uid.isEmpty then .error "empty user id in session file"
-      else (KeyedToken.ofText tokText.trimAscii.toString).mapError (s!"corrupted: {reprStr ·}")
+      if !isValidTokenString uid maxUsernameBytes then
+        .error "invalid user id in session file"
+      else (KeyedToken.ofText tokText).mapError (s!"corrupted: {reprStr ·}")
         |>.map (uid, ·)
     | _ => .error "invalid session file format"
 private def withClient (p : Parsed) (f : CliCtx → IO UInt32) : IO UInt32 := do
@@ -85,6 +86,8 @@ private def runLogin (p : Parsed) : IO UInt32 :=
       | .ok (.ok resp) =>
         let some tok ← mem.load
           | IO.eprintln "client error: login succeeded without session token"; return 1
+        if !isValidTokenString resp.userId maxUsernameBytes then
+          IO.eprintln "client error: invalid user id returned by server"; return 1
         ctx.pairJar.save (resp.userId, tok)
         IO.println s!"password verified for {resp.userId}; run `mfa <code>` next"; return 0
       | .ok (.error err) => IO.eprintln s!"login failed: {reprStr err}"; return 1

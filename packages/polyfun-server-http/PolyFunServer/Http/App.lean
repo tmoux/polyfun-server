@@ -223,7 +223,7 @@ def parseRetryAfterSeconds? (raw : String) : Option Nat :=
   (parseStrictNat raw.trimAscii.toString).toOption
 
 /-- Derive a flat public client for a stateless endpoint. -/
-private def toFlatPublicEndpoint {err : Type} {m : Type → Type v}
+private def toPublicEndpoint {err : Type} {m : Type → Type v}
     [Monad m] (ep : Endpoint PUnit PUnit) (onDecode : Std.Http.Status → DecodeError → err)
     (wire : Handler (ExceptT err m) (HttpWire HttpBody)) (pfx : List String := []) :
     ep.Handler (fun β ↦ m (Except err β)) :=
@@ -243,7 +243,7 @@ def toPublicClientAux {err : Type} {m : Type → Type v}
     (api : ApiSpec PUnit PUnit) → (pfx : List String) →
     (hff : api.isFocusFree = true := by rfl) → api.Server (fun β ↦ m (Except err β))
   | .empty, _, _ => PUnit.unit
-  | .ep e, pfx, _ => toFlatPublicEndpoint e onDecode wire pfx
+  | .ep e, pfx, _ => toPublicEndpoint e onDecode wire pfx
   | .alt l r, pfx, hff => by
     simp only [ApiSpec.isFocusFree, Bool.and_eq_true] at hff
     exact ⟨toPublicClientAux onDecode wire l pfx hff.1,

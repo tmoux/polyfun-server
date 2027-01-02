@@ -194,6 +194,11 @@ legacy_re = re.compile(
     r"|ServiceRuntimeConfig|SessionClientError|HasRateMatcher|verifyBiscuitToVerified"
     r"|biscuitVerifyEffectHandler|sodiumMacBackend|sodiumHmacSealer|sodiumKeyRingSealer"
     r"|consumeOnOkWith|spawnOnOkWith"
+    r"|WFFor|RecursiveSchema\.WF|ofRecPrism|JsonVal|encodeTaggedWith|decodeTaggedWith"
+    r"|encodeRecordMapWith|decodeRecordMapWith|WithStatus|EmptyRoutes|pubServer|sessServer"
+    r"|toVerifiedService|bearerClient_apply_bearerServer_apply|cookieClient_apply_cookieServer_ok"
+    r"|runTrace_admittedCost_le|runTrace_keyMonotone_admittedCost_le"
+    r"|runTrace_monotone_admittedCost_le"
     r"|Api\.Syntax|Api\.Middleware|Core\.TokenUsage|Schema\.UrlCodec"
     r"|Biscuit\.Sealer)\b"
     r"|(?<!Auth\.)\bHttp\.Codec\b|consumeOnOk\?|spawnOnOk\?|deriving[^\n]*\bHttpError\b"
@@ -257,6 +262,7 @@ for p in lean_files:
 md_legacy_re = re.compile(legacy_re.pattern + r"|\bClient\.lean\b")
 md_files = sorted(
     ([root / "README.md"] if (root / "README.md").exists() else [])
+    + list((root / "packages").glob("*/README.md"))
     + list((root / "examples").glob("*/README.md"))
 )
 for p in md_files:

@@ -1,7 +1,6 @@
 module
 
 public import PolyFunServer.Auth.Http.Cookie
-public import PolyFunServer.Auth.Http.Codec
 
 /-!
 # Trie-backed route mounting middleware (`mountMiddleware`)

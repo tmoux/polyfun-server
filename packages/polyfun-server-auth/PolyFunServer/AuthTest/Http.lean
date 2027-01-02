@@ -295,6 +295,13 @@ private def sessionClientSpec : Spec :=
         | .error (.requestError .forbidden) => true | _ => false)
       expect (match decodeBearerResponse bearerCfg SealedToken.textCodec r404 with
         | .error (.requestError .notFound) => true | _ => false)
+      let r500 := tagAuthError bearerCfg.toErrorConfig .policyError
+        (HttpError.internalServerError "policy boom")
+      shouldBe (AuthErrorTag.ofHeaderValue? "policy_error") (some .policyError)
+      shouldBe r500.status.toCode 500
+      shouldBe (lookupHeader r500.headers bearerCfg.authErrorHeader) (some "policy_error")
+      expect (match decodeAuthErrorHeader bearerCfg.authErrorHeader r500 with
+        | some (.badToken "policy boom") => true | _ => false)
       expect (publicApi.disjointWith sessionApi && !sessionApi.disjointWith sessionApi)
 
 abbrev ownedCheckEp : Endpoint String :=

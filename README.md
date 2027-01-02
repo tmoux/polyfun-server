@@ -26,7 +26,7 @@ polyfun-server-core
 
 - `packages/polyfun-server-schema` (`PolyFunServer.Schema`):
   - Closed `Type 0` wire schema universe (`Scalar`, `Schema` / `Entries` using `List.Pairwise`,
-    `Schema.WFFor` / `Entries.WFFor` parameterized by `JsonOptions`), tail-recursive
+    `Schema.isWFFor` / `Entries.isWFFor` parameterized by `JsonOptions`), tail-recursive
     RFC 3986 percent-encoding, path-segment, and base64url codecs (`TextCodec.lean`), unified
     canonical JSON codec (`encodeJsonWith` / `decodeJsonWith` with `TagStyle` and `OptionStyle`),
     verified unified binary codec (`encodeBinary` / `decodeBinary` / `decodeBinaryBounded` with
@@ -34,8 +34,8 @@ polyfun-server-core
     `WireCodec` / `Lawful*` / `Wire` classes with `NonEmptyString` / `BoundedString` /
     `NoNulString` and `ofPrism` / `ofRetraction` combinators,
     `deriving WireCodec, LawfulWireCodec, Wire` handlers, `Std.ExtTreeMap`-backed canonical
-    `StringMap α`, canonical recursive `WireVal` and `RecursiveSchema` (with `RecursiveSchema.WF`,
-    `WireCodec.ofRecPrism`, and `LawfulWireCodec.ofRecPrism`), and round-trip soundness theorems.
+    `StringMap α`, canonical recursive `WireVal` and `RecursiveSchema` (with `RecursiveSchema.isWF`,
+    `WireCodec.ofDynamicPrism`, and `LawfulWireCodec.ofDynamicPrism`), and round-trip soundness theorems.
 - `packages/polyfun-server-core` (`PolyFunServer.Core`):
   - `Usage` (`borrow` / `spawn` / `consume`), `IPFunctor.focus` optics (`focusSigmaLens`,
     `focusReindexing`, `Lens.toSigmaLens`, `Reindexing.toSigmaLens`, `sumSigmaEquiv`),
@@ -90,7 +90,7 @@ polyfun-server-core
     `HttpWire`) over `Std.Http.Method` and `Std.Http.Status`, typed response &
     error codecs (`ErrorStatus`, `ResponseCodec`,
     `LawfulResponseCodec`, `WithHeader`, `AtStatus`,
-    `Created`, `Accepted`, `NoContent`, `WithStatus`, `PlainText` with
+    `Created`, `Accepted`, `NoContent`, `PlainText` with
     `Coe String PlainText`, `HttpError` (with `deriving ErrorStatus`),
     `RouteError.unauthorized` / `.forbidden`), modular first-class combinator DSL
     (`Wire`, `Error`, `Form`, `Multipart`, `Response`, `Negotiation`,
@@ -108,8 +108,8 @@ polyfun-server-core
     `clientCodecMiddleware`, `wireBridge`, `ApiSpec.wellFormedAt`,
     `ApiSpec.toOpenProtocol`), `Lawful` typeclass with `api_lawful` tactic,
     opt-in static introspection (`PolyFunServer.Api.Introspect`:
-    `formatRouteTable`, Draft 2020-12 JSON Schema, `OpenApiSecurity`, manifest,
-    DOT/Mermaid export), and split soundness modules (`Soundness.Parts`,
+    `formatRouteTable`, Draft 2020-12 JSON Schema, `ResponseSchema.toJson`, OpenAPI 3.1.0
+    (`OpenApiSecurity`), DOT/Mermaid export), and split soundness modules (`Soundness.Parts`,
     `Soundness.Route`, `Soundness.Middleware`).
 - `packages/polyfun-server-http` (`PolyFunServer.Http`, `PolyFunServer.Http.OpenApi`):
   - Re-exports `PolyFunServer.Schema` and `PolyFunServer.Api`.
@@ -150,10 +150,11 @@ polyfun-server-core
     for `SealedToken` / `KeyedToken`, `AuthErrorConfig` (with `AuthErrorTag.policyError`),
     shared `HttpTokenTransport` and `decodeAuthErrorHeader`, RFC 9110
     `Authorization: Bearer` middleware (`bearerServerMiddleware`,
-    `bearerClientMiddleware`, `bearerClient_apply_bearerServer_apply`), RFC 6265
+    `bearerClientMiddleware`, `bearerClient_wrap_bearerServer_wrap` /
+    `bearerClient_wrap_bearerServer_ok`), RFC 6265
     session-cookie middleware (`CookieConfig`, `SameSite`, `CookieAttrs`,
     `SetCookie`, `cookieServerMiddleware`, `cookieClientMiddleware`,
-    `cookieClient_apply_cookieServer_ok`), flat `ResponseFamily`- and
+    `cookieClient_wrap_cookieServer_ok`), flat `ResponseFamily`- and
     `Transition`-driven `ServiceClient` / `StoredServiceClient` with
     `AuthClientError`, `PureSessionClientError`, `VerifiedService.Client` /
     `.StoredClient`, `TokenJar` (`memory`, `0600` `atomicFile`),
@@ -171,8 +172,9 @@ polyfun-server-core
   - Rate-limiting middleware `throttle` over `RateLimitE` (`throttle_unkeyed`,
     `throttle_keyed`, `throttle_allow`, `throttle_deny`, `throttle_withinCharge`)
     and pure fixed-window reference backend `FixedWindow` (`RateDecision`,
-    `step_allow_iff`, `step_deny_iff`, `runTrace_admittedCost_le`,
-    `runTrace_keyMonotone_admittedCost_le`, `runTrace_monotone_admittedCost_le`).
+    `step_allow_iff`, `step_deny_iff`, `FixedWindow.admittedCostInWindow_runTrace_le`,
+    `FixedWindow.admittedCostInWindow_runTrace_le_of_keyMonotone`,
+    `FixedWindow.admittedCostInWindow_runTrace_le_of_monotone`).
   - `PolyFunServer.Throttle.Http`: HTTP adapter (`HttpThrottleConfig`,
     `RateLimitConfig` with `limit`/`windowMs`/`maxKeys`, `HasRateLimitMatcher`,
     `HttpApp.withRateLimit`, `HttpApp.withRateLimitFor`,

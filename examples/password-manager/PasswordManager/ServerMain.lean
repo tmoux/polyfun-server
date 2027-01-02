@@ -35,11 +35,18 @@ private def parseRetiredSecret (raw : String) : Except String (String × ByteArr
     else
       .ok (kid, bytes)
 
+private def findDupKeyId : List String → Option String
+  | [] => none
+  | k :: rest => if rest.contains k then some k else findDupKeyId rest
+
 private def buildKeyRing (activeKid : String) (activeKey : ByteArray)
     (retired : List (String × ByteArray)) : Except String HmacKeyRing :=
-  match KeyRing.ofEntries? activeKid activeKey retired with
-  | some kr => .ok kr
-  | none => .error "duplicate signing key ID in key ring"
+  match findDupKeyId (activeKid :: retired.map Prod.fst) with
+  | some dup => .error s!"duplicate signing key ID '{dup}'"
+  | none =>
+    match KeyRing.ofEntries? activeKid activeKey retired with
+    | some kr => .ok kr
+    | none => .error "duplicate signing key ID in key ring"
 
 private def resolveKeyRing (keyId : String) (secret? : Option String) (ephemeral : Bool)
     (retired : List (String × ByteArray)) : IO (Except String HmacKeyRing) := do

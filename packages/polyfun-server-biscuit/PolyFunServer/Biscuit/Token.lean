@@ -9,8 +9,9 @@ Integrates `biscuit-lean` as a pluggable asymmetric, offline-attenuatable token 
 depending on HTTP or API packages:
 
 * `BiscuitToken` with kernel-verified base64url text codec (`ofText_toText`),
-  `BiscuitToken.textCodec` (plus default `TokenTextCodec BiscuitToken` instance), and
-  `BiscuitToken.textCodecBounded`.
+  bounded default `instance : TokenTextCodec BiscuitToken` (via
+  `BiscuitToken.textCodecBounded defaultMaxBiscuitTextBytes`), explicit unbounded
+  `BiscuitToken.textCodec`, and `BiscuitToken.textCodecBounded`.
 * `BiscuitPublicKeyRing` / `BiscuitKeyRing` specializing `PolyFunServer.Seal.KeyRing`
   via `HasVerifyKey KeyPair PublicKey`.
 * Structured `DatalogValue` (including `.date`) and `DatalogFact` injection without text parsing.
@@ -31,6 +32,10 @@ open _root_.Biscuit.Crypto _root_.Biscuit.Datalog _root_.Biscuit.Datalog.Parser
 open _root_.Biscuit.Format _root_.Biscuit.Format.Protobuf
 
 export PolyFunServer.Seal (TokenTextCodec)
+
+/-- Default maximum encoded text length (in UTF-8 bytes) accepted before base64url decoding by
+the default `TokenTextCodec BiscuitToken` instance and Biscuit HTTP middlewares. -/
+def defaultMaxBiscuitTextBytes : Nat := 8192
 
 /-- Serialized Biscuit wire token. -/
 structure BiscuitToken where
@@ -54,12 +59,12 @@ def ofText (s : String) : Except PolyFunServer.Schema.DecodeError BiscuitToken :
   simp [ofText, toText, PolyFunServer.Schema.base64UrlDecode_base64UrlEncode,
     Functor.map, Except.map]
 
-/-- Canonical HTTP header text codec for `BiscuitToken`. -/
+/-- Unbounded canonical HTTP header text codec for `BiscuitToken`.
+Prefer `BiscuitToken.textCodecBounded` (or the bounded default `TokenTextCodec BiscuitToken`
+instance) on untrusted wire inputs. -/
 @[instance_reducible] def textCodec : TokenTextCodec BiscuitToken where
   toText := BiscuitToken.toText
   ofText s := (BiscuitToken.ofText s).mapError reprStr
-
-instance : TokenTextCodec BiscuitToken := BiscuitToken.textCodec
 
 instance : BiscuitToken.textCodec.Lawful where
   ofText_toText t := by
@@ -75,6 +80,9 @@ base64url decoding. -/
       .error s!"Biscuit token exceeds maximum encoded length ({maxTextBytes} bytes)"
     else
       (BiscuitToken.ofText s).mapError reprStr
+
+instance : TokenTextCodec BiscuitToken :=
+  BiscuitToken.textCodecBounded defaultMaxBiscuitTextBytes
 
 end BiscuitToken
 

@@ -291,7 +291,10 @@ def extractCookieToken {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCo
       | .ok tok => .ok ⟨{ resp with headers := stripped }, some tok⟩
       | .error msg => .error (.badToken s!"malformed response token: {msg}")
 
-/-- `HttpTokenTransport` for RFC 6265 `Cookie` / `Set-Cookie` session transport. -/
+/-- `HttpTokenTransport` for RFC 6265 `Cookie` / `Set-Cookie` session transport.
+Callers decoding responses directly should use `decodeCookieResponse` (which rejects invalid
+`cfg` before checking `authErrorHeader`), whereas `cookieClientLens` and `cookieClientMiddleware`
+already route through `decodeCookieResponse`. -/
 def CookieConfig.transport {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
     HttpTokenTransport Tok where
   errorCfg := cfg.toErrorConfig

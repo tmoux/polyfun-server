@@ -173,25 +173,6 @@ theorem splitCharsOn_intercalate (sep : Char) (xss : List (List Char))
     splitCharsOn sep (List.intercalate [sep] xss) = xss := by
   simpa [splitCharsOn] using splitCharsOnAux_intercalate sep xss [] hne h
 
-private theorem exceptListMapMOk {α β ε : Type}
-    (enc : α → β) (dec : β → Except ε α) {xs : List α}
-    (h : ∀ x ∈ xs, dec (enc x) = .ok x) :
-    (xs.map enc).mapM dec = .ok xs := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx := h x List.mem_cons_self
-      have hxs := ih fun y hy ↦ h y (List.mem_cons_of_mem x hy)
-      simp [List.mapM_cons, hx, hxs, bind, Except.bind, pure, Except.pure]
-
-private theorem exceptArrayMapMOk {α β ε : Type}
-    (enc : α → β) (dec : β → Except ε α) {xs : Array α}
-    (h : ∀ x ∈ xs, dec (enc x) = .ok x) :
-    (xs.map enc).mapM dec = .ok xs := by
-  rw [Array.mapM_eq_mapM_toList, Array.toList_map,
-    exceptListMapMOk enc dec (fun x hx ↦ h x (by simpa using hx))]
-  rfl
-
 /-- `parsePathSegments` is an exact left inverse of `renderPathSegments` on all segment lists. -/
 @[simp] theorem parsePathSegments_renderPathSegments (segs : List String) :
     parsePathSegments (renderPathSegments segs) = .ok segs := by
@@ -209,7 +190,7 @@ private theorem exceptArrayMapMOk {α β ε : Type}
       simpa [percentEncode] using slash_not_mem_percentEncodeBytes orig.toUTF8.data.toList
     simp only [hlist]
     rw [splitCharsOn_intercalate '/' _ (by simp) hnoSlash, List.map_map]
-    exact exceptListMapMOk
+    exact SchemaInternal.except_list_mapM_map_ok
       (fun orig : String ↦ (percentEncode orig).toList)
       (fun cs ↦ percentDecode (String.ofList cs))
       (fun orig _ ↦ by simp [String.ofList_toList])
@@ -560,7 +541,7 @@ theorem Schema.decodeJsonWith_encodeJsonWith (opts : JsonOptions) :
         simp only [Schema.decodeJsonWith, hwf', Bool.false_eq_true, ↓reduceIte]
         rw [← hj, Schema.decodeJsonWith_encodeJsonWith opts inner hwf v]; rfl
   | .array elem, hwf, _ =>
-    exceptArrayMapMOk (elem.encodeJsonWith opts) (elem.decodeJsonWith opts)
+    SchemaInternal.except_array_mapM_map_ok (elem.encodeJsonWith opts) (elem.decodeJsonWith opts)
       fun x _ ↦ Schema.decodeJsonWith_encodeJsonWith opts elem hwf x
   | .dict val, hwf, mp => by
     simp only [Schema.isWFFor] at hwf

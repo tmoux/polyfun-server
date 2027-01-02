@@ -32,10 +32,6 @@ open _root_.Biscuit.Crypto
 with `400 Bad Request` (no silent truncation). -/
 def defaultMaxHttpSegments : Nat := 64
 
-/-- Default maximum encoded Bearer token length (in UTF-8 bytes) accepted before base64url
-decoding in Biscuit HTTP middlewares. -/
-def defaultMaxBiscuitTextBytes : Nat := 8192
-
 /-- Canonical uppercase HTTP method name for Datalog facts. -/
 def httpMethodName (m : Std.Http.Method) : String :=
   (toString m).toUpper

@@ -2,7 +2,6 @@ module
 
 public import PolyFunServer.Http.App
 public import PolyFunServer.Api.Introspect
-public import PolyFunServer.Api.Verify
 
 /-!
 # Opt-in OpenAPI 3.1.0 mounting for `HttpApp` (`PolyFunServer.Http.OpenApi`)

@@ -110,9 +110,9 @@ def mergeInternalTagRecord (tagField tag : String) (rawSchema : Json)
     | _, _ => none
   | _ => none
 
-/-- Construct an internally tagged union branch matching `Entries.encodeTaggedWith` for `.internal`.
-Record variants merge `tagField` into their object schema; all other variants fall back to
-`{tagField: {"const": tag}, "value": rawSchema}`. -/
+/-- Construct an internally tagged union branch matching `Entries.encodeTaggedJsonWith` for
+`.internal`. Record variants merge `tagField` into their object schema; all other variants fall
+back to `{tagField: {"const": tag}, "value": rawSchema}`. -/
 def mkInternalTaggedBranch (tagField tag : String) (inner : Schema) (rawSchema : Json)
     (desc? : Option String := none) : Json :=
   match inner.unwrapNamed with

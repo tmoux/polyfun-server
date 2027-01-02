@@ -7,7 +7,7 @@ import PolyFunServer.Api.Introspect
 
 Exercises route-table pretty-printing, Draft 2020-12 JSON Schema export for all `Schema` and
 `ResponseSchema` variants (including nested `.named`, `.tagged .nil`, `.option (.scalar .unit)`,
-and field docstrings overriding type docstrings), service JSON manifest generation,
+and field docstrings overriding type docstrings), OpenAPI 3.1.0 document generation,
 `activeRoutesFrom`, and DOT/Mermaid state-machine graph export (including collision-free IDs,
 reserved keywords, and special-character escaping).
 -/
@@ -162,8 +162,8 @@ private def recordAndUnionSpec : Spec :=
         (ResponseSchema.toJson (.fallible (.scalar .string) (.json (.scalar .nat)))).compress
         "\"error\"")
 
-private def manifestAndTableSpec : Spec :=
-  describe "Route table, JSON manifest, and active routes" do
+private def openApiAndTableSpec : Spec :=
+  describe "Route table, OpenAPI 3.1.0, and active routes" do
     it "formats empty and populated route tables" do
       let emptyTbl := (ApiSpec.empty : ApiSpec Phase).formatRouteTable
       expect (containsSubstr emptyTbl "METHOD" && (emptyTbl.splitOn "\n").length == 1)
@@ -293,7 +293,7 @@ private def encodingOptionsSpec : Spec :=
         (Schema.toJsonSchema (.option (.scalar .string)) { optionStyle := .wrapped }).compress
       expect (containsSubstr wrapTxt "\"anyOf\"" && containsSubstr wrapTxt "\"some\"" &&
         containsSubstr wrapTxt "\"additionalProperties\":false")
-    it "propagates options through named records, ResponseSchema, and manifests" do
+    it "propagates options through named records, ResponseSchema, and OpenAPI documents" do
       expect (namedInternalUnion.isWFFor { tagStyle := .internal "kind" })
       let txt := (Schema.toJsonSchema namedInternalUnion { tagStyle := .internal "kind" }).compress
       expect (containsSubstr txt "\"title\":\"User\"" &&
@@ -402,7 +402,7 @@ def spec : Spec :=
   describe "Introspect" do
     scalarAndOptionSpec
     recordAndUnionSpec
-    manifestAndTableSpec
+    openApiAndTableSpec
     graphSpec
     dynamicAndPointerSpec
     encodingOptionsSpec

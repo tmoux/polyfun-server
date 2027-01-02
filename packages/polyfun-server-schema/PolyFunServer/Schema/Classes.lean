@@ -383,8 +383,10 @@ instance {α : Type} [inst : WireCodec α] [law : LawfulWireCodec α] :
     | none   => rfl
     | some x => by simp [WireCodec.ofWire, WireCodec.toWire, law.ofWire_toWire, Except.map]
 
+namespace SchemaInternal
+
 /-- Helper proving membership-scoped `List.mapM` over `Except` recovers inputs. -/
-private theorem except_list_mapM_map_ok {α β ε : Type}
+theorem except_list_mapM_map_ok {α β ε : Type}
     (enc : α → β) (dec : β → Except ε α) {xs : List α}
     (h : ∀ x ∈ xs, dec (enc x) = .ok x) :
     (xs.map enc).mapM dec = .ok xs := by
@@ -396,13 +398,15 @@ private theorem except_list_mapM_map_ok {α β ε : Type}
       simp [List.mapM_cons, hx, hxs, bind, Except.bind, pure, Except.pure]
 
 /-- Helper proving membership-scoped `Array.mapM` over `Except` recovers inputs. -/
-private theorem except_array_mapM_map_ok {α β ε : Type}
+theorem except_array_mapM_map_ok {α β ε : Type}
     (enc : α → β) (dec : β → Except ε α) {xs : Array α}
     (h : ∀ x ∈ xs, dec (enc x) = .ok x) :
     (xs.map enc).mapM dec = .ok xs := by
   rw [Array.mapM_eq_mapM_toList, Array.toList_map,
     except_list_mapM_map_ok enc dec (fun x hx ↦ h x (by simpa using hx))]
   rfl
+
+end SchemaInternal
 
 instance {α : Type} [inst : WireCodec α] : WireCodec (List α) where
   schema := .array inst.schema
@@ -413,7 +417,7 @@ instance {α : Type} [inst : WireCodec α] [law : LawfulWireCodec α] :
     LawfulWireCodec (List α) where
   wf := law.wf
   ofWire_toWire _ :=
-    except_list_mapM_map_ok inst.toWire inst.ofWire fun x _ ↦ law.ofWire_toWire x
+    SchemaInternal.except_list_mapM_map_ok inst.toWire inst.ofWire fun x _ ↦ law.ofWire_toWire x
 
 instance {α : Type} [inst : WireCodec α] : WireCodec (Array α) where
   schema := .array inst.schema
@@ -424,7 +428,7 @@ instance {α : Type} [inst : WireCodec α] [law : LawfulWireCodec α] :
     LawfulWireCodec (Array α) where
   wf := law.wf
   ofWire_toWire _ :=
-    except_array_mapM_map_ok inst.toWire inst.ofWire fun x _ ↦ law.ofWire_toWire x
+    SchemaInternal.except_array_mapM_map_ok inst.toWire inst.ofWire fun x _ ↦ law.ofWire_toWire x
 
 instance {α β : Type} [ia : WireCodec α] [ib : WireCodec β] : WireCodec (α × β) where
   schema := .record (.cons "fst" none ia.schema (.cons "snd" none ib.schema .nil))

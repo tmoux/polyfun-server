@@ -228,7 +228,7 @@ concurrent creates / flat `ServiceClient`, read-only attenuation (confirming den
 not burn parent), chained doc-scoped attenuation and Datalog injection resistance, time-bounded
 attenuation, sealing, `.spawn` delegation, split-key verifier enforcement, cascading revocation,
 zero-downtime key rotation and pruning, rate limiting (`429 Retry-After`), and static
-route/manifest/Mermaid export.
+route/OpenAPI 3.1.0/Mermaid export.
 
 ## Step-by-Step Walkthrough
 
