@@ -6,7 +6,7 @@ import PolyFunServer.Seal
 # Property-based tests for `PolyFunServer.Seal`
 
 Exercises `Plausible.Testable.checkIO` with fixed CI seeds over `SealedToken` / `KeyedToken`
-text codecs (round-trips and arbitrary-string fuzzing) and `KeyRing` operations.
+text codecs (round-trips and arbitrary-string fuzzing) and `HmacKeyRing` operations.
 -/
 
 namespace PolyFunServer.SealTest.Property
@@ -66,7 +66,7 @@ private def tokenRoundTripSpec : Spec :=
         (seed := 2003) (numInst := 200) (maxSize := 64)
 
 private def checkKeyRingRotate (k1 k2 : String) (b1 b2 : List UInt8) : Bool :=
-  let kr := KeyRing.single k1 ⟨b1.toArray⟩
+  let kr := HmacKeyRing.single k1 ⟨b1.toArray⟩
   match kr.rotate? k2 ⟨b2.toArray⟩ with
   | none => k1 == k2
   | some kr' =>
@@ -77,17 +77,17 @@ private def checkKeyRingRotate (k1 k2 : String) (b1 b2 : List UInt8) : Bool :=
     (kr'.prune k1).lookup k1 == none
 
 private def keyRingPropSpec : Spec :=
-  describe "KeyRing properties" do
+  describe "HmacKeyRing properties" do
     it "preserves active and distinct retired keys across rotate? and prune" do
       checkPlausible
         (∀ (k1 k2 : String) (b1 b2 : List UInt8), checkKeyRingRotate k1 k2 b1 b2 = true)
         (seed := 2004) (numInst := 200) (maxSize := 24)
-    it "constantTimeEq agrees with ByteArray BEq" do
+    it "PureHmac.constantTimeEq agrees with ByteArray BEq" do
       checkPlausible
         (∀ (a b : List UInt8),
           let ba : ByteArray := ⟨a.toArray⟩
           let bb : ByteArray := ⟨b.toArray⟩
-          constantTimeEq ba bb == (ba == bb))
+          PureHmac.constantTimeEq ba bb == (ba == bb))
         (seed := 2005) (numInst := 200) (maxSize := 32)
 
 /-- `LSpec` property-based test suite for `PolyFunServer.Seal`. -/

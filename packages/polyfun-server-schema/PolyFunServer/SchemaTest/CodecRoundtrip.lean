@@ -14,7 +14,7 @@ namespace PolyFunServer.SchemaTest.CodecRoundtrip
 
 open Lean LSpec
 open PolyFunServer.Schema
-open scoped PolyFunServer.Schema.ExceptSchema
+open scoped PolyFunServer.Schema.ExceptWire
 
 private def isOkEq {α : Type} [BEq α] : Except DecodeError α → α → Bool
   | .ok a, b    => a == b
@@ -85,8 +85,9 @@ structure UserId where
   raw : Nat
   deriving DecidableEq, Repr, BEq
 
-instance : HasAtom UserId := HasAtom.ofRetraction UserId.raw UserId.mk
-instance : LawfulHasAtom UserId := LawfulHasAtom.ofRetraction UserId.raw UserId.mk fun _ ↦ rfl
+instance : ScalarCodec UserId := ScalarCodec.ofRetraction UserId.raw UserId.mk
+instance : LawfulScalarCodec UserId :=
+  LawfulScalarCodec.ofRetraction UserId.raw UserId.mk fun _ ↦ rfl
 
 /-- Sample validated non-empty string newtype. -/
 structure NonEmptyName where
@@ -94,8 +95,8 @@ structure NonEmptyName where
   val : String
   deriving DecidableEq, Repr, BEq
 
-instance : HasSchema NonEmptyName :=
-  HasSchema.ofPrism NonEmptyName.val fun s ↦
+instance : WireCodec NonEmptyName :=
+  WireCodec.ofPrism NonEmptyName.val fun s ↦
     if s.isEmpty then .error (.invalidValue "empty name") else .ok ⟨s⟩
 
 private abbrev SamplePayload :=
@@ -109,55 +110,72 @@ private def eqExceptEmpty (a b : Except Empty String) : Bool :=
 private def optionNumericSpec : Spec :=
   describe "JSON Option and numeric codecs" do
     it "encodes Option and nested Option distinctly" do
-      expect (HasSchema.encodeJson (none : Option String) == Json.null)
-      expect (HasSchema.encodeJson (some "hi" : Option String) == Json.str "hi")
-      expect (isOkEq (HasSchema.decodeJson (α := Option String) Json.null) none)
-      expect (isOkEq (HasSchema.decodeJson (α := Option String) (Json.str "hi")) (some "hi"))
+      expect (WireCodec.encodeJson (none : Option String) == Json.null)
+      expect (WireCodec.encodeJson (some "hi" : Option String) == Json.str "hi")
+      expect (isOkEq (WireCodec.decodeJson (α := Option String) Json.null) none)
+      expect (isOkEq (WireCodec.decodeJson (α := Option String) (Json.str "hi")) (some "hi"))
       let optOptCases : List (Option (Option String)) :=
         [none, some none, some (some ""), some (some "hi")]
       for x in optOptCases do
-        expect (isOkEq (HasSchema.decodeJson (HasSchema.encodeJson x)) x)
-      expect (HasSchema.encodeJson (none : Option (Option String)) !=
-        HasSchema.encodeJson (some none : Option (Option String)))
-      expect (isOkEq (HasSchema.decodeJson (α := Option Unit)
-        (HasSchema.encodeJson (none : Option Unit))) none)
-      expect (isOkEq (HasSchema.decodeJson (α := Option Unit)
-        (HasSchema.encodeJson (some () : Option Unit))) (some ()))
-      expect (HasSchema.encodeJson (none : Option Unit) !=
-        HasSchema.encodeJson (some () : Option Unit))
+        expect (isOkEq (WireCodec.decodeJson (WireCodec.encodeJson x)) x)
+      expect (WireCodec.encodeJson (none : Option (Option String)) !=
+        WireCodec.encodeJson (some none : Option (Option String)))
+      expect (isOkEq (WireCodec.decodeJson (α := Option Unit)
+        (WireCodec.encodeJson (none : Option Unit))) none)
+      expect (isOkEq (WireCodec.decodeJson (α := Option Unit)
+        (WireCodec.encodeJson (some () : Option Unit))) (some ()))
+      expect (WireCodec.encodeJson (none : Option Unit) !=
+        WireCodec.encodeJson (some () : Option Unit))
     it "round-trips arbitrary-precision Nat/Int and USize" do
       let bigNat : Nat := 123456789012345678901234567890
       let bigInt : Int := -987654321098765432109876543210
-      expect (isOkEq (HasSchema.decodeJson (α := Nat) (HasSchema.encodeJson bigNat)) bigNat)
-      expect (isOkEq (HasSchema.decodeJson (α := Int) (HasSchema.encodeJson bigInt)) bigInt)
-      expect (isOkEq (HasAtom.decodeText (α := USize) (HasAtom.encodeText (12345 : USize))) 12345)
+      expect (isOkEq (WireCodec.decodeJson (α := Nat) (WireCodec.encodeJson bigNat)) bigNat)
+      expect (isOkEq (WireCodec.decodeJson (α := Int) (WireCodec.encodeJson bigInt)) bigInt)
+      expect (isOkEq (ScalarCodec.decodeText (α := USize)
+        (ScalarCodec.encodeText (12345 : USize))) 12345)
 
 private def newtypeCompoundSpec : Spec :=
   describe "JSON newtype, refined, and compound codecs" do
     it "round-trips and validates newtypes and refined types" do
-      expect (isOkEq (HasAtom.decodeText (α := UserId) (HasAtom.encodeText (⟨42⟩ : UserId))) ⟨42⟩)
-      expect (isOkEq (HasSchema.decodeJson (α := NonEmptyName)
-        (HasSchema.encodeJson (⟨"alice"⟩ : NonEmptyName))) ⟨"alice"⟩)
-      expect (HasSchema.decodeJson (α := NonEmptyName) (Json.str "") matches
+      expect (isOkEq (ScalarCodec.decodeText (α := UserId)
+        (ScalarCodec.encodeText (⟨42⟩ : UserId))) ⟨42⟩)
+      expect (isOkEq (WireCodec.decodeJson (α := NonEmptyName)
+        (WireCodec.encodeJson (⟨"alice"⟩ : NonEmptyName))) ⟨"alice"⟩)
+      expect (WireCodec.decodeJson (α := NonEmptyName) (Json.str "") matches
         .error (.invalidValue _))
-      expect (isOkEq (HasSchema.decodeJson (α := Fin 3)
-        (HasSchema.encodeJson (⟨2, by decide⟩ : Fin 3))) ⟨2, by decide⟩)
-      expect (HasSchema.decodeJson (α := Fin 3) (Json.num 3) matches .error (.invalidValue _))
-      expect (isOkEq (HasSchema.decodeJson (α := PositiveCents)
-        (HasSchema.encodeJson (⟨500, by decide⟩ : PositiveCents))) ⟨500, by decide⟩)
-      expect (HasSchema.decodeJson (α := PositiveCents) (Json.num 0) matches
+      expect (isOkEq (WireCodec.decodeJson (α := Fin 3)
+        (WireCodec.encodeJson (⟨2, by decide⟩ : Fin 3))) ⟨2, by decide⟩)
+      expect (WireCodec.decodeJson (α := Fin 3) (Json.num 3) matches .error (.invalidValue _))
+      expect (isOkEq (WireCodec.decodeJson (α := PositiveCents)
+        (WireCodec.encodeJson (⟨500, by decide⟩ : PositiveCents))) ⟨500, by decide⟩)
+      expect (WireCodec.decodeJson (α := PositiveCents) (Json.num 0) matches
         .error (.invalidValue _))
     it "round-trips compound Except/Array/Prod/Sum payloads" do
       let sampleVal : SamplePayload :=
         .ok #[(1, .inl true), (2, .inr none), (3, .inr (some none)), (4, .inr (some (some "ok")))]
       expect (isOkBy eqExcept
-        (HasSchema.decodeJson (α := SamplePayload) (HasSchema.encodeJson sampleVal)) sampleVal)
+        (WireCodec.decodeJson (α := SamplePayload) (WireCodec.encodeJson sampleVal)) sampleVal)
       expect (isOkBy eqExcept
-        (HasSchema.decodeJson (α := SamplePayload)
-          (HasSchema.encodeJson (Except.error "boom" : SamplePayload))) (Except.error "boom"))
+        (WireCodec.decodeJson (α := SamplePayload)
+          (WireCodec.encodeJson (Except.error "boom" : SamplePayload))) (Except.error "boom"))
       expect (isOkBy eqExceptEmpty
-        (HasSchema.decodeJson (α := Except Empty String)
-          (HasSchema.encodeJson (Except.ok "pure" : Except Empty String))) (Except.ok "pure"))
+        (WireCodec.decodeJson (α := Except Empty String)
+          (WireCodec.encodeJson (Except.ok "pure" : Except Empty String))) (Except.ok "pure"))
+
+private def validatorSpec : Spec :=
+  describe "Pure scalar validators" do
+    it "validates natToInt64?, hasNoNul, and isValidTokenString" do
+      shouldBe (natToInt64? 0) (some 0)
+      shouldBe (natToInt64? Int64.maxValue.toNatClampNeg) (some Int64.maxValue)
+      expect (natToInt64? (Int64.maxValue.toNatClampNeg + 1)).isNone
+      expect (hasNoNul "hello")
+      expect (!hasNoNul "hel\x00lo")
+      expect (isValidTokenString "alice_42")
+      expect (!isValidTokenString "")
+      expect (!isValidTokenString "a b")
+      expect (!isValidTokenString "a\nb")
+      expect (!isValidTokenString "a\x00b")
+      expect (!isValidTokenString "abcdef" 3)
 
 /-- `LSpec` suite for `CodecRoundtrip`. -/
 def spec : Spec :=
@@ -166,14 +184,15 @@ def spec : Spec :=
     base64UrlSpec
     optionNumericSpec
     newtypeCompoundSpec
+    validatorSpec
 
--- Check `LawfulHasSchema` synthesis succeeds automatically for nested and empty types.
-example : LawfulHasSchema SamplePayload := inferInstance
-example : LawfulHasSchema PositiveCents := inferInstance
-example : LawfulHasSchema (Fin 3) := inferInstance
-example : LawfulHasSchema (Option (Option String)) := inferInstance
-example : LawfulHasSchema (Option Unit) := inferInstance
-example : LawfulHasSchema (Except Empty String) := inferInstance
-example : LawfulHasSchema USize := inferInstance
+-- Check `LawfulWireCodec` synthesis succeeds automatically for nested and empty types.
+example : LawfulWireCodec SamplePayload := inferInstance
+example : LawfulWireCodec PositiveCents := inferInstance
+example : LawfulWireCodec (Fin 3) := inferInstance
+example : LawfulWireCodec (Option (Option String)) := inferInstance
+example : LawfulWireCodec (Option Unit) := inferInstance
+example : LawfulWireCodec (Except Empty String) := inferInstance
+example : LawfulWireCodec USize := inferInstance
 
 end PolyFunServer.SchemaTest.CodecRoundtrip

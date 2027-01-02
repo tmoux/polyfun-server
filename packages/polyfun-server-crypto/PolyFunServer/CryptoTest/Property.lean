@@ -6,7 +6,7 @@ import PolyFunServer.Crypto
 # Property-based tests for `PolyFunServer.Crypto`
 
 Differentially verifies `libsodium` SHA-256, HMAC-SHA256, `constantTimeEq`, single-key `Sealer`,
-and rotating `KeyRing` sealers against the pure-Lean `PolyFunServer.Seal` implementations using
+and rotating `HmacKeyRing` sealers against the pure-Lean `PolyFunServer.Seal` implementations using
 `Plausible.Testable.checkIO` with fixed CI seeds.
 -/
 
@@ -28,37 +28,37 @@ private def checkPlausible (p : Prop) (seed : Nat) (numInst : Nat := 200) (maxSi
 private def checkHmacDiff (k msg : List UInt8) : Bool :=
   let kb : ByteArray := ⟨k.toArray⟩
   let mb : ByteArray := ⟨msg.toArray⟩
-  let exact := Sodium.hmacSha256 kb mb == hmacSha256 kb mb
+  let exact := Sodium.hmacSha256 kb mb == PureHmac.hmacSha256 kb mb
   let b0 := if h : 0 < kb.size then kb[0] else 0x55
   let b1 := if h : 0 < kb.size then kb[0] else 0xaa
   let k64 : ByteArray := ⟨Array.replicate 64 b0⟩
   let k65 : ByteArray := ⟨Array.replicate 65 b0⟩
   let k131 : ByteArray := ⟨Array.replicate 131 b1⟩
   exact &&
-    Sodium.hmacSha256 ByteArray.empty mb == hmacSha256 ByteArray.empty mb &&
-    Sodium.hmacSha256 k64 mb == hmacSha256 k64 mb &&
-    Sodium.hmacSha256 k65 mb == hmacSha256 k65 mb &&
-    Sodium.hmacSha256 k131 mb == hmacSha256 k131 mb
+    Sodium.hmacSha256 ByteArray.empty mb == PureHmac.hmacSha256 ByteArray.empty mb &&
+    Sodium.hmacSha256 k64 mb == PureHmac.hmacSha256 k64 mb &&
+    Sodium.hmacSha256 k65 mb == PureHmac.hmacSha256 k65 mb &&
+    Sodium.hmacSha256 k131 mb == PureHmac.hmacSha256 k131 mb
 
 private def checkSealerDiff (secretBytes : List UInt8) (n : Nat) (s : String) : Bool :=
   let secret : ByteArray := ⟨secretBytes.toArray⟩
   let codec := ByteCodec.binary (Nat × String)
   let pureS := Sealer.hmac secret codec
-  let sodS := sodiumHmacSealer secret codec
+  let sodS := Sealer.sodiumHmac secret codec
   let val := (n, s)
   (sodS.verify (pureS.mint val ())).toOption == some val &&
     (pureS.verify (sodS.mint val ())).toOption == some val
 
 private def checkKeyRingDiff (k1 k2 : String) (b1 b2 : List UInt8) (n : Nat) (s : String) : Bool :=
   let codec := ByteCodec.binary (Nat × String)
-  let kr1 := KeyRing.single k1 ⟨b1.toArray⟩
+  let kr1 := HmacKeyRing.single k1 ⟨b1.toArray⟩
   match kr1.rotate? k2 ⟨b2.toArray⟩ with
   | none => k1 == k2
   | some kr2 =>
     let pKr1 := Sealer.hmacKeyRing kr1 codec
     let pKr2 := Sealer.hmacKeyRing kr2 codec
-    let sKr2 := sodiumKeyRingSealer kr2 codec
-    let pruned := sodiumKeyRingSealer (kr2.prune k1) codec
+    let sKr2 := Sealer.sodiumHmacKeyRing kr2 codec
+    let pruned := Sealer.sodiumHmacKeyRing (kr2.prune k1) codec
     let t1 := pKr1.mint (n, s) ()
     let t2 := sKr2.mint (n + 1, s) ()
     (sKr2.verify t1).toOption == some (n, s) &&
@@ -72,24 +72,24 @@ def spec : Spec :=
       checkPlausible
         (∀ msg : List UInt8, Sodium.sha256 ⟨msg.toArray⟩ == SHA256.hash ⟨msg.toArray⟩)
         (seed := 6001) (numInst := 200) (maxSize := 96)
-    it "Sodium.hmacSha256 matches pure-Lean hmacSha256 across key lengths" do
+    it "Sodium.hmacSha256 matches PureHmac.hmacSha256 across key lengths" do
       checkPlausible
         (∀ (k msg : List UInt8), checkHmacDiff k msg = true)
         (seed := 6002) (numInst := 200) (maxSize := 80)
-    it "Sodium.constantTimeEq matches pure-Lean constantTimeEq and ByteArray BEq" do
+    it "Sodium.constantTimeEq matches PureHmac.constantTimeEq and ByteArray BEq" do
       checkPlausible
         (∀ (a b : List UInt8),
           let ba : ByteArray := ⟨a.toArray⟩
           let bb : ByteArray := ⟨b.toArray⟩
           Sodium.constantTimeEq ba ba &&
-            Sodium.constantTimeEq ba bb == constantTimeEq ba bb &&
+            Sodium.constantTimeEq ba bb == PureHmac.constantTimeEq ba bb &&
             Sodium.constantTimeEq ba bb == (ba == bb))
         (seed := 6003) (numInst := 200) (maxSize := 48)
-    it "Sealer.hmac and sodiumHmacSealer verify each other bidirectionally" do
+    it "Sealer.hmac and Sealer.sodiumHmac verify each other bidirectionally" do
       checkPlausible
         (∀ (secret : List UInt8) (n : Nat) (s : String), checkSealerDiff secret n s = true)
         (seed := 6004) (numInst := 200) (maxSize := 48)
-    it "rotating KeyRing sealers verify bidirectionally and reject pruned keys" do
+    it "rotating HmacKeyRing sealers verify bidirectionally and reject pruned keys" do
       checkPlausible
         (∀ (k1 k2 : String) (b1 b2 : List UInt8) (n : Nat) (s : String),
           checkKeyRingDiff k1 k2 b1 b2 n s = true)

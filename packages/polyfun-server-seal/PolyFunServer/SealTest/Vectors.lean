@@ -6,7 +6,7 @@ import PolyFunServer.Seal
 
 * SHA-256: FIPS 180-4 examples (empty string, `"abc"`, 448-bit, and 896-bit messages).
 * HMAC-SHA256: RFC 4231 test cases 1, 2, 3, 4, 5, 6, and 7.
-* `Sealer.hmac`, `KeyedToken`, `KeyRing`, `GenericKeyRing`, and `TokenTextCodec` round-trips.
+* `Sealer.hmac`, `KeyedToken`, `HmacKeyRing`, `KeyRing`, and `TokenTextCodec` round-trips.
 -/
 
 namespace PolyFunServer.SealTest.Vectors
@@ -49,8 +49,8 @@ def otherSealer : Sealer (Nat × Nat) SealedToken Unit (SealError DecodeError) :
 def unsignedPairSealer : Sealer (Nat × Nat) ByteArray Unit DecodeError :=
   Sealer.unsigned (ByteCodec.json (Nat × Nat))
 
-private def kr1 : KeyRing := KeyRing.single "k1" (utf8 "secret-key-one")
-private def kr2 : KeyRing := kr1.rotate "k2" (utf8 "secret-key-two")
+private def kr1 : HmacKeyRing := HmacKeyRing.single "k1" (utf8 "secret-key-one")
+private def kr2 : HmacKeyRing := kr1.rotate "k2" (utf8 "secret-key-two")
 
 private def binSealer1 : Sealer (Nat × Nat) KeyedToken Unit (SealError DecodeError) :=
   Sealer.hmacKeyRing kr1 (ByteCodec.binary (Nat × Nat))
@@ -69,10 +69,10 @@ private structure DemoPair where
 private instance : HasVerifyKey DemoPair Nat where
   verifyKey p := p.pk
 
-private def demoAsym1 : GenericKeyRing (Option UInt32) DemoPair Nat :=
-  GenericKeyRing.single (some 1) ⟨100, 10⟩
+private def demoAsym1 : KeyRing (Option UInt32) DemoPair Nat :=
+  KeyRing.single (some 1) ⟨100, 10⟩
 
-private def demoAsym2 : GenericKeyRing (Option UInt32) DemoPair Nat :=
+private def demoAsym2 : KeyRing (Option UInt32) DemoPair Nat :=
   demoAsym1.rotate (some 2) ⟨200, 20⟩
 
 private def hashVectorsSpec : Spec :=
@@ -90,25 +90,25 @@ private def hashVectorsSpec : Spec :=
       shouldBe (hex (SHA256.hash (utf8 msg896)))
         "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
     it "matches RFC 4231 HMAC-SHA256 cases 1 through 7" do
-      shouldBe (hex (hmacSha256 (rep 20 0x0b) (utf8 "Hi There")))
+      shouldBe (hex (PureHmac.hmacSha256 (rep 20 0x0b) (utf8 "Hi There")))
         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-      shouldBe (hex (hmacSha256 (utf8 "Jefe") (utf8 "what do ya want for nothing?")))
+      shouldBe (hex (PureHmac.hmacSha256 (utf8 "Jefe") (utf8 "what do ya want for nothing?")))
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-      shouldBe (hex (hmacSha256 (rep 20 0xaa) (rep 50 0xdd)))
+      shouldBe (hex (PureHmac.hmacSha256 (rep 20 0xaa) (rep 50 0xdd)))
         "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
       let k4 := unhex "0102030405060708090a0b0c0d0e0f10111213141516171819"
-      shouldBe (hex (hmacSha256 k4 (rep 50 0xcd)))
+      shouldBe (hex (PureHmac.hmacSha256 k4 (rep 50 0xcd)))
         "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
-      expect ((hex (hmacSha256 (rep 20 0x0c) (utf8 "Test With Truncation"))).startsWith
+      expect ((hex (PureHmac.hmacSha256 (rep 20 0x0c) (utf8 "Test With Truncation"))).startsWith
         "a3b6167473100ee06e0c796c2955552b")
-      shouldBe (hex (hmacSha256 (rep 131 0xaa)
+      shouldBe (hex (PureHmac.hmacSha256 (rep 131 0xaa)
           (utf8 "Test Using Larger Than Block-Size Key - Hash Key First")))
         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
       let msg7 :=
         "This is a test using a larger than block-size key and a larger " ++
         "than block-size data. The key needs to be hashed before being used " ++
         "by the HMAC algorithm."
-      shouldBe (hex (hmacSha256 (rep 131 0xaa) (utf8 msg7)))
+      shouldBe (hex (PureHmac.hmacSha256 (rep 131 0xaa) (utf8 msg7)))
         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
 
 private def sealerSpec : Spec :=
@@ -132,10 +132,10 @@ private def sealerSpec : Spec :=
       expect (KeyedToken.ofText s!"{badInner}.AA.AA").toOption.isNone
       expect (KeyedToken.ofText s!"{hugeKid}.AA.AA").toOption.isNone
       expect (KeyedToken.ofText hugeTok).toOption.isNone
-      expect (TokenTextCodec.keyedToken.ofText s!"{hugeKid}.AA.AA").toOption.isNone
-      expect (TokenTextCodec.keyedToken.ofText hugeTok).toOption.isNone
+      expect (TokenTextCodec.ofText (Tok := KeyedToken) s!"{hugeKid}.AA.AA").toOption.isNone
+      expect (TokenTextCodec.ofText (Tok := KeyedToken) hugeTok).toOption.isNone
       expect ((KeyedToken.ofText okTok.toText).toOption == some okTok)
-    it "supports KeyRing rotation, kid binding, and malformed rejection" do
+    it "supports HmacKeyRing rotation, kid binding, and malformed rejection" do
       expect (binSealer1.verify t1 matches .ok (10, 20))
       expect (binSealer2.verify t1 matches .ok (10, 20))
       expect (binSealer2.verify t2 matches .ok (30, 40))
@@ -151,7 +151,7 @@ private def sealerSpec : Spec :=
         expect (KeyedToken.ofText bad).toOption.isNone
 
 private def keyRingSpec : Spec :=
-  describe "KeyRing and GenericKeyRing" do
+  describe "HmacKeyRing and KeyRing" do
     it "rejects duplicate kids and supports pruning and TokenTextCodec" do
       expect (kr1.rotate? "k1" (utf8 "dup")).isNone
       expect (kr2.rotate? "k1" (utf8 "dup")).isNone
@@ -159,13 +159,13 @@ private def keyRingSpec : Spec :=
       expect ((kr2.prune "k1").lookup "k1").isNone
       shouldBe (demoAsym2.lookup (some 1)) (some 10)
       shouldBe (demoAsym2.lookup (some 2)) (some 20)
-      shouldBe (demoAsym2.toVerifyRing.lookup (some 1)) (some 10)
+      shouldBe (demoAsym2.toPublicRing.lookup (some 1)) (some 10)
       expect (demoAsym2.rotate? (some 1) ⟨300, 30⟩).isNone
       expect ((demoAsym2.prune (some 1)).lookup (some 1)).isNone
-      expect (KeyRing.ofEntries? "k1" (utf8 "a") [("k2", utf8 "b")]).isSome
-      expect (KeyRing.ofEntries? "k1" (utf8 "a") [("k1", utf8 "b")]).isNone
-      expect (KeyRing.ofEntries? "k1" (utf8 "a") [("k2", utf8 "b"), ("k2", utf8 "c")]).isNone
-      expect ((TokenTextCodec.keyedToken.ofText (TokenTextCodec.keyedToken.toText t1)).toOption ==
+      expect (HmacKeyRing.ofEntries? "k1" (utf8 "a") [("k2", utf8 "b")]).isSome
+      expect (HmacKeyRing.ofEntries? "k1" (utf8 "a") [("k1", utf8 "b")]).isNone
+      expect (HmacKeyRing.ofEntries? "k1" (utf8 "a") [("k2", utf8 "b"), ("k2", utf8 "c")]).isNone
+      expect ((TokenTextCodec.ofText (Tok := KeyedToken) (TokenTextCodec.toText t1)).toOption ==
         some t1)
 
 /-- `LSpec` suite for `PolyFunServer.Seal` vectors and round-trips. -/
@@ -187,14 +187,15 @@ example (t : SealedToken) : SealedToken.ofText t.toText = .ok t :=
 example (key : ByteArray) (codec : ByteCodec (Nat × Nat) DecodeError)
     (t : SealedToken) (c : Nat × Nat) :
     (Sealer.hmac key codec).verify t = .ok c ↔
-      t.tag = hmacSha256 key (Sealer.macInput t.payload) ∧ codec.decode t.payload = .ok c :=
+      t.tag = PureHmac.hmacSha256 key (Sealer.macInput t.payload) ∧
+        codec.decode t.payload = .ok c :=
   Sealer.hmac_verify_eq_ok_iff
 
 example (kid : String) (p₁ p₂ : ByteArray) :
     KeyedToken.macInput kid p₁ ≠ Sealer.macInput p₂ :=
-  KeyedToken.domain_separation_disjoint kid p₁ p₂
+  KeyedToken.macInput_ne_sealer_macInput kid p₁ p₂
 
-example (kr : KeyRing) (c : Nat × Nat) :
+example (kr : HmacKeyRing) (c : Nat × Nat) :
     (Sealer.hmacKeyRing kr (ByteCodec.binary (Nat × Nat))).verify
       ((Sealer.hmacKeyRing kr (ByteCodec.binary (Nat × Nat))).mint c ()) = .ok c :=
   Sealer.Lawful.verify_mint c ()
@@ -212,17 +213,17 @@ example (c : Nat × Nat) :
   Sealer.hmacKeyRing_rotate_verifies_old kr1 (utf8 "secret-key-two")
     (ByteCodec.binary (Nat × Nat)) (by decide) c
 
-example (kr : GenericKeyRing (Option UInt32) DemoPair Nat) (hd : kr.DistinctKids)
+example (kr : KeyRing (Option UInt32) DemoPair Nat) (hd : kr.DistinctKids)
     (kid : Option UInt32) : (kr.prune kid).DistinctKids :=
-  GenericKeyRing.distinctKids_prune kid hd
+  KeyRing.distinctKids_prune kid hd
 
 example {activeKid : String} {activeKey : ByteArray} {retired : List (String × ByteArray)}
-    {kr : KeyRing} (h : KeyRing.ofEntries? activeKid activeKey retired = some kr) :
+    {kr : HmacKeyRing} (h : HmacKeyRing.ofEntries? activeKid activeKey retired = some kr) :
     kr.DistinctKids :=
-  GenericKeyRing.distinctKids_of_ofEntries?_eq_some h
+  KeyRing.distinctKids_of_ofEntries?_eq_some h
 
 example (t : SealedToken) :
-    TokenTextCodec.sealedToken.ofText (TokenTextCodec.sealedToken.toText t) = .ok t :=
-  TokenTextCodec.Lawful.ofText_toText t
+    TokenTextCodec.ofText (TokenTextCodec.toText t) = .ok t :=
+  TokenTextCodec.Lawful.ofText_toText (codec := SealedToken.textCodec) t
 
 end PolyFunServer.SealTest.Vectors

@@ -1,6 +1,6 @@
 module
 
-public import PolyFunServer.Core.TokenUsage
+public import PolyFunServer.Core.Usage
 public import PolyFunServer.Core.Focus
 public import PolyFunServer.Core.Protocol
 public import PolyFunServer.Core.Session

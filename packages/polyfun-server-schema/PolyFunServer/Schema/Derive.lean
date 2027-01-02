@@ -4,24 +4,24 @@ public meta import Lean.Elab.Deriving.Basic
 public import PolyFunServer.Schema.Classes
 
 /-!
-# Deriving handlers for `HasSchema` and `LawfulHasSchema`
+# Deriving handlers for `WireCodec`, `LawfulWireCodec`, and `Wire`
 
-Automatically derives `HasSchema` and kernel-verified `LawfulHasSchema` instances for
+Automatically derives `WireCodec` and kernel-verified `LawfulWireCodec` instances for
 non-recursive, non-indexed `Type 0` structures and inductive types:
 
 * `structure` types derive named-field `Schema.record` schemas using the declared field names.
 * `inductive` types derive named-tag `Schema.tagged` schemas using the declared constructor names
   (with `.scalar .unit` for 0-argument constructors, the payload schema directly for 1-argument
   constructors, and a nested `Schema.record` for multi-argument constructors).
-* Polymorphic type parameters `(α : Type)` automatically receive `[HasSchema α]` (and
-  `[LawfulHasSchema α]` for `LawfulHasSchema`).
+* Polymorphic type parameters `(α : Type)` automatically receive `[WireCodec α]` (and
+  `[LawfulWireCodec α]` for `LawfulWireCodec`).
 
 Usage:
 ```lean
 structure User where
   name : String
   age : Nat
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 ```
 -/
 
@@ -41,7 +41,7 @@ def nameLeafStr (n : Name) (fallback : String) : String :=
     | _ => fallback
 
 /-- Choose a name not already present in `used`, appending `_1`, `_2`, ... if needed. -/
-def freshFieldName (used : Array String) (base : String) : String := Id.run do
+def freshName (used : Array String) (base : String) : String := Id.run do
   if !used.contains base then
     return base
   let mut k := 1
@@ -54,7 +54,7 @@ private def mkCtorFieldNames (names : Array Name) : Array String := Id.run do
   let mut used : Array String := #[]
   let mut out : Array String := #[]
   for i in [:names.size] do
-    let final := freshFieldName used (nameLeafStr names[i]! s!"arg{i}")
+    let final := freshName used (nameLeafStr names[i]! s!"arg{i}")
     used := used.push final
     out := out.push final
   return out
@@ -104,12 +104,12 @@ private def mkRecordCodec (wId : Ident) (fields : Array (String × Term × Term 
   let mut doStmts : Array (TSyntax ``Lean.Parser.Term.doSeqItem) := #[]
   for i in [:fields.size] do
     let (fStr, fTypeTerm, valTerm, outVar) := fields[i]!
-    entries := entries.push (fStr, ← `(PolyFunServer.Schema.HasSchema.schema (α := $fTypeTerm)))
+    entries := entries.push (fStr, ← `(PolyFunServer.Schema.WireCodec.schema (α := $fTypeTerm)))
     toWireItems := toWireItems.push
-      (← `(PolyFunServer.Schema.HasSchema.toWire (α := $fTypeTerm) $valTerm))
+      (← `(PolyFunServer.Schema.WireCodec.toWire (α := $fTypeTerm) $valTerm))
     let wProj ← mkRecordProj wId i
     doStmts := doStmts.push (← `(Lean.Parser.Term.doSeqItem|
-      let $outVar ← PolyFunServer.Schema.HasSchema.ofWire (α := $fTypeTerm) $wProj))
+      let $outVar ← PolyFunServer.Schema.WireCodec.ofWire (α := $fTypeTerm) $wProj))
   let entriesTerm ← mkEntriesTerm entries
   let schemaTerm ← `(PolyFunServer.Schema.Schema.record $entriesTerm)
   let toWireBody ← mkWireTuple toWireItems
@@ -126,7 +126,7 @@ parameter `fvar`s in a collision-free local context. -/
 private structure ParamSetup where
   /-- Binders for the inductive type's parameters (preserving `.instImplicit`). -/
   paramBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)
-  /-- Typeclass constraint binders `[HasSchema p]` (and `[LawfulHasSchema p]`). -/
+  /-- Typeclass constraint binders `[WireCodec p]` (and `[LawfulWireCodec p]`). -/
   instBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)
   /-- Applied target type term `T` or `@T p₀ p₁ ...`. -/
   targetType : Term
@@ -147,12 +147,11 @@ private def withParamSetup {α : Type} (indVal : InductiveVal) (includeLawful : 
     for i in [:paramFVars.size] do
       let fvar := paramFVars[i]!
       let decl ← fvar.fvarId!.getDecl
-      let base := nameLeafStr decl.userName s!"p{i}"
-      let freshStr := freshFieldName usedNames base
+      let freshStr := freshName usedNames (nameLeafStr decl.userName s!"p{i}")
       usedNames := usedNames.push freshStr
-      let freshName := Name.mkSimple freshStr
-      paramNames := paramNames.push freshName
-      lctx := lctx.setUserName fvar.fvarId! freshName
+      let freshNm := Name.mkSimple freshStr
+      paramNames := paramNames.push freshNm
+      lctx := lctx.setUserName fvar.fvarId! freshNm
     withLCtx lctx (← getLocalInstances) do
       let mut paramBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder) := #[]
       let mut instBinders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder) := #[]
@@ -173,29 +172,29 @@ private def withParamSetup {α : Type} (indVal : InductiveVal) (includeLawful : 
         if (← isDefEq decl.type (mkSort Level.one)) then
           typeParamFVars := typeParamFVars.push fvar
           instBinders := instBinders.push
-            (← `(bracketedBinder| [PolyFunServer.Schema.HasSchema $pIdent]))
+            (← `(bracketedBinder| [PolyFunServer.Schema.WireCodec $pIdent]))
           if includeLawful then
             instBinders := instBinders.push
-              (← `(bracketedBinder| [PolyFunServer.Schema.LawfulHasSchema $pIdent]))
+              (← `(bracketedBinder| [PolyFunServer.Schema.LawfulWireCodec $pIdent]))
       let indIdent := mkCIdent indVal.name
       let targetType ←
         if argTerms.isEmpty then `($indIdent)
         else `(@$indIdent $argTerms*)
       k { paramBinders, instBinders, targetType, paramNames, paramFVars, typeParamFVars }
 
-/-- Run `k` in a local context extended with `[HasSchema p]` instances for each `Type 0`
+/-- Run `k` in a local context extended with `[WireCodec p]` instances for each `Type 0`
 parameter. -/
 private def withSchemaLocalInsts {α : Type} (typeParamFVars : Array Expr) (idx : Nat)
     (k : TermElabM α) : TermElabM α := do
   if h : idx < typeParamFVars.size then
     let p := typeParamFVars[idx]
-    let instTy := mkApp (mkConst ``PolyFunServer.Schema.HasSchema) p
+    let instTy := mkApp (mkConst ``PolyFunServer.Schema.WireCodec) p
     withLocalDecl (← mkFreshUserName `inst) .instImplicit instTy fun _ =>
       withSchemaLocalInsts typeParamFVars (idx + 1) k
   else
     k
 
-/-- Check basic eligibility of an inductive type for `HasSchema` / `LawfulHasSchema` deriving,
+/-- Check basic eligibility of an inductive type for `WireCodec` / `LawfulWireCodec` deriving,
 reporting actionable diagnostics when unsupported shapes (recursive, indexed, universe-polymorphic,
 or higher-sort types) are requested. -/
 private def checkEligible (classLabel : String) (declNames : Array Name) :
@@ -225,8 +224,8 @@ private def checkEligible (classLabel : String) (declNames : Array Name) :
       "cannot derive {classLabel} for `{declName}`: expected a `Type 0` type"
   return some indVal
 
-/-- Derive `HasSchema` for a `structure` type as a named-field `Schema.record`. -/
-private def mkStructHasSchema (indVal : InductiveVal) : TermElabM Command :=
+/-- Derive `WireCodec` for a `structure` type as a named-field `Schema.record`. -/
+private def mkStructWireCodec (indVal : InductiveVal) : TermElabM Command :=
   withParamSetup indVal false fun ps => do
     let env ← getEnv
     let fieldNames := getStructureFieldsFlattened env indVal.name (includeSubobjectFields := false)
@@ -244,10 +243,10 @@ private def mkStructHasSchema (indVal : InductiveVal) : TermElabM Command :=
         let fieldType ← instantiateMVars (← inferType projExpr)
         if fieldType.containsFVar xFVar.fvarId! then
           throwError
-            "cannot derive HasSchema for `{indVal.name}`: field `{fname}` depends on earlier fields"
+            "cannot derive WireCodec for `{indVal.name}`: field `{fname}` depends on earlier fields"
         if !(← isDefEq (← inferType fieldType) (mkSort Level.one)) then
           throwError
-            "cannot derive HasSchema for `{indVal.name}`: field `{fname}` is not in `Type 0`"
+            "cannot derive WireCodec for `{indVal.name}`: field `{fname}` is not in `Type 0`"
         out := out.push (fStr, ← exprToTerm fieldType, fIdent)
       pure out
     let mut recFields : Array (String × Term × Term × Ident) := #[]
@@ -268,7 +267,7 @@ private def mkStructHasSchema (indVal : InductiveVal) : TermElabM Command :=
     let allStmts := doStmts.push retStmt
     let ofWireBody ← `(do $allStmts*)
     let binders := ps.paramBinders ++ ps.instBinders
-    `(instance $binders:bracketedBinder* : PolyFunServer.Schema.HasSchema $targetTy where
+    `(instance $binders:bracketedBinder* : PolyFunServer.Schema.WireCodec $targetTy where
         schema := $schemaTerm
         toWire := fun $xId ↦ $toWireBody
         ofWire := fun $wId ↦ $ofWireBody)
@@ -283,10 +282,10 @@ private def inspectCtorFields (indVal : InductiveVal) (ctorName : Name) (fields 
     let decl ← fields[fIdx]!.fvarId!.getDecl
     if decl.type.hasAnyFVar (fun fid => fields[:fIdx].any (·.fvarId! == fid)) then
       throwError
-        "cannot derive HasSchema for `{indVal.name}`: constructor `{ctorName}` has dependent field"
+        "cannot derive WireCodec for `{indVal.name}`: constructor `{ctorName}` has dependent field"
     if !(← isDefEq (← inferType decl.type) (mkSort Level.one)) then
       throwError
-        "cannot derive HasSchema for `{indVal.name}`: constructor `{ctorName}` has \
+        "cannot derive WireCodec for `{indVal.name}`: constructor `{ctorName}` has \
          non-`Type 0` field"
     fieldTypes := fieldTypes.push (← exprToTerm decl.type)
     rawNames := rawNames.push decl.userName
@@ -327,12 +326,12 @@ private def mkCtorCodec (indVal : InductiveVal) (ps : ParamSetup) (cIdx : Nat) :
       let ty0 := fieldTypes[0]!
       let v0 := patVars[0]!
       let pvId := mkIdent (← mkFreshUserName `pw)
-      let sch ← `(PolyFunServer.Schema.HasSchema.schema (α := $ty0))
-      let w0 ← `(PolyFunServer.Schema.HasSchema.toWire (α := $ty0) $v0)
+      let sch ← `(PolyFunServer.Schema.WireCodec.schema (α := $ty0))
+      let w0 ← `(PolyFunServer.Schema.WireCodec.toWire (α := $ty0) $v0)
       let tAlt ← `(Lean.Parser.Term.matchAltExpr| | $ctorPat => $(← mkTaggedSum w0 cIdx))
       let oAlt ← `(Lean.Parser.Term.matchAltExpr|
         | $(← mkTaggedSum pvId cIdx) =>
-          (PolyFunServer.Schema.HasSchema.ofWire (α := $ty0) $pvId).map (fun $v0 ↦ $ctorTerm))
+          (PolyFunServer.Schema.WireCodec.ofWire (α := $ty0) $pvId).map (fun $v0 ↦ $ctorTerm))
       pure (sch, tAlt, oAlt)
     | n =>
       let fNames := mkCtorFieldNames rawNames
@@ -347,15 +346,15 @@ private def mkCtorCodec (indVal : InductiveVal) (ps : ParamSetup) (cIdx : Nat) :
       pure (sch, tAlt, oAlt)
   return (tagStr, varSchema, toAlt, ofAlt)
 
-/-- Derive `HasSchema` for a general `inductive` type as a named-tag `Schema.tagged`. -/
-private def mkInductHasSchema (indVal : InductiveVal) : TermElabM Command :=
+/-- Derive `WireCodec` for a general `inductive` type as a named-tag `Schema.tagged`. -/
+private def mkInductWireCodec (indVal : InductiveVal) : TermElabM Command :=
   withParamSetup indVal false fun ps => do
     let xId := mkIdent (← mkFreshUserName `x)
     let wId := mkIdent (← mkFreshUserName `w)
     let targetTy := ps.targetType
     let binders := ps.paramBinders ++ ps.instBinders
     if indVal.ctors.isEmpty then
-      return ← `(instance $binders:bracketedBinder* : PolyFunServer.Schema.HasSchema $targetTy where
+      return ← `(instance $binders:bracketedBinder* : PolyFunServer.Schema.WireCodec $targetTy where
         schema := PolyFunServer.Schema.Schema.tagged .nil
         toWire := fun $xId ↦ nomatch $xId
         ofWire := fun $wId ↦ nomatch $wId)
@@ -371,77 +370,77 @@ private def mkInductHasSchema (indVal : InductiveVal) : TermElabM Command :=
     let emptyPat ← mkTaggedEmptyPat emptyVar indVal.ctors.length
     ofAlts := ofAlts.push (← `(Lean.Parser.Term.matchAltExpr| | $emptyPat => nomatch $emptyVar))
     let schemaTerm ← `(PolyFunServer.Schema.Schema.tagged $(← mkEntriesTerm variantEntries))
-    `(instance $binders:bracketedBinder* : PolyFunServer.Schema.HasSchema $targetTy where
+    `(instance $binders:bracketedBinder* : PolyFunServer.Schema.WireCodec $targetTy where
         schema := $schemaTerm
         toWire := fun $xId ↦ match $xId:term with $toAlts:matchAlt*
         ofWire := fun $wId ↦ match $wId:term with $ofAlts:matchAlt*)
 
-/-- Derive `LawfulHasSchema` for any `structure` or `inductive` whose `HasSchema` was derived by
-`mkHasSchemaHandler`. -/
-private def mkLawfulHasSchema (indVal : InductiveVal) : TermElabM Command :=
+/-- Derive `LawfulWireCodec` for any `structure` or `inductive` whose `WireCodec` was derived by
+`mkWireCodecHandler`. -/
+private def mkLawfulWireCodec (indVal : InductiveVal) : TermElabM Command :=
   withParamSetup indVal true fun ps => do
     let targetTy := ps.targetType
     let binders := ps.paramBinders ++ ps.instBinders
     let targetExpr := mkAppN (mkConst indVal.name) ps.paramFVars
     let instExpr ← withSchemaLocalInsts ps.typeParamFVars 0 do
       try
-        synthInstance (mkApp (mkConst ``PolyFunServer.Schema.HasSchema) targetExpr)
+        synthInstance (mkApp (mkConst ``PolyFunServer.Schema.WireCodec) targetExpr)
       catch _ =>
         throwError
-          "cannot derive LawfulHasSchema for `{indVal.name}`: no `HasSchema` instance found \
-           (derive `HasSchema` first)"
+          "cannot derive LawfulWireCodec for `{indVal.name}`: no `WireCodec` instance found \
+           (derive `WireCodec` first)"
     let some instConstName := instExpr.getAppFn.constName?
       | throwError
-          "cannot derive LawfulHasSchema for `{indVal.name}`: unable to identify \
-           `HasSchema` instance constant"
+          "cannot derive LawfulWireCodec for `{indVal.name}`: unable to identify \
+           `WireCodec` instance constant"
     let instId := mkCIdent instConstName
     if indVal.ctors.isEmpty then
       return ← `(instance $binders:bracketedBinder* :
-          PolyFunServer.Schema.LawfulHasSchema $targetTy where
+          PolyFunServer.Schema.LawfulWireCodec $targetTy where
         wf := by unfold $instId:ident; rfl
         ofWire_toWire := fun x ↦ nomatch x)
-    `(instance $binders:bracketedBinder* : PolyFunServer.Schema.LawfulHasSchema $targetTy where
+    `(instance $binders:bracketedBinder* : PolyFunServer.Schema.LawfulWireCodec $targetTy where
         wf := by
           unfold $instId:ident
           try dsimp only
-          simp only [PolyFunServer.Schema.Schema.WF, PolyFunServer.Schema.Schema.WFFor,
-            PolyFunServer.Schema.Entries.WF, PolyFunServer.Schema.Entries.WFFor,
-            PolyFunServer.Schema.Entries.names, PolyFunServer.Schema.LawfulHasSchema.wf,
-            Bool.and_true, Bool.true_and]
+          simp only [PolyFunServer.Schema.Schema.WF, PolyFunServer.Schema.Schema.isWF,
+            PolyFunServer.Schema.Schema.isWFFor, PolyFunServer.Schema.Entries.isWF,
+            PolyFunServer.Schema.Entries.isWFFor, PolyFunServer.Schema.Entries.names,
+            PolyFunServer.Schema.LawfulWireCodec.wf, Bool.and_true, Bool.true_and]
           all_goals first | rfl | decide
         ofWire_toWire := fun x ↦ by
           cases x <;> first
             | rfl
             | (unfold $instId:ident
                try dsimp only
-               simp only [PolyFunServer.Schema.LawfulHasSchema.ofWire_toWire,
+               simp only [PolyFunServer.Schema.LawfulWireCodec.ofWire_toWire,
                  bind, Except.bind, pure, Except.pure, Except.map]))
 
-/-- Deriving handler for `PolyFunServer.Schema.HasSchema`. -/
-def mkHasSchemaHandler (declNames : Array Name) : CommandElabM Bool := do
-  let some indVal ← checkEligible "HasSchema" declNames | return false
+/-- Deriving handler for `PolyFunServer.Schema.WireCodec`. -/
+def mkWireCodecHandler (declNames : Array Name) : CommandElabM Bool := do
+  let some indVal ← checkEligible "WireCodec" declNames | return false
   let cmd ← liftTermElabM do
-    if isStructure (← getEnv) indVal.name then mkStructHasSchema indVal
-    else mkInductHasSchema indVal
+    if isStructure (← getEnv) indVal.name then mkStructWireCodec indVal
+    else mkInductWireCodec indVal
   elabCommand cmd
   return true
 
-/-- Deriving handler for `PolyFunServer.Schema.LawfulHasSchema`. -/
-def mkLawfulHasSchemaHandler (declNames : Array Name) : CommandElabM Bool := do
-  let some indVal ← checkEligible "LawfulHasSchema" declNames | return false
-  let cmd ← liftTermElabM (mkLawfulHasSchema indVal)
+/-- Deriving handler for `PolyFunServer.Schema.LawfulWireCodec`. -/
+def mkLawfulWireCodecHandler (declNames : Array Name) : CommandElabM Bool := do
+  let some indVal ← checkEligible "LawfulWireCodec" declNames | return false
+  let cmd ← liftTermElabM (mkLawfulWireCodec indVal)
   elabCommand cmd
   return true
 
-/-- Deriving handler for `PolyFunServer.Schema.Wire` (emits both `HasSchema` and
-`LawfulHasSchema`). -/
+/-- Deriving handler for `PolyFunServer.Schema.Wire` (emits both `WireCodec` and
+`LawfulWireCodec`). -/
 def mkWireHandler (declNames : Array Name) : CommandElabM Bool := do
-  if !(← mkHasSchemaHandler declNames) then return false
-  mkLawfulHasSchemaHandler declNames
+  if !(← mkWireCodecHandler declNames) then return false
+  mkLawfulWireCodecHandler declNames
 
 initialize
-  registerDerivingHandler ``PolyFunServer.Schema.HasSchema mkHasSchemaHandler
-  registerDerivingHandler ``PolyFunServer.Schema.LawfulHasSchema mkLawfulHasSchemaHandler
+  registerDerivingHandler ``PolyFunServer.Schema.WireCodec mkWireCodecHandler
+  registerDerivingHandler ``PolyFunServer.Schema.LawfulWireCodec mkLawfulWireCodecHandler
   registerDerivingHandler ``PolyFunServer.Schema.Wire mkWireHandler
 
 end PolyFunServer.Schema.Deriving

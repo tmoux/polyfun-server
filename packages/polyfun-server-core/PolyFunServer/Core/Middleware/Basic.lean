@@ -5,7 +5,7 @@ public import PolyFun.PFunctor.Handler.Sum
 public import PolyFun.PFunctor.Handler.Stateful.Link
 
 /-!
-# Middleware as free handlers
+# Middleware, bridges, and request-scoped context
 
 A **middleware** implements the API `Outer` that clients see by running programs against the
 API `Inner` provided by the next layer down. For each outer request it may make any number of
@@ -14,7 +14,7 @@ inner calls, branch on their answers, and then produce an outer answer. That is 
 directly from `PFunctor.Handler`:
 
 * `PFunctor.Handler.comp` is both putting a middleware in front of a server (target monad `m`)
-  and chaining two middleware (target monad `FreeM _`); `Middleware.apply` and
+  and chaining two middleware (target monad `FreeM _`); `Middleware.wrap` and
   `Middleware.andThen` are abbreviations for it.
 * `PFunctor.Handler.comp_assoc`, `id_comp`, `comp_id`, and `liftM_comp` are the category laws.
 * `PFunctor.Handler.ofLens` embeds lenses (renaming requests, projecting answers) as middleware
@@ -26,24 +26,68 @@ state-separating packages `PFunctor.Handler.Stateful`, composed with
 
 ## Main definitions
 
+* `PFunctor.withContext`: an API whose requests carry request-scoped context, with `forget`,
+  `provide`, `map`, `curryEquiv`, and `PFunctor.Handler.ignoreContext`.
 * `Middleware Outer Inner`, `StatefulMiddleware Outer Inner S`.
-* `Middleware.apply`, `Middleware.andThen`, `Middleware.ofLens`: application, pipeline
+* `Middleware.wrap`, `Middleware.andThen`, `Middleware.ofLens`: wrapping, pipeline
   composition, and lens embedding.
 * `Middleware.sumMap`, `Middleware.onLeft`, `Middleware.onRight`: apply middleware to summands
   of a coproduct API.
-* `WithCtx Ctx Api`: an API whose requests carry request-scoped context, with `forget`,
-  `ignoring`, `provide`, `map`, and `curryEquiv`.
+* `Bridge Front Mid Back S`: a server middleware and a client middleware meeting at `Mid`.
 
 ## Main statements
 
-* `Middleware.apply_andThen`, `Middleware.liftM_apply`: running through a pipeline.
-* `Middleware.sumMap_apply`, `Middleware.sumMap_id`, `Middleware.sumMap_andThen`: functoriality
+* `Middleware.wrap_andThen`, `Middleware.liftM_wrap`: running through a pipeline.
+* `Middleware.sumMap_wrap`, `Middleware.sumMap_id`, `Middleware.sumMap_andThen`: functoriality
   and routing of coproduct middleware, specialized to `onLeft` and `onRight`.
 -/
 
 @[expose] public section
 
-universe u v uA uA' uA'' uR uR' uC uC₁ uC₂
+universe u v uA uA₁ uA₂ uA' uA'' uW uR uR' uC uC₁ uC₂
+
+namespace PFunctor
+
+/-- An API whose requests carry request-scoped context of type `Context` (such as an authenticated
+principal or client address) while answers are unchanged. -/
+abbrev withContext (P : PFunctor.{uA, u}) (Context : Type uC) : PFunctor.{max uC uA, u} where
+  A := Context × P.A
+  B a := P.B a.2
+
+namespace withContext
+
+/-- Forget the context of a request. -/
+@[simps] def forget (P : PFunctor.{uA, u}) (Context : Type uC) :
+    Lens (P.withContext Context) P :=
+  Lens.mk Prod.snd fun _ b ↦ b
+
+/-- Lens supplying a fixed context value to every request of `P`. -/
+@[simps] def provide {Context : Type uC} (P : PFunctor.{uA, u}) (ctx : Context) :
+    Lens P (P.withContext Context) :=
+  Lens.mk (fun a ↦ (ctx, a)) fun _ b ↦ b
+
+/-- Pull back request-scoped context along a function `f : Ctx₁ → Ctx₂`. -/
+@[simps] def map {Ctx₁ : Type uC₁} {Ctx₂ : Type uC₂} (P : PFunctor.{uA, u})
+    (f : Ctx₁ → Ctx₂) : Lens (P.withContext Ctx₁) (P.withContext Ctx₂) :=
+  Lens.mk (fun p ↦ (f p.1, p.2)) fun _ b ↦ b
+
+/-- Equivalence between handlers accepting request context and context-indexed handler
+families. -/
+@[simps] def curryEquiv (P : PFunctor.{uA, u}) (Context : Type uC) {m : Type u → Type v} :
+    Handler m (P.withContext Context) ≃ (Context → Handler m P) where
+  toFun h ctx := ⟨fun a ↦ h (ctx, a)⟩
+  invFun f := ⟨fun p ↦ f p.1 p.2⟩
+  left_inv _ := rfl
+  right_inv _ := rfl
+
+end withContext
+
+/-- Lift a handler to accept and ignore request-scoped context of type `Context`. -/
+@[simps] def Handler.ignoreContext {m : Type u → Type v} {P : PFunctor.{uA, u}}
+    (srv : Handler m P) (Context : Type uC) : Handler m (P.withContext Context) :=
+  ⟨fun p ↦ srv p.2⟩
+
+end PFunctor
 
 namespace PolyFunServer.Core
 
@@ -61,17 +105,17 @@ abbrev StatefulMiddleware (Outer : PFunctor.{uA, u}) (Inner : PFunctor.{uA', u})
 
 namespace Middleware
 
-variable {Outer : PFunctor.{uA, u}} {Inner : PFunctor.{uA', u}} {Core : PFunctor.{uA'', u}}
+variable {Outer : PFunctor.{uA, u}} {Inner : PFunctor.{uA', u}} {Inner' : PFunctor.{uA'', u}}
 
 /-- Put a middleware in front of a server for its inner API. -/
-abbrev apply {m : Type u → Type v} [Monad m] (mw : Middleware Outer Inner)
+abbrev wrap {m : Type u → Type v} [Monad m] (mw : Middleware Outer Inner)
     (server : Handler m Inner) : Handler m Outer :=
   Handler.comp server mw
 
 /-- Pipeline composition in request order: `outer.andThen inner` handles each request with
 `outer` first, and `outer`'s inner calls are handled by `inner`. -/
-abbrev andThen (outer : Middleware Outer Inner) (inner : Middleware Inner Core) :
-    Middleware Outer Core :=
+abbrev andThen (outer : Middleware Outer Inner) (inner : Middleware Inner Inner') :
+    Middleware Outer Inner' :=
   Handler.comp inner outer
 
 /-- The identity middleware forwards every call unchanged. -/
@@ -80,28 +124,29 @@ abbrev id (Api : PFunctor.{uA, u}) : Middleware Api Api := Handler.id Api
 /-- Embed a polynomial lens as a single-call middleware. -/
 abbrev ofLens (l : Lens Outer Inner) : Middleware Outer Inner := Handler.ofLens l
 
-@[simp] theorem ofLens_apply {m : Type u → Type v} [Monad m] [LawfulMonad m]
+@[simp] theorem ofLens_wrap {m : Type u → Type v} [Monad m] [LawfulMonad m]
     (l : Lens Outer Inner) (server : Handler m Inner) :
-    (ofLens l).apply server = server.comapLens l :=
+    (ofLens l).wrap server = server.comapLens l :=
   Handler.comp_ofLens server l
 
-/-- Running a program through `mw.apply server` runs it through `mw` and then through
+/-- Running a program through `mw.wrap server` runs it through `mw` and then through
 `server`. -/
-theorem liftM_apply {m : Type u → Type v} [Monad m] [LawfulMonad m]
+theorem liftM_wrap {m : Type u → Type v} [Monad m] [LawfulMonad m]
     (mw : Middleware Outer Inner) (server : Handler m Inner) {α : Type u}
     (x : FreeM Outer α) :
-    x.liftM (mw.apply server) = (x.liftM mw).liftM server :=
+    x.liftM (mw.wrap server) = (x.liftM mw).liftM server :=
   Handler.liftM_comp server mw x
 
-/-- Applying a pipeline applies its stages from the inside out. -/
-theorem apply_andThen {m : Type u → Type v} [Monad m] [LawfulMonad m]
-    (outer : Middleware Outer Inner) (inner : Middleware Inner Core) (server : Handler m Core) :
-    (outer.andThen inner).apply server = outer.apply (inner.apply server) :=
+/-- Wrapping a server with a pipeline wraps it from the inside out. -/
+theorem wrap_andThen {m : Type u → Type v} [Monad m] [LawfulMonad m]
+    (outer : Middleware Outer Inner) (inner : Middleware Inner Inner')
+    (server : Handler m Inner') :
+    (outer.andThen inner).wrap server = outer.wrap (inner.wrap server) :=
   (Handler.comp_assoc server inner outer).symm
 
 /-- Pipeline composition is associative. -/
 theorem andThen_assoc {Last : PFunctor.{uR, u}} (a : Middleware Outer Inner)
-    (b : Middleware Inner Core) (c : Middleware Core Last) :
+    (b : Middleware Inner Inner') (c : Middleware Inner' Last) :
     (a.andThen b).andThen c = a.andThen (b.andThen c) :=
   (Handler.comp_assoc c b a).symm
 
@@ -113,8 +158,8 @@ theorem andThen_id (mw : Middleware Outer Inner) :
     mw.andThen (Middleware.id Inner) = mw :=
   Handler.id_comp mw
 
-theorem id_apply {m : Type u → Type v} [Monad m] [LawfulMonad m]
-    (server : Handler m Outer) : (Middleware.id Outer).apply server = server :=
+theorem id_wrap {m : Type u → Type v} [Monad m] [LawfulMonad m]
+    (server : Handler m Outer) : (Middleware.id Outer).wrap server = server :=
   Handler.comp_id server
 
 /-- Apply `left` to the left summand and `right` to the right summand of a coproduct API. -/
@@ -136,14 +181,14 @@ def sumMap {L₁ : PFunctor.{uA, u}} {L₂ : PFunctor.{uA', u}}
     (left : Middleware L₁ L₂) (right : Middleware R₁ R₂) (b : R₁.A) :
     sumMap left right (.inr b) = (right b).mapLens Lens.inr := rfl
 
-/-- `sumMap` applies each middleware to its corresponding component server. -/
-theorem sumMap_apply {L₁ : PFunctor.{uA, u}} {L₂ : PFunctor.{uA', u}}
+/-- `sumMap` wraps each component server with its corresponding middleware. -/
+theorem sumMap_wrap {L₁ : PFunctor.{uA, u}} {L₂ : PFunctor.{uA', u}}
     {R₁ : PFunctor.{uR, u}} {R₂ : PFunctor.{uR', u}}
     {m : Type u → Type v} [Monad m]
     (left : Middleware L₁ L₂) (right : Middleware R₁ R₂)
     (srvL : Handler m L₂) (srvR : Handler m R₂) :
-    (sumMap left right).apply (Handler.sum srvL srvR) =
-      Handler.sum (left.apply srvL) (right.apply srvR) := by
+    (sumMap left right).wrap (Handler.sum srvL srvR) =
+      Handler.sum (left.wrap srvL) (right.wrap srvR) := by
   ext a
   cases a with
   | inl a => exact Handler.liftM_sum_mapLens_inl srvL srvR (left a)
@@ -196,67 +241,64 @@ theorem onRight_id {L : PFunctor.{uR, u}} :
       Middleware.id (L + Outer : PFunctor.{max uR uA, u}) :=
   sumMap_id L Outer
 
-theorem onLeft_apply {R : PFunctor.{uR, u}} {m : Type u → Type v} [Monad m] [LawfulMonad m]
+theorem onLeft_wrap {R : PFunctor.{uR, u}} {m : Type u → Type v} [Monad m] [LawfulMonad m]
     (mw : Middleware Outer Inner) (left : Handler m Inner) (right : Handler m R) :
-    (onLeft mw).apply (Handler.sum left right) = Handler.sum (mw.apply left) right := by
-  rw [onLeft, sumMap_apply, id_apply]
+    (onLeft mw).wrap (Handler.sum left right) = Handler.sum (mw.wrap left) right := by
+  rw [onLeft, sumMap_wrap, id_wrap]
 
-theorem onRight_apply {L : PFunctor.{uR, u}} {m : Type u → Type v} [Monad m] [LawfulMonad m]
+theorem onRight_wrap {L : PFunctor.{uR, u}} {m : Type u → Type v} [Monad m] [LawfulMonad m]
     (mw : Middleware Outer Inner) (left : Handler m L) (right : Handler m Inner) :
-    (onRight mw).apply (Handler.sum left right) = Handler.sum left (mw.apply right) := by
-  rw [onRight, sumMap_apply, id_apply]
+    (onRight mw).wrap (Handler.sum left right) = Handler.sum left (mw.wrap right) := by
+  rw [onRight, sumMap_wrap, id_wrap]
 
 theorem onLeft_andThen {R : PFunctor.{uR, u}}
-    (outer : Middleware Outer Inner) (inner : Middleware Inner Core) :
+    (outer : Middleware Outer Inner) (inner : Middleware Inner Inner') :
     (onLeft (R := R) outer).andThen (onLeft inner) = onLeft (outer.andThen inner) := by
   simp [onLeft, sumMap_andThen]
 
 theorem onRight_andThen {L : PFunctor.{uR, u}}
-    (outer : Middleware Outer Inner) (inner : Middleware Inner Core) :
+    (outer : Middleware Outer Inner) (inner : Middleware Inner Inner') :
     (onRight (L := L) outer).andThen (onRight inner) = onRight (outer.andThen inner) := by
   simp [onRight, sumMap_andThen]
 
 end Middleware
 
-/-! ## Request-scoped context -/
+/-! ## Bridges -/
 
-/-- An API whose requests carry request-scoped context of type `Ctx` (such as an authenticated
-principal or client address) while answers are unchanged. Up to the trivial `PUnit` factor in
-answers it is the tensor `linear Ctx ⊗ Api`. -/
-abbrev WithCtx (Ctx : Type uC) (Api : PFunctor.{uA, u}) : PFunctor.{max uC uA, u} where
-  A := Ctx × Api.A
-  B a := Api.B a.2
+/-- A **bridge** compiles a front API onto an intermediate API `Mid` and back: a server
+middleware implementing `Mid` over the backend API `Back`, and a client middleware with private
+state `S` implementing `Front` over `Mid`. -/
+structure Bridge (Front : PFunctor.{uA₁, u}) (Mid : PFunctor.{uW, u})
+    (Back : PFunctor.{uA₂, u}) (S : Type u) where
+  /-- Server side: implements the intermediate API `Mid` over `Back`. -/
+  server : Middleware Mid Back
+  /-- Client side: implements `Front` over `Mid`, with private state `S`. -/
+  client : StatefulMiddleware Front Mid S
 
-namespace WithCtx
+namespace Bridge
 
-/-- Forget the context of a request. -/
-@[simps] def forget (Ctx : Type uC) (Api : PFunctor.{uA, u}) : Lens (WithCtx Ctx Api) Api :=
-  Lens.mk Prod.snd fun _ b ↦ b
+variable {Front : PFunctor.{uA₁, u}} {Mid : PFunctor.{uW, u}} {Back : PFunctor.{uA₂, u}}
+  {S : Type u}
 
-/-- A server that ignores the context. -/
-@[simps] def ignoring {m : Type u → Type v} (Ctx : Type uC) {Api : PFunctor.{uA, u}}
-    (server : Handler m Api) : Handler m (WithCtx Ctx Api) :=
-  ⟨fun p ↦ server p.2⟩
+/-- Connect the client side to the server side in front of a backend with state `W`: the
+state-separating composite of the two middleware. -/
+def link {m : Type u → Type v} [Monad m] {W : Type u} (B : Bridge Front Mid Back S)
+    (backend : Handler.Stateful m W Back) : Handler.Stateful m (S × W) Front :=
+  B.client.link (backend.reindex B.server)
 
-/-- Lens supplying a fixed context value to every request of `Api`. -/
-@[simps] def provide {Ctx : Type uC} (Api : PFunctor.{uA, u}) (ctx : Ctx) :
-    Lens Api (WithCtx Ctx Api) :=
-  Lens.mk (fun a ↦ (ctx, a)) fun _ b ↦ b
+@[simp] theorem link_apply_run {m : Type u → Type v} [Monad m] {W : Type u}
+    (B : Bridge Front Mid Back S) (backend : Handler.Stateful m W Back)
+    (a : Front.A) (s : S) (w : W) :
+    (B.link backend a).run (s, w) =
+      (fun r : (Front.B a × S) × W ↦ (r.1.1, (r.1.2, r.2))) <$>
+        (backend.reindex B.server).run ((B.client a).run s) w :=
+  rfl
 
-/-- Pull back request-scoped context along a function `f : Ctx₁ → Ctx₂`. -/
-@[simps] def map {Ctx₁ : Type uC₁} {Ctx₂ : Type uC₂} (Api : PFunctor.{uA, u})
-    (f : Ctx₁ → Ctx₂) : Lens (WithCtx Ctx₁ Api) (WithCtx Ctx₂ Api) :=
-  Lens.mk (fun p ↦ (f p.1, p.2)) fun _ b ↦ b
+/-- Stack an additional inner server middleware underneath a bridge's server side. -/
+@[simps] def andThenServer {Inner' : PFunctor.{uA, u}} (B : Bridge Front Mid Back S)
+    (inner : Middleware Back Inner') : Bridge Front Mid Inner' S :=
+  ⟨B.server.andThen inner, B.client⟩
 
-/-- Equivalence between handlers accepting request context and context-indexed handler
-families. -/
-@[simps] def curryEquiv (Ctx : Type uC) (Api : PFunctor.{uA, u}) {m : Type u → Type v} :
-    Handler m (WithCtx Ctx Api) ≃ (Ctx → Handler m Api) where
-  toFun h ctx := ⟨fun a ↦ h (ctx, a)⟩
-  invFun f := ⟨fun p ↦ f p.1 p.2⟩
-  left_inv _ := rfl
-  right_inv _ := rfl
-
-end WithCtx
+end Bridge
 
 end PolyFunServer.Core

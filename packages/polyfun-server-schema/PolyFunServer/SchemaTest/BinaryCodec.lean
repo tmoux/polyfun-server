@@ -25,7 +25,7 @@ structure SampleRec where
   note : Option (Option String)
   /-- List of string tags. -/
   tags : List String
-  deriving DecidableEq, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Wire
 
 /-- Sample tagged sum covering nullary, unary, and array-bearing variants. -/
 inductive SampleSum where
@@ -35,10 +35,10 @@ inductive SampleSum where
   | num (n : Nat)
   /-- Named coordinate array variant. -/
   | pair (name : String) (values : Array Int)
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
-private def roundTrips {α : Type} [HasSchema α] [BEq α] (a : α) : Bool :=
-  (HasSchema.decodeBinary (HasSchema.encodeBinary a)).toOption == some a
+private def roundTrips {α : Type} [WireCodec α] [BEq α] (a : α) : Bool :=
+  (WireCodec.decodeBinary (WireCodec.encodeBinary a)).toOption == some a
 
 private def sample1 : SampleRec :=
   { id := 42
@@ -82,8 +82,8 @@ private def roundTripSpec : Spec :=
 private def malformedSpec : Spec :=
   describe "Malformed binary payloads and limits" do
     it "rejects trailing bytes, invalid tags, invalid UTF-8, and short bytes" do
-      let bs := HasSchema.encodeBinary sample1 ++ ByteArray.mk #[0x00]
-      expect (HasSchema.decodeBinary (α := SampleRec) bs matches .error _)
+      let bs := WireCodec.encodeBinary sample1 ++ ByteArray.mk #[0x00]
+      expect (WireCodec.decodeBinary (α := SampleRec) bs matches .error _)
       expect ((Schema.scalar .bool).decodeBinary (ByteArray.mk #[0x02]) matches .error _)
       expect ((Schema.option (.scalar .nat)).decodeBinary (ByteArray.mk #[0x02]) matches .error _)
       let surr := ByteArray.mk (encodeVarNat 3 ++ [0xED, 0xA0, 0x80]).toArray
@@ -92,13 +92,13 @@ private def malformedSpec : Spec :=
       expect ((Schema.scalar .string).decodeBinary over matches .error _)
       let short := ByteArray.mk (encodeVarNat 5 ++ [1, 2]).toArray
       expect ((Schema.scalar .bytes).decodeBinary short matches .error _)
-      expect (HasSchema.decodeBinary (α := SampleSum) (ByteArray.mk #[0x09]) matches .error _)
+      expect (WireCodec.decodeBinary (α := SampleSum) (ByteArray.mk #[0x09]) matches .error _)
     it "blocks zero-byte element arrays and node amplification" do
       let huge := ByteArray.mk (encodeVarNat 100_000_000).toArray
       expect ((Schema.array (.scalar .unit)).decodeBinaryBounded huge matches .error _)
       let unitArr :=
         Schema.encodeBinary (s := .array (.array (.scalar .unit))) #[#[(), ()], #[(), ()]]
-      let lim : BinaryLimits := { maxCollectionLen := 10, maxTotalNodes := 5 }
+      let lim : BinaryLimits := { maxCollectionSize := 10, maxTotalNodes := 5 }
       expect ((Schema.array (.array (.scalar .unit))).decodeBinaryBounded unitArr lim
         matches .error _)
       let recArr :=
@@ -114,13 +114,17 @@ def spec : Spec :=
     malformedSpec
 
 -- Kernel-verified lawfulness & injectivity hold directly
-example (r : SampleRec) : HasSchema.decodeBinary (HasSchema.encodeBinary r) = .ok r :=
-  LawfulHasSchema.decodeBinary_encodeBinary r
+example (r : SampleRec) : WireCodec.decodeBinary (WireCodec.encodeBinary r) = .ok r :=
+  LawfulWireCodec.decodeBinary_encodeBinary r
 
-example (s : SampleSum) : HasSchema.decodeBinary (HasSchema.encodeBinary s) = .ok s :=
-  LawfulHasSchema.decodeBinary_encodeBinary s
+example (s : SampleSum) : WireCodec.decodeBinary (WireCodec.encodeBinary s) = .ok s :=
+  LawfulWireCodec.decodeBinary_encodeBinary s
 
 example (s : Schema) {v₁ v₂ : s.Denote} (h : s.encodeBinary v₁ = s.encodeBinary v₂) : v₁ = v₂ :=
   s.encodeBinary_injective h
+
+example (s : Schema) (hwf : s.WF) {v₁ v₂ : s.Denote}
+    (h : s.encodeJson v₁ = s.encodeJson v₂) : v₁ = v₂ :=
+  s.encodeJson_injective hwf h
 
 end PolyFunServer.SchemaTest.BinaryCodec

@@ -10,21 +10,22 @@ test vectors in the test driver.
 
 ## Main definitions
 
-* `PolyFunServer.Seal.hmacSha256 key msg`: the 32-byte authentication tag of `msg` under `key`.
-* `PolyFunServer.Seal.constantTimeEq a b`: constant-time byte-array equality
+* `PolyFunServer.Seal.PureHmac.hmacSha256 key msg`: the 32-byte authentication tag of `msg`
+  under `key`.
+* `PolyFunServer.Seal.PureHmac.constantTimeEq a b`: constant-time byte-array equality
   (`constantTimeEq_eq_true_iff`).
 -/
 
-@[expose] public section
+public section
 
-namespace PolyFunServer.Seal
+namespace PolyFunServer.Seal.PureHmac
 
 /-- XOR every byte of `bytes` with `pad`. -/
-def xorBytes (bytes : ByteArray) (pad : UInt8) : ByteArray :=
+private def xorBytes (bytes : ByteArray) (pad : UInt8) : ByteArray :=
   ⟨bytes.data.map (· ^^^ pad)⟩
 
 /-- Bring a key to exactly one SHA-256 block: hash it if it is longer, then pad with zeros. -/
-def hmacBlockKey (key : ByteArray) : ByteArray := Id.run do
+private def hmacBlockKey (key : ByteArray) : ByteArray := Id.run do
   let mut k := if key.size > SHA256.blockSize then SHA256.hash key else key
   while k.size < SHA256.blockSize do
     k := k.push 0
@@ -36,7 +37,8 @@ def hmacSha256 (key msg : ByteArray) : ByteArray :=
   SHA256.hash (xorBytes k 0x5c ++ SHA256.hash (xorBytes k 0x36 ++ msg))
 
 /-- Accumulate bytewise XOR differences across all remaining indices without early exit. -/
-def constantTimeXor (a b : ByteArray) (hsz : a.size = b.size) (i : Nat) (acc : UInt8) : UInt8 :=
+private def constantTimeXor (a b : ByteArray) (hsz : a.size = b.size) (i : Nat)
+    (acc : UInt8) : UInt8 :=
   if h : i < a.size then
     constantTimeXor a b hsz (i + 1) (acc ||| (a[i] ^^^ b[i]'(hsz ▸ h)))
   else
@@ -116,4 +118,4 @@ private theorem constantTimeXor_eq_zero_iff (a b : ByteArray) (hsz : a.size = b.
     · intro h; cases h
     · rintro rfl; exact (hsz rfl).elim
 
-end PolyFunServer.Seal
+end PolyFunServer.Seal.PureHmac

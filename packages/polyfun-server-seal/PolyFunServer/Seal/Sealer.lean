@@ -22,6 +22,7 @@ structure. Probabilistic unforgeability is separate from this deterministic inte
 * `SealedToken`: payload bytes plus an authentication tag, with a compact text form.
 * `Sealer.hmac key codec`: the HMAC-SHA256 sealer; lawful whenever the codec is.
 * `Sealer.unsigned codec`: a test-only sealer with no tag. It is lawful and **not secure**.
+* `TokenTextCodec Tok`: typeclass for serializing and parsing tokens as text.
 
 ## Main statements
 
@@ -67,36 +68,36 @@ class ByteCodec.Lawful {C : Type u} {Err : Type v} (codec : ByteCodec C Err) : P
 
 attribute [simp] ByteCodec.Lawful.decode_encode
 
-/-- Bytes of compact JSON through `HasSchema`. Decoding parses with Lean's JSON parser, so
+/-- Bytes of compact JSON through `WireCodec`. Decoding parses with Lean's JSON parser, so
 lawfulness depends on the parser inverting `Json.compress`, which is not proved in Lean core;
 tests check it on concrete values. -/
-def ByteCodec.json (C : Type) [HasSchema C] : ByteCodec C DecodeError where
-  encode c := (HasSchema.encodeJson c).compress.toUTF8
+def ByteCodec.json (C : Type) [WireCodec C] : ByteCodec C DecodeError where
+  encode c := (WireCodec.encodeJson c).compress.toUTF8
   decode bytes := do
     let text ← match String.fromUTF8? bytes with
       | some text => pure text
-      | none => throw (.parseError "UTF-8" "<bytes>")
+      | none => throw (.parse "UTF-8" "<bytes>")
     let json ← match Lean.Json.parse text with
       | .ok json => pure json
-      | .error msg => throw (.parseError "JSON" msg)
-    HasSchema.decodeJson json
+      | .error msg => throw (.parse "JSON" msg)
+    WireCodec.decodeJson json
 
-/-- Canonical binary codec through `HasSchema`. Unlike `ByteCodec.json`, this codec is
-**100% kernel-verified** (`LawfulHasSchema C` yields `(ByteCodec.binary C).Lawful` with no
+/-- Canonical binary codec through `WireCodec`. Unlike `ByteCodec.json`, this codec is
+**kernel-verified** (`LawfulWireCodec C` yields `(ByteCodec.binary C).Lawful` with no
 unproved parser axioms). -/
-def ByteCodec.binary (C : Type) [HasSchema C] : ByteCodec C DecodeError where
-  encode := HasSchema.encodeBinary
-  decode := HasSchema.decodeBinary
+def ByteCodec.binary (C : Type) [WireCodec C] : ByteCodec C DecodeError where
+  encode := WireCodec.encodeBinary
+  decode := WireCodec.decodeBinary
 
-instance (C : Type) [HasSchema C] [LawfulHasSchema C] : (ByteCodec.binary C).Lawful where
-  decode_encode := LawfulHasSchema.decodeBinary_encodeBinary
+instance (C : Type) [WireCodec C] [LawfulWireCodec C] : (ByteCodec.binary C).Lawful where
+  decode_encode := LawfulWireCodec.decodeBinary_encodeBinary
 
-/-- Bounded canonical binary codec through `HasSchema`, enforcing `limits` during decoding to
+/-- Bounded canonical binary codec through `WireCodec`, enforcing `limits` during decoding to
 prevent resource-exhaustion payloads (such as zero-byte-element arrays). -/
-def ByteCodec.binaryBounded (C : Type) [HasSchema C] (limits : BinaryLimits := {}) :
+def ByteCodec.binaryBounded (C : Type) [WireCodec C] (limits : BinaryLimits := {}) :
     ByteCodec C DecodeError where
-  encode := HasSchema.encodeBinary
-  decode bs := HasSchema.decodeBinaryBounded bs limits
+  encode := WireCodec.encodeBinary
+  decode bs := WireCodec.decodeBinaryBounded bs limits
 
 /-- A sealed token: the encoded payload and its authentication tag. -/
 structure SealedToken where
@@ -119,14 +120,14 @@ def ofText (s : String) : Except DecodeError SealedToken :=
       let payload ← base64UrlDecode (String.ofList payload)
       let tag ← base64UrlDecode (String.ofList tag)
       pure ⟨payload, tag⟩
-  | _ => throw (.parseError "sealed token" s)
+  | _ => throw (.parse "sealed token" s)
 
-/-- No character emitted by `b64UrlChar` is `'.'`. -/
-theorem b64UrlChar_ne_dot (n : Nat) : b64UrlChar n ≠ '.' := by
+/-- No character emitted by `base64UrlChar` is `'.'`. -/
+theorem base64UrlChar_ne_dot (n : Nat) : base64UrlChar n ≠ '.' := by
   by_cases h : n < 64
-  · have : ∀ k : Fin 64, b64UrlChar k.val ≠ '.' := by decide
+  · have : ∀ k : Fin 64, base64UrlChar k.val ≠ '.' := by decide
     exact this ⟨n, h⟩
-  · unfold b64UrlChar
+  · unfold base64UrlChar
     simp only [show ¬ n < 26 by omega, show ¬ n < 52 by omega, show ¬ n < 62 by omega,
       show ¬ n = 62 by omega, show ¬ n = 63 by omega, beq_iff_eq, ↓reduceIte]
     decide
@@ -136,11 +137,11 @@ theorem dot_not_mem_base64UrlEncodeBytes :
     ∀ bs : List UInt8, '.' ∉ base64UrlEncodeBytes bs
   | [] => by simp [base64UrlEncodeBytes]
   | [_] => by
-      simp [base64UrlEncodeBytes, Ne.symm (b64UrlChar_ne_dot _)]
+      simp [base64UrlEncodeBytes, Ne.symm (base64UrlChar_ne_dot _)]
   | [_, _] => by
-      simp [base64UrlEncodeBytes, Ne.symm (b64UrlChar_ne_dot _)]
+      simp [base64UrlEncodeBytes, Ne.symm (base64UrlChar_ne_dot _)]
   | _ :: _ :: _ :: rest => by
-      simp [base64UrlEncodeBytes, Ne.symm (b64UrlChar_ne_dot _),
+      simp [base64UrlEncodeBytes, Ne.symm (base64UrlChar_ne_dot _),
         dot_not_mem_base64UrlEncodeBytes rest]
 
 /-- Splitting a list on the first `'.'` recovers a dot-free prefix cleanly. -/
@@ -200,15 +201,15 @@ structure MacBackend where
 /-- Lawfulness: `eqTag` accepts iff the two byte arrays are equal. -/
 class MacBackend.Lawful (B : MacBackend) : Prop where
   /-- `eqTag` returns `true` iff both byte arrays are equal. -/
-  eqTag_eq_true : ∀ a b, B.eqTag a b = true ↔ a = b
+  eqTag_eq_true_iff : ∀ a b, B.eqTag a b = true ↔ a = b
 
-/-- Pure-Lean HMAC-SHA256 backend using `hmacSha256` and `constantTimeEq`. -/
+/-- Pure-Lean HMAC-SHA256 backend using `PureHmac.hmacSha256` and `PureHmac.constantTimeEq`. -/
 def MacBackend.pureHmacSha256 : MacBackend where
-  mac := hmacSha256
-  eqTag := constantTimeEq
+  mac := PureHmac.hmacSha256
+  eqTag := PureHmac.constantTimeEq
 
 instance : MacBackend.pureHmacSha256.Lawful where
-  eqTag_eq_true := constantTimeEq_eq_true_iff
+  eqTag_eq_true_iff := PureHmac.constantTimeEq_eq_true_iff
 
 /-- Domain-separation tag byte distinguishing `Sealer.hmac` / `Sealer.ofMac` MAC inputs from
 `KeyedToken.macInput` (`0x01`) even if key bytes are shared. -/
@@ -232,7 +233,7 @@ def ofMac (B : MacBackend) (key : ByteArray) (codec : ByteCodec C E) :
 instance (B : MacBackend) [B.Lawful] (key : ByteArray) (codec : ByteCodec C E) [codec.Lawful] :
     (ofMac B key codec).Lawful where
   verify_mint c _ := by
-    simp [ofMac, MacBackend.Lawful.eqTag_eq_true, Except.mapError]
+    simp [ofMac, MacBackend.Lawful.eqTag_eq_true_iff, Except.mapError]
 
 /-- Exact acceptance characterization for `Sealer.ofMac` with a lawful `MacBackend`. -/
 theorem ofMac_verify_eq_ok_iff {B : MacBackend} [B.Lawful] {key : ByteArray}
@@ -241,7 +242,7 @@ theorem ofMac_verify_eq_ok_iff {B : MacBackend} [B.Lawful] {key : ByteArray}
       t.tag = B.mac key (macInput t.payload) ∧ codec.decode t.payload = .ok c := by
   by_cases ht : t.tag = B.mac key (macInput t.payload) <;>
     cases hd : codec.decode t.payload <;>
-    simp [ofMac, MacBackend.Lawful.eqTag_eq_true, ht, hd, Except.mapError]
+    simp [ofMac, MacBackend.Lawful.eqTag_eq_true_iff, ht, hd, Except.mapError]
 
 /-- The pure-Lean HMAC-SHA256 sealer: the tag is `HMAC(key, 0x00 || payload)`. -/
 def hmac (key : ByteArray) (codec : ByteCodec C E) : Sealer C SealedToken Unit (SealError E) :=
@@ -254,7 +255,7 @@ instance (key : ByteArray) (codec : ByteCodec C E) [codec.Lawful] : (hmac key co
 and the payload decodes to `c`. -/
 theorem hmac_verify_eq_ok_iff {key : ByteArray} {codec : ByteCodec C E} {t : SealedToken} {c : C} :
     (hmac key codec).verify t = .ok c ↔
-      t.tag = hmacSha256 key (macInput t.payload) ∧ codec.decode t.payload = .ok c :=
+      t.tag = PureHmac.hmacSha256 key (macInput t.payload) ∧ codec.decode t.payload = .ok c :=
   ofMac_verify_eq_ok_iff
 
 /-- The test-only unsigned sealer: the token is the encoded value itself. Anyone can forge
@@ -268,8 +269,8 @@ instance (codec : ByteCodec C E) [codec.Lawful] : (unsigned codec).Lawful where
 
 end Sealer
 
-/-- Text serialization codec for carrying tokens in HTTP headers or other text channels. -/
-structure TokenTextCodec (Tok : Type) where
+/-- Text serialization codec typeclass for carrying tokens in HTTP headers or text channels. -/
+class TokenTextCodec (Tok : Type) where
   /-- Serialize a token to text. -/
   toText : Tok → String
   /-- Parse a token from text. -/
@@ -293,12 +294,15 @@ instance {Tok : Type} (codec : TokenTextCodec Tok) [codec.Lawful] :
   ofText_toText t _ := TokenTextCodec.Lawful.ofText_toText t
 
 /-- Canonical text codec for `SealedToken`. -/
-def TokenTextCodec.sealedToken : TokenTextCodec SealedToken where
+@[instance_reducible] def SealedToken.textCodec : TokenTextCodec SealedToken where
   toText := SealedToken.toText
   ofText s := (SealedToken.ofText s).mapError reprStr
 
-instance : TokenTextCodec.sealedToken.Lawful where
+instance : TokenTextCodec SealedToken := SealedToken.textCodec
+
+instance : SealedToken.textCodec.Lawful where
   ofText_toText t := by
-    simp [TokenTextCodec.sealedToken, SealedToken.ofText_toText, Except.mapError]
+    simp [TokenTextCodec.ofText, TokenTextCodec.toText,
+      SealedToken.ofText_toText, Except.mapError]
 
 end PolyFunServer.Seal

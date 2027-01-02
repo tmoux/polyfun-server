@@ -5,9 +5,9 @@ import PolyFun.PFunctor.Handler.CacheMeter
 /-!
 # Middleware smoke tests
 
-Exercises `Middleware.apply`, `Middleware.andThen`, `Middleware.sumMap`, `Middleware.onLeft`,
-`Middleware.onRight`, `WithCtx`, `CommandSubstitution.toMiddleware`,
-`Handler.cache` used as a stateful middleware through `Stateful.link`, and `Protocol.withError`.
+Exercises `Middleware.wrap`, `Middleware.andThen`, `Middleware.sumMap`, `Middleware.onLeft`,
+`Middleware.onRight`, `PFunctor.withContext`, `IPFunctor.CommandSubstitution.toMiddleware`,
+`Handler.cache` used as a stateful middleware through `Stateful.link`, and `Protocol.withExcept`.
 -/
 
 namespace PolyFunServer.CoreTest.Core.MiddlewareBasics
@@ -43,19 +43,19 @@ def bracket : Middleware NameApi NameApi :=
 
 /-- `onLeft` applies `bump` to the numeric endpoint only. -/
 def mixed : Handler Id (NumApi + NameApi : PFunctor.{0, 0}) :=
-  (Middleware.onLeft bump).apply (Handler.sum double shout)
+  (Middleware.onLeft bump).wrap (Handler.sum double shout)
 
 /-- `onRight` applies `bracket` to the string endpoint only. -/
 def mixedRight : Handler Id (NumApi + NameApi : PFunctor.{0, 0}) :=
-  (Middleware.onRight bracket).apply (Handler.sum double shout)
+  (Middleware.onRight bracket).wrap (Handler.sum double shout)
 
 /-- `sumMap` applies independent middleware to both summands. -/
 def mixedBoth : Handler Id (NumApi + NameApi : PFunctor.{0, 0}) :=
-  (Middleware.sumMap bump bracket).apply (Handler.sum double shout)
+  (Middleware.sumMap bump bracket).wrap (Handler.sum double shout)
 
-/-- `WithCtx.curryEquiv` and `WithCtx.provide` compose directly with handlers. -/
-def ctxSrv : Handler Id (WithCtx Nat NumApi) :=
-  (WithCtx.curryEquiv Nat NumApi).symm fun c ↦ ⟨fun n ↦ pure (c + n)⟩
+/-- `withContext.curryEquiv` and `withContext.provide` compose directly with handlers. -/
+def ctxSrv : Handler Id (NumApi.withContext Nat) :=
+  (withContext.curryEquiv NumApi Nat).symm fun c ↦ ⟨fun n ↦ pure (c + n)⟩
 
 /-- A server in `StateM Nat` that counts how many times it is called. -/
 def countingDouble : Handler (StateM Nat) NumApi :=
@@ -75,17 +75,17 @@ def cached := (Handler.cache (P := NumApi)).link countingDouble
 def spec : Spec :=
   describe "MiddlewareBasics" do
     it "composes middleware via andThen" do
-      shouldBe (Id.run ((bump.apply double).toFun 3) : Nat) 9
-      shouldBe (Id.run (((bump.andThen twice).apply double).toFun 3) : Nat) 17
-      shouldBe (Id.run (((twice.andThen bump).apply double).toFun 3) : Nat) 18
-    it "applies onLeft, onRight, sumMap, and WithCtx.provide" do
+      shouldBe (Id.run ((bump.wrap double).toFun 3) : Nat) 9
+      shouldBe (Id.run (((bump.andThen twice).wrap double).toFun 3) : Nat) 17
+      shouldBe (Id.run (((twice.andThen bump).wrap double).toFun 3) : Nat) 18
+    it "applies onLeft, onRight, sumMap, and withContext.provide" do
       shouldBe (Id.run (mixed.toFun (Sum.inl 3)) : Nat) 9
       shouldBe (Id.run (mixed.toFun (Sum.inr "hi")) : String) "hi!"
       shouldBe (Id.run (mixedRight.toFun (Sum.inl 3)) : Nat) 6
       shouldBe (Id.run (mixedRight.toFun (Sum.inr "hi")) : String) "[hi]!"
       shouldBe (Id.run (mixedBoth.toFun (Sum.inl 3)) : Nat) 9
       shouldBe (Id.run (mixedBoth.toFun (Sum.inr "hi")) : String) "[hi]!"
-      shouldBe (Id.run ((ctxSrv.comapLens (WithCtx.provide NumApi 10)).toFun 4) : Nat) 14
+      shouldBe (Id.run ((ctxSrv.comapLens (withContext.provide NumApi 10)).toFun 4) : Nat) 14
     it "memoizes repeated calls via Handler.cache" do
       let (answerC, _cache, callsC) := ((askThrice.liftM cached).run ([], 0)).run
       shouldBe answerC 30
@@ -96,11 +96,11 @@ def spec : Spec :=
 
 /-- `toMiddleware` on a lens substitution matches `Handler.ofLens`. -/
 example {P Q : IPFunctor.Endo.{0, 0, 0} Nat} (l : IPFunctor.Lens P Q) :
-    CommandSubstitution.toMiddleware l.toSubstitution = Handler.ofLens (lensSigmaLens l) :=
-  CommandSubstitution.toMiddleware_toSubstitution l
+    IPFunctor.CommandSubstitution.toMiddleware l.toSubstitution = Handler.ofLens l.toSigmaLens :=
+  IPFunctor.CommandSubstitution.toMiddleware_toSubstitution l
 
-/-- `Protocol.withError` lets an error leave the state unchanged. -/
+/-- `Protocol.withExcept` lets an error leave the state unchanged. -/
 example (P : Protocol.{0, 0, 0} Nat) (s : Nat) (r : P.Req s) :
-    (P.withError String).next s r (.error "nope") = s := rfl
+    (P.withExcept String).next s r (.error "nope") = s := rfl
 
 end PolyFunServer.CoreTest.Core.MiddlewareBasics

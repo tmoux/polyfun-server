@@ -12,7 +12,7 @@ Provides constant-time native primitives backed by `libsodium` (`c/polyfun_crypt
   hashing (`crypto_pwhash_ALG_ARGON2ID13`).
 -/
 
-@[expose] public section
+public section
 
 namespace PolyFunServer.Crypto.Sodium
 
@@ -56,15 +56,16 @@ end Argon2Params
 
 /-- Low-level Argon2id password hash binding returning a PHC string. -/
 @[extern "polyfun_sodium_pwhash_str"]
-opaque pwhashStrRaw (password : @& String) (opsLimit memLimit : UInt64) : IO String
+private opaque pwhashStrRaw (password : @& String) (opsLimit memLimit : UInt64) : IO String
 
 /-- Low-level Argon2id PHC hash verification binding (returns `false` on malformed hashes). -/
 @[extern "polyfun_sodium_pwhash_str_verify"]
-opaque pwhashStrVerify (storedHash password : @& String) : IO Bool
+private opaque pwhashStrVerify (storedHash password : @& String) : IO Bool
 
 /-- Low-level Argon2id rehash check binding (returns `true` if malformed or parameters differ). -/
 @[extern "polyfun_sodium_pwhash_str_needs_rehash"]
-opaque pwhashStrNeedsRehashRaw (storedHash : @& String) (opsLimit memLimit : UInt64) : IO Bool
+private opaque pwhashStrNeedsRehashRaw (storedHash : @& String)
+    (opsLimit memLimit : UInt64) : IO Bool
 
 /-- Hash `password` with Argon2id using `params` (defaults to `.interactive`). -/
 def hashPassword (password : String) (params : Argon2Params := .interactive) : IO String :=

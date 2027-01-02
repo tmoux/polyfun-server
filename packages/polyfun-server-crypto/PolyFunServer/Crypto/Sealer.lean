@@ -17,23 +17,23 @@ exercised in `CryptoTest`.
 
 universe u v
 
-namespace PolyFunServer.Crypto
+namespace PolyFunServer.Seal.Sealer
 
-open PolyFunServer.Seal
+open PolyFunServer.Crypto
 
 /-- Native `libsodium` `Sealer.MacBackend` using `Sodium.hmacSha256` and `Sodium.constantTimeEq`. -/
-def sodiumMacBackend : Sealer.MacBackend where
+def MacBackend.sodiumHmacSha256 : MacBackend where
   mac := Sodium.hmacSha256
   eqTag := Sodium.constantTimeEq
 
 /-- Native `libsodium` HMAC-SHA256 sealer wire-compatible with `Sealer.hmac`. -/
-def sodiumHmacSealer {C : Type u} {E : Type v} (key : ByteArray) (codec : ByteCodec C E) :
+def sodiumHmac {C : Type u} {E : Type v} (key : ByteArray) (codec : ByteCodec C E) :
     Sealer C SealedToken Unit (SealError E) :=
-  Sealer.ofMac sodiumMacBackend key codec
+  ofMac .sodiumHmacSha256 key codec
 
 /-- Native `libsodium` key-ring HMAC-SHA256 sealer wire-compatible with `Sealer.hmacKeyRing`. -/
-def sodiumKeyRingSealer {C : Type u} {E : Type v} (kr : KeyRing) (codec : ByteCodec C E) :
+def sodiumHmacKeyRing {C : Type u} {E : Type v} (kr : HmacKeyRing) (codec : ByteCodec C E) :
     Sealer C KeyedToken Unit (SealError E) :=
-  Sealer.ofMacKeyRing sodiumMacBackend kr codec
+  ofMacKeyRing .sodiumHmacSha256 kr codec
 
-end PolyFunServer.Crypto
+end PolyFunServer.Seal.Sealer

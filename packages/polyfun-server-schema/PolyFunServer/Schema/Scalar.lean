@@ -64,8 +64,9 @@ def Scalar.decEq : (s : Scalar) → DecidableEq s.Denote
 
 instance (s : Scalar) : DecidableEq s.Denote := s.decEq
 
-/-- Optional JSON Schema validation keywords carried transparently by `Schema.named`,
-`RecSchema.scalar`, and `HasAtom`. Ignored by wire codecs; emitted by JSON Schema exporters. -/
+/-- Optional JSON Schema validation keywords carried transparently by `Schema.scalar`,
+`RecursiveSchema.scalar`, and `ScalarCodec`. Ignored by wire codecs; emitted by JSON Schema
+exporters. -/
 structure ScalarConstraints where
   /-- Minimum string length in Unicode code points (`minLength`). -/
   minLength? : Option Nat := none

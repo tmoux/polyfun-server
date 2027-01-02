@@ -2,13 +2,14 @@ module
 
 public import Lean.Data.Json
 public import PolyFunServer.Schema.Schema
-public import PolyFunServer.Schema.UrlCodec
+public import PolyFunServer.Schema.DecodeError
+public import PolyFunServer.Schema.TextCodec
 
 /-!
 # Configurable canonical JSON codec for closed wire schemas
 
 Encodes and decodes `Scalar` and `Schema` values to and from `Lean.Json` under
-configurable `JsonEncodingOptions`:
+configurable `JsonOptions`:
 
 * `.nat` and `.int` use exact `Lean.JsonNumber` values with `exponent := 0`.
 * `.bytes` uses unpadded RFC 4648 §5 base64url strings.
@@ -19,7 +20,7 @@ configurable `JsonEncodingOptions`:
 * `TagStyle`: `.adjacent` (default `"tag"` / `"value"`), `.external` (`{"A": ...}`),
   or `.internal` (`{tagField: "A", ...}`).
 * `.record fields` inserts fields right-to-left into `Std.TreeMap.Raw` so lookup
-  lemmas follow directly from `WFFor` and `getElem?_insert`.
+  lemmas follow directly from `isWFFor` and `getElem?_insert`.
 
 `Schema.encodeJson` and `Schema.decodeJson` specialize `encodeJsonWith {}` /
 `decodeJsonWith {}`.
@@ -30,6 +31,8 @@ configurable `JsonEncodingOptions`:
 namespace PolyFunServer.Schema
 
 open Lean
+
+namespace JsonCodecInternal
 
 /-- Construct the underlying map for a single-entry JSON object `{(k, v)}`. -/
 abbrev singleObjMap (k : String) (v : Json) : Std.TreeMap.Raw String Json compare :=
@@ -47,6 +50,8 @@ def mkSingleObj (k : String) (v : Json) : Json := Json.obj (singleObjMap k v)
 def mkPairObj (k₁ : String) (v₁ : Json) (k₂ : String) (v₂ : Json) : Json :=
   Json.obj (pairObjMap k₁ v₁ k₂ v₂)
 
+end JsonCodecInternal
+
 /-- Encode a scalar value as canonical `Lean.Json`. -/
 def Scalar.encodeJson : (s : Scalar) → s.Denote → Json
   | .unit, _ => Json.null
@@ -59,68 +64,68 @@ def Scalar.encodeJson : (s : Scalar) → s.Denote → Json
 /-- Decode a `Lean.Json` value into a scalar value. -/
 def Scalar.decodeJson : (s : Scalar) → Json → Except DecodeError s.Denote
   | .unit, Json.null => .ok ()
-  | .unit, j => .error (.parseError "null" j.compress)
+  | .unit, j => .error (.parse "null" j.compress)
   | .bool, Json.bool b => .ok b
-  | .bool, j => .error (.parseError "bool" j.compress)
+  | .bool, j => .error (.parse "bool" j.compress)
   | .nat, Json.num num =>
     if num.exponent == 0 && num.mantissa ≥ 0 then .ok num.mantissa.toNat
-    else .error (.parseError "nat" num.toString)
-  | .nat, j => .error (.parseError "nat" j.compress)
+    else .error (.parse "nat" num.toString)
+  | .nat, j => .error (.parse "nat" j.compress)
   | .int, Json.num num =>
     if num.exponent == 0 then .ok num.mantissa
-    else .error (.parseError "int" num.toString)
-  | .int, j => .error (.parseError "int" j.compress)
+    else .error (.parse "int" num.toString)
+  | .int, j => .error (.parse "int" j.compress)
   | .string, Json.str s => .ok s
-  | .string, j => .error (.parseError "string" j.compress)
+  | .string, j => .error (.parse "string" j.compress)
   | .bytes, Json.str s => base64UrlDecode s
-  | .bytes, j => .error (.parseError "base64url string" j.compress)
+  | .bytes, j => .error (.parse "base64url string" j.compress)
 
 mutual
   /-- Encode a structured wire value as `Lean.Json` using `opts`.
-  Precondition: `s.WFFor opts = true`. -/
-  def Schema.encodeJsonWith (opts : JsonEncodingOptions) : (s : Schema) → s.Denote → Json
-    | .scalar s, v => s.encodeJson v
+  Precondition: `s.isWFFor opts = true`. -/
+  def Schema.encodeJsonWith (opts : JsonOptions) : (s : Schema) → s.Denote → Json
+    | .scalar s _, v => s.encodeJson v
     | .option _, none => Json.null
     | .option inner, some v =>
       if opts.optionStyle.wraps inner then
-        mkSingleObj "some" (inner.encodeJsonWith opts v)
+        JsonCodecInternal.mkSingleObj "some" (inner.encodeJsonWith opts v)
       else
         inner.encodeJsonWith opts v
     | .array elem, xs => Json.arr (xs.map (elem.encodeJsonWith opts))
-    | .dict val, mp => Json.obj (JsonMap.toTreeMap (mp.map (val.encodeJsonWith opts)))
-    | .record fields, v => Json.obj (fields.encodeRecordMapWith opts v)
-    | .tagged vars, v => vars.encodeTaggedWith opts v
+    | .dict val, mp => Json.obj (StringMap.toRawTreeMap (mp.map (val.encodeJsonWith opts)))
+    | .record fields, v => Json.obj (fields.encodeRecordJsonMapWith opts v)
+    | .tagged vars, v => vars.encodeTaggedJsonWith opts v
     | .dynamic _, v => v.toJson
-    | .named _ _ body _, v => body.encodeJsonWith opts v
+    | .named _ body _, v => body.encodeJsonWith opts v
 
   /-- Encode a record entry spine right-to-left into a `Std.TreeMap.Raw` using `opts`. -/
-  def Entries.encodeRecordMapWith (opts : JsonEncodingOptions) :
+  def Entries.encodeRecordJsonMapWith (opts : JsonOptions) :
       (fs : Entries) → fs.RecordDenote → Std.TreeMap.Raw String Json compare
     | .nil, _ => Std.TreeMap.Raw.empty
     | .cons name _ f r, (vf, vr) =>
-      (r.encodeRecordMapWith opts vr).insert name (f.encodeJsonWith opts vf)
+      (r.encodeRecordJsonMapWith opts vr).insert name (f.encodeJsonWith opts vf)
 
   /-- Encode a tagged union value using `opts.tagStyle`. -/
-  def Entries.encodeTaggedWith (opts : JsonEncodingOptions) :
+  def Entries.encodeTaggedJsonWith (opts : JsonOptions) :
       (vs : Entries) → vs.TaggedDenote → Json
     | .nil, v => nomatch v
     | .cons tag _ p _, .inl vp =>
       let enc := p.encodeJsonWith opts vp
       match opts.tagStyle with
-      | .adjacent tf vf => mkPairObj tf (Json.str tag) vf enc
-      | .external => mkSingleObj tag enc
+      | .adjacent tf vf => JsonCodecInternal.mkPairObj tf (Json.str tag) vf enc
+      | .external => JsonCodecInternal.mkSingleObj tag enc
       | .internal tf =>
         match enc with
         | Json.obj m => Json.obj (m.insert tf (Json.str tag))
-        | other => mkPairObj tf (Json.str tag) "value" other
-    | .cons _ _ _ r, .inr vr => r.encodeTaggedWith opts vr
+        | other => JsonCodecInternal.mkPairObj tf (Json.str tag) "value" other
+    | .cons _ _ _ r, .inr vr => r.encodeTaggedJsonWith opts vr
 end
 
 mutual
   /-- Decode a `Lean.Json` value according to schema `s` using `opts`. -/
-  def Schema.decodeJsonWith (opts : JsonEncodingOptions) :
+  def Schema.decodeJsonWith (opts : JsonOptions) :
       (s : Schema) → Json → Except DecodeError s.Denote
-    | .scalar s, j => s.decodeJson j
+    | .scalar s _, j => s.decodeJson j
     | .option _, Json.null => .ok none
     | .option inner, j =>
       if opts.optionStyle.wraps inner then
@@ -129,38 +134,38 @@ mutual
           match m.get? "some" with
           | some v => (inner.decodeJsonWith opts v).map some
           | none => .error (.missingField "some")
-        | _ => .error (.parseError "wrapped option object" j.compress)
+        | _ => .error (.parse "wrapped option object" j.compress)
       else
         (inner.decodeJsonWith opts j).map some
     | .array elem, Json.arr xs => xs.mapM (elem.decodeJsonWith opts)
-    | .array _, j => .error (.parseError "array" j.compress)
-    | .dict val, Json.obj m => JsonMap.mapM (val.decodeJsonWith opts) (JsonMap.ofTreeMap m)
-    | .dict _, j => .error (.parseError "object map" j.compress)
-    | .record fields, Json.obj m => fields.decodeRecordMapWith opts m
-    | .record _, j => .error (.parseError "object" j.compress)
+    | .array _, j => .error (.parse "array" j.compress)
+    | .dict val, Json.obj m => StringMap.mapM (val.decodeJsonWith opts) (StringMap.ofRawTreeMap m)
+    | .dict _, j => .error (.parse "object map" j.compress)
+    | .record fields, Json.obj m => fields.decodeRecordJsonMapWith opts m
+    | .record _, j => .error (.parse "object" j.compress)
     | .tagged vars, Json.obj m =>
       match opts.tagStyle with
       | .adjacent tf vf =>
         match m.get? tf, m.get? vf with
-        | some (Json.str tag), some val => vars.decodeTaggedWith opts tag val
+        | some (Json.str tag), some val => vars.decodeTaggedJsonWith opts tag val
         | none, _ => .error (.missingField tf)
         | some _, none => .error (.missingField vf)
-        | some tj, _ => .error (.parseError "string tag" tj.compress)
+        | some tj, _ => .error (.parse "string tag" tj.compress)
       | .external =>
         match m.toList with
-        | [(tag, val)] => vars.decodeTaggedWith opts tag val
-        | _ => .error (.parseError "externally tagged object" (Json.obj m).compress)
+        | [(tag, val)] => vars.decodeTaggedJsonWith opts tag val
+        | _ => .error (.parse "externally tagged object" (Json.obj m).compress)
       | .internal tf =>
         match m.get? tf with
-        | some (Json.str tag) => vars.decodeTaggedWith opts tag (Json.obj m)
+        | some (Json.str tag) => vars.decodeTaggedJsonWith opts tag (Json.obj m)
         | none => .error (.missingField tf)
-        | some tj => .error (.parseError "string tag" tj.compress)
-    | .tagged _, j => .error (.parseError "tagged union object" j.compress)
-    | .dynamic _, j => JsonVal.ofJson j
-    | .named _ _ body _, j => body.decodeJsonWith opts j
+        | some tj => .error (.parse "string tag" tj.compress)
+    | .tagged _, j => .error (.parse "tagged union object" j.compress)
+    | .dynamic _, j => WireVal.ofJson j
+    | .named _ body _, j => body.decodeJsonWith opts j
 
   /-- Decode a record entry spine from a JSON object map using `opts`. -/
-  def Entries.decodeRecordMapWith (opts : JsonEncodingOptions) :
+  def Entries.decodeRecordJsonMapWith (opts : JsonOptions) :
       (fs : Entries) → Std.TreeMap.Raw String Json compare → Except DecodeError fs.RecordDenote
     | .nil, _ => .ok ()
     | .cons name _ f r, m =>
@@ -168,16 +173,16 @@ mutual
       | none => .error (.missingField name)
       | some vj => do
         let vf ← f.decodeJsonWith opts vj
-        let vr ← r.decodeRecordMapWith opts m
+        let vr ← r.decodeRecordJsonMapWith opts m
         pure (vf, vr)
 
   /-- Decode a tagged union payload given its string discriminator `tag` using `opts`. -/
-  def Entries.decodeTaggedWith (opts : JsonEncodingOptions) :
+  def Entries.decodeTaggedJsonWith (opts : JsonOptions) :
       (vs : Entries) → String → Json → Except DecodeError vs.TaggedDenote
     | .nil, tag, _ => .error (.unknownTag tag)
     | .cons vtag _ p r, tag, j =>
       if tag == vtag then (p.decodeJsonWith opts j).map .inl
-      else (r.decodeTaggedWith opts tag j).map .inr
+      else (r.decodeTaggedJsonWith opts tag j).map .inr
 end
 
 /-- Encode a structured wire value using default JSON options (`{}`). -/

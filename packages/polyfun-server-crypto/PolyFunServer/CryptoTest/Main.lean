@@ -7,7 +7,7 @@ import PolyFunServer.CryptoTest.Property
 
 Verifies FIPS 180-4 SHA-256 vectors, RFC 4231 HMAC-SHA256 vectors (including empty keys and keys
 longer than one 64-byte block), `Sodium.constantTimeEq`, bidirectional wire compatibility
-with pure-Lean `PolyFunServer.Seal` sealers (single-key and rotating `KeyRing`), Argon2id
+with pure-Lean `PolyFunServer.Seal` sealers (single-key and rotating `HmacKeyRing`), Argon2id
 password hashing, and differential `Plausible` properties.
 -/
 
@@ -55,13 +55,13 @@ private def hashAndHmacSpec : Spec :=
                  "by the HMAC algorithm."))))
         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
       shouldBe (Sodium.hmacSha256 ByteArray.empty (utf8 "msg")).data
-        (hmacSha256 ByteArray.empty (utf8 "msg")).data
+        (PureHmac.hmacSha256 ByteArray.empty (utf8 "msg")).data
       shouldBe (Sodium.hmacSha256 (utf8 "key") ByteArray.empty).data
-        (hmacSha256 (utf8 "key") ByteArray.empty).data
+        (PureHmac.hmacSha256 (utf8 "key") ByteArray.empty).data
       shouldBe (Sodium.hmacSha256 (rep 64 0x55) (utf8 "boundary")).data
-        (hmacSha256 (rep 64 0x55) (utf8 "boundary")).data
+        (PureHmac.hmacSha256 (rep 64 0x55) (utf8 "boundary")).data
       shouldBe (Sodium.hmacSha256 (rep 65 0x55) (utf8 "boundary")).data
-        (hmacSha256 (rep 65 0x55) (utf8 "boundary")).data
+        (PureHmac.hmacSha256 (rep 65 0x55) (utf8 "boundary")).data
     it "verifies constantTimeEq equality and mismatch behavior" do
       shouldBe (Sodium.constantTimeEq (utf8 "abcdef") (utf8 "abcdef")) true
       shouldBe (Sodium.constantTimeEq ByteArray.empty ByteArray.empty) true
@@ -69,12 +69,12 @@ private def hashAndHmacSpec : Spec :=
       shouldBe (Sodium.constantTimeEq (utf8 "abc") (utf8 "abcd")) false
 
 private def sealerCompatSpec : Spec :=
-  describe "Sealer and KeyRing cross-compatibility" do
+  describe "Sealer and HmacKeyRing cross-compatibility" do
     it "cross-verifies single-key sealers and rejects tampering" do
       let secret := utf8 "shared-signing-secret-32-bytes!!"
       let codec := ByteCodec.binary (Nat × String)
       let pureS := Sealer.hmac secret codec
-      let sodS := sodiumHmacSealer secret codec
+      let sodS := Sealer.sodiumHmac secret codec
       let val := (42, "alice")
       let tPure := pureS.mint val ()
       let tSod := sodS.mint val ()
@@ -86,15 +86,15 @@ private def sealerCompatSpec : Spec :=
         | .error .badTag => true | _ => false) true
       shouldBe (match sodS.verify { tPure with tag := ByteArray.empty } with
         | .error .badTag => true | _ => false) true
-    it "cross-verifies rotating KeyRing sealers and rejects swapped/unknown/pruned kids" do
+    it "cross-verifies rotating HmacKeyRing sealers and rejects swapped/unknown/pruned kids" do
       let codec := ByteCodec.binary (Nat × String)
       let val := (42, "alice")
-      let kr1 := KeyRing.single "k1" (utf8 "secret-key-one-0000")
+      let kr1 := HmacKeyRing.single "k1" (utf8 "secret-key-one-0000")
       let kr2 := kr1.rotate "k2" (rep 100 0x42)
       let pKr1 := Sealer.hmacKeyRing kr1 codec
-      let sKr1 := sodiumKeyRingSealer kr1 codec
+      let sKr1 := Sealer.sodiumHmacKeyRing kr1 codec
       let pKr2 := Sealer.hmacKeyRing kr2 codec
-      let sKr2 := sodiumKeyRingSealer kr2 codec
+      let sKr2 := Sealer.sodiumHmacKeyRing kr2 codec
       let tk1Pure := pKr1.mint val ()
       let tk2Sod := sKr2.mint (99, "bob") ()
       shouldBe (sKr2.verify tk1Pure).toOption (some val)
@@ -103,7 +103,7 @@ private def sealerCompatSpec : Spec :=
         | .error .badTag => true | _ => false) true
       shouldBe (match sKr2.verify { tk1Pure with kid := "ghost" } with
         | .error .badTag => true | _ => false) true
-      let sKrPruned := sodiumKeyRingSealer (kr2.prune "k1") codec
+      let sKrPruned := Sealer.sodiumHmacKeyRing (kr2.prune "k1") codec
       shouldBe (match sKrPruned.verify (sKr1.mint val ()) with
         | .error .badTag => true | _ => false) true
 
