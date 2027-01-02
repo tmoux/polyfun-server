@@ -8,7 +8,7 @@ public import PolyFunServer.Api
 Defines:
 * `SessionState`: finite-state authentication & privilege lifecycle (`unauth → mfaPending uid →
   active uid ↔ locked uid / stepUp uid → closed`), with derived `Wire`.
-* Request/response DTOs with derived kernel-verified `Wire` (`HasSchema` + `LawfulHasSchema`).
+* Request/response DTOs with derived kernel-verified `Wire` (`WireCodec` + `LawfulWireCodec`).
 * Ownership-refined dependent response types (`OwnedEntry`, `OwnedEntries`, `OwnedExport`)
   enforcing tenant isolation at the type level.
 * `VaultError` with an `ErrorStatus` instance mapping domain errors to non-2xx HTTP statuses.
@@ -167,6 +167,6 @@ inductive VaultError where
   | versionConflict
   /-- Request field failed domain validation (`400 Bad Request`). -/
   | invalidInput (detail : String)
-  deriving DecidableEq, Repr, Wire, HttpError
+  deriving DecidableEq, Repr, Wire, ErrorStatus
 
 end PasswordManager

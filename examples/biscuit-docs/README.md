@@ -142,16 +142,16 @@ Full Server (docshare_server)                  Verifier Microservice (--verifier
   └─ HttpApp.withSecurityHeaders                 └─ HttpApp.withSecurityHeaders
        └─ HttpApp.withRateLimit (429)                 └─ HttpApp.withRateLimit (429)
             └─ HttpApp.ofService                           └─ HttpApp.ofService
-                 ├─ DocShareService.publicApi                   ├─ GET /health (TrieRouter)
+                 ├─ DocShareService.publicApi                   ├─ GET /health (RouteTrie)
                  └─ SessionAuth.biscuit                         └─ SessionAuth.biscuitVerifier
                       └─ Auth.compile (BiscuitKeyRing)               └─ Auth.compileVerifier
-                           └─ SqliteStore + users/docs                  (VerifierAuthInfra:
+                           └─ SqliteStore + users/docs                  (VerifierInfra:
                               (Argon2id PHC hashes)                      no IssueE / no burn)
 ```
 
 Layers from innermost to outermost:
 
-1. **Trie router (`httpServer`):** Dispatches public routes before session routes.
+1. **Trie router (`routerMiddleware`):** Dispatches public routes before session routes.
 2. **Single-pass Biscuit session layer (`SessionAuth.biscuit` / `SessionAuth.biscuitVerifier`):**
    Parses `Authorization: Bearer`, verifies Ed25519 signature chain and Datalog policies once against
    live HTTP/route facts and `current_time`, and forwards the `VerifiedBiscuit` into
@@ -166,20 +166,20 @@ Layers from innermost to outermost:
 > - `SessionAuth.biscuit` and `SessionAuth.biscuitVerifier` encapsulate the single-pass verifier
 >   handler so policy checks always run before `Auth.compile`.
 > - In this single-SQLite demo, `--verifier-only` enforces read-only revocation access via
->   `revocationCheckHandler : Handler IO (RevocationCheckE Nat)` and `VerifierAuthInfra`
+>   `nullifierCheckHandler : Handler IO (NullifierCheckE Nat)` and `VerifierInfra`
 >   (no `IssueE`, no `NullifierOp.burn`) while keeping `docs` writable; production deployments can
 >   split nullifiers into a separate read-only database replica.
 > - Each authenticated request performs a single Ed25519 chain verification and Datalog
 >   authorization pass before `Auth.compile` inspects claims. Use TLS in front of non-loopback
 >   bindings (the server warns otherwise).
-> - Token files written by `docshare_cli` use `SessionStore.atomicFile`, writing inside an
+> - Token files written by `docshare_cli` use `TokenJar.atomicFile`, writing inside an
 >   exclusive `0700` temporary directory with `0600` file permissions before atomic rename.
 
 ## Codebase Map
 
 - [BiscuitDocs/Model.lean](BiscuitDocs/Model.lean): `Role`, `DocSessionState`, `DocError`
-  (`deriving Wire, HttpError`), `BoundedString` request DTOs, `OwnedDoc`/`OwnedDocList`, and
-  validation delegating to `PolyFunServer.Sqlite`.
+  (`deriving Wire, ErrorStatus`), `BoundedString` request DTOs, `OwnedDoc`/`OwnedDocList`, and
+  validation delegating to `PolyFunServer.Schema`.
 - [BiscuitDocs/Keys.lean](BiscuitDocs/Keys.lean): `PublicKeyRingResp` parsing/validation,
   `docShareBiscuitConfig`, and offline attenuate/seal/inspect wrappers (reusing
   `PolyFunServer.Biscuit` key helpers).
@@ -187,8 +187,8 @@ Layers from innermost to outermost:
   (`DocsRoutes`, `DocShareService`, `DocsVerifierService`) with inline `| noRateLimit`,
   `| tag "auth"`, `| when ... => ...` mount guards, and `PUnit`-elided transitions.
 - [BiscuitDocs/Store.lean](BiscuitDocs/Store.lean): `DocStore` built on shared
-  `PolyFunServer.Sqlite.SqliteStore` (using `store.sql.tokenStore` and
-  `store.sql.revocationCheckHandler` directly) with Argon2id PHC password hashes, exception-safe
+  `PolyFunServer.Sqlite.SqliteStore` (using `store.sql.nullifierStore` and
+  `store.sql.nullifierCheckHandler` directly) with Argon2id PHC password hashes, exception-safe
   `withStmt` queries, and out-of-band `setUserRole`.
 - [BiscuitDocs/Server.lean](BiscuitDocs/Server.lean): `CommonServerConfig` + `HttpApp.ofService`
   assembly (`docShareApp`, `docsVerifierApp`) sharing `docsHandlers`, zero-repeat
@@ -197,7 +197,7 @@ Layers from innermost to outermost:
   (full and `--verifier-only` modes, `--print-routes`, `--print-mermaid`, reusing
   `ClientConfig.parseHostAddr`).
 - [BiscuitDocs/CliMain.lean](BiscuitDocs/CliMain.lean): `docshare_cli` executable on `Cli`
-  using `SessionStore.atomicFile`, `DocShareService.sessionClient` (`StoredServiceClient`), and
+  using `TokenJar.atomicFile`, `DocShareService.storedClient` (`StoredServiceClient`), and
   `ClientConfig.parseHostAddr` (online workspace commands and offline Biscuit commands).
 - [BiscuitDocsTest/Main.lean](BiscuitDocsTest/Main.lean): live loopback TCP + SQLite + Ed25519
   test suite using `DocShareService.{withLoopbackClient,testClient}` and
@@ -208,7 +208,7 @@ Layers from innermost to outermost:
 - **Service-level proofs (`service` macro):** `DocShareService` and `DocsVerifierService`
   automatically discharge codec lawfulness, well-formedness, borrow-safety, and public/session
   disjointness at elaboration time.
-- **Least-privilege verifier (`DocsVerifierService.allBorrow`):** `VerifiedServiceGroup.allBorrow`
+- **Least-privilege verifier (`DocsVerifierService.allBorrow`):** `VerifiedService.allBorrow`
   discharges its `allBorrow = true` obligation by default tactic at the call site, feeding
   `SessionAuth.biscuitVerifier` / `compileVerifier` so neither `IssueE` nor `NullifierOp.burn`
   exists in the verifier's effect signature.

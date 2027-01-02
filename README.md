@@ -26,179 +26,186 @@ polyfun-server-core
 
 - `packages/polyfun-server-schema` (`PolyFunServer.Schema`):
   - Closed `Type 0` wire schema universe (`Scalar`, `Schema` / `Entries` using `List.Pairwise`,
-    `Schema.WFFor` / `Entries.WFFor` parameterized by `JsonEncodingOptions`), tail-recursive
-    RFC 3986 percent-encoding, path-segment, and base64url codecs, unified canonical JSON codec
-    (`encodeJsonWith` / `decodeJsonWith` with `TagStyle` and `OptionStyle`), verified unified
-    binary codec (`encodeBinary` / `decodeBinary` / `decodeBinaryBounded` with UTF-8 strings,
-    cumulative node budget, and `decodeBinary_encodeBinary`), `HasAtom` / `HasSchema` /
-    `Lawful*` / `Wire` classes with `NonEmptyString` / `BoundedString` / `NoNulString` and
-    `ofPrism` / `ofRetraction` combinators, `deriving HasSchema, LawfulHasSchema, Wire` handlers,
-    `Std.ExtTreeMap`-backed canonical `JsonMap α`, canonical recursive `JsonVal` and `RecSchema`
-    (with `RecSchema.WF`, `HasSchema.ofRecPrism`, and `LawfulHasSchema.ofRecPrism`), and
-    round-trip soundness theorems.
+    `Schema.WFFor` / `Entries.WFFor` parameterized by `JsonOptions`), tail-recursive
+    RFC 3986 percent-encoding, path-segment, and base64url codecs (`TextCodec.lean`), unified
+    canonical JSON codec (`encodeJsonWith` / `decodeJsonWith` with `TagStyle` and `OptionStyle`),
+    verified unified binary codec (`encodeBinary` / `decodeBinary` / `decodeBinaryBounded` with
+    UTF-8 strings, cumulative node budget, and `decodeBinary_encodeBinary`), `ScalarCodec` /
+    `WireCodec` / `Lawful*` / `Wire` classes with `NonEmptyString` / `BoundedString` /
+    `NoNulString` and `ofPrism` / `ofRetraction` combinators,
+    `deriving WireCodec, LawfulWireCodec, Wire` handlers, `Std.ExtTreeMap`-backed canonical
+    `StringMap α`, canonical recursive `WireVal` and `RecursiveSchema` (with `RecursiveSchema.WF`,
+    `WireCodec.ofRecPrism`, and `LawfulWireCodec.ofRecPrism`), and round-trip soundness theorems.
 - `packages/polyfun-server-core` (`PolyFunServer.Core`):
-  - `TokenUsage` (`borrow` / `spawn` / `consume`), `Core.focus` optics (`focusSigmaLens`,
-    `focusReindexing`, `lensSigmaLens`, `reindexingSigmaLens`, `sumSigmaEquiv`),
-    universe-polymorphic `TransitionSpec` (`Step` / `Steps` via `Relation.ReflTransGen`) and
-    `Protocol`, `Server` coalgebras over `TransitionSpec`, `Client` / `ClientFamily` /
-    `ClientIndexed` with `do`-notation, and `runSession` / `runSessionVal` / `runSessionIndexed`
-    (`runSession_imap`, `attachSteps`, `freeM_liftM_liftBind`).
+  - `Usage` (`borrow` / `spawn` / `consume`), `IPFunctor.focus` optics (`focusSigmaLens`,
+    `focusReindexing`, `Lens.toSigmaLens`, `Reindexing.toSigmaLens`, `sumSigmaEquiv`),
+    universe-polymorphic `OpenProtocol` (`Step` / `Steps` via `Relation.ReflTransGen`) and
+    `Protocol`, `Server` coalgebras over `OpenProtocol`, `ISession` / `Session` / `Session₂`
+    with `do`-notation (`.lift`, `.run`, `.runExcept`, `.attachSteps`), and
+    `FreeM.liftM_liftBind`.
   - `PolyFunServer.Core.Middleware`: `Middleware Outer Inner` and `StatefulMiddleware` as free
-    handlers (`apply`, `andThen`, `ofLens`, `sumMap`, `onLeft`, `onRight`), `WithCtx`
-    request-scoped context (`forget`, `ignoring`, `provide`, `map`, `curryEquiv`),
-    `Protocol.withError` and `Server.ofExceptT`, `CommandSubstitution.toMiddleware`
-    (`toMiddleware_toSubstitution`, `runSession_toMiddleware`), `Adapter` (`link`,
-    `andThenServer`), `runSessionExcept` / `runSessionValExcept`, and the generic
-    `runSession_simulate` / `runSessionVal_simulate` lemmas.
+    handlers (`wrap`, `andThen`, `ofLens`, `sumMap`, `onLeft`, `onRight`),
+    `PFunctor.withContext` request-scoped context (`forget`, `Handler.ignoreContext`, `provide`,
+    `map`, `curryEquiv`), `OpenProtocol.withExcept` / `Protocol.withExcept` and `Server.ofExceptT`,
+    `IPFunctor.CommandSubstitution.toMiddleware` (`toMiddleware_toSubstitution`,
+    `ISession.run_toMiddleware`), `Bridge` (`link`, `andThenServer`), and the generic
+    `ISession.runExcept_simulate` / `Session.runExcept_simulate` lemmas.
 - `packages/polyfun-server-seal` (`PolyFunServer.Seal`):
   - Pure `Sealer` interface (`mint` / `verify`) with completeness law
     `Sealer.Lawful.verify_mint`, `ByteCodec` (`ByteCodec.json`,
     kernel-verified `ByteCodec.binary` and `ByteCodec.binaryBounded`),
-    `SealedToken` compact text encoding (`ofText_toText`), pure-Lean SHA-256,
-    HMAC-SHA256, and verified constant-time comparison (`constantTimeEq`,
-    `constantTimeEq_eq_true_iff`), `Sealer.hmac` (`hmac_verify_eq_ok_iff`),
-    zero-downtime key rotation (`KeyRing`, `KeyedToken`, `Sealer.hmacKeyRing`,
-    `GenericKeyRing.rotate?` / `prune` with rotation-preservation theorems), and
-    test-only `Sealer.unsigned`.
+    `class TokenTextCodec (Tok : Type)` with `SealedToken.textCodec` (`ofText_toText`),
+    `PolyFunServer.Seal.PureHmac` (pure-Lean SHA-256, HMAC-SHA256, and verified constant-time
+    comparison `constantTimeEq`, `constantTimeEq_eq_true_iff`), `Sealer.hmac`
+    (`hmac_verify_eq_ok_iff`), zero-downtime key rotation (`KeyRing`, `HmacKeyRing`, `KeyedToken`,
+    `KeyedToken.textCodec`, `Sealer.hmacKeyRing`, `KeyRing.rotate?` / `prune` with
+    rotation-preservation theorems), and test-only `Sealer.unsigned`.
 - `packages/polyfun-server-crypto` (`PolyFunServer.Crypto`):
   - Optional native `libsodium` cryptography backend providing constant-time
     `Sodium.sha256`, RFC 2104 streaming `Sodium.hmacSha256` (arbitrary key
     lengths, state wiped with `sodium_memzero`), `Sodium.constantTimeEq`
     (`sodium_memcmp`), Argon2id password hashing (`Sodium.Argon2Params`), and
-    drop-in `sodiumHmacSealer` / `sodiumKeyRingSealer` wire-compatible with
-    `PolyFunServer.Seal` (intentionally without `Sealer.Lawful` instances
-    because `Sodium.*` are opaque native bindings).
+    drop-in `Sealer.MacBackend.sodiumHmacSha256` / `Sealer.sodiumHmac` /
+    `Sealer.sodiumHmacKeyRing` wire-compatible with `PolyFunServer.Seal`
+    (intentionally without `Sealer.Lawful` instances because `Sodium.*` are
+    opaque native bindings).
 - `packages/polyfun-server-tls` (`PolyFunServer.Tls`):
   - Optional OpenSSL TLS 1.2+ sans-I/O `BIO_s_mem` transport wrapping `Std.Http`
     servers and clients over HTTPS with reusable `TlsClientCtx`.
 - `packages/polyfun-server-biscuit` (`PolyFunServer.Biscuit`, `PolyFunServer.Biscuit.Http`):
   - Optional Ed25519 Biscuit token backend for `Sealer` backed by
-    `biscuit-lean` (with `libsodium` and `libcrypto`), providing `BiscuitToken`,
-    `TokenTextCodec.biscuitToken`, least-privilege `BiscuitPublicKeyRing`,
-    collision-safe `BiscuitKeyRing` (using `GenericKeyRing.containsKid` /
+    `biscuit-lean` (with `libsodium` and `libcrypto`), split into `Biscuit.Token`,
+    `Biscuit.Auth`, `Biscuit.Keys`, and `Biscuit.Attenuate`, providing `BiscuitToken`,
+    `instance : TokenTextCodec BiscuitToken`, least-privilege `BiscuitPublicKeyRing`,
+    collision-safe `BiscuitKeyRing` (using `KeyRing.containsKid` /
     `rotate?` / `prune`), strict block-0 unique claims extraction
     (`extractAuthorityClaims_eq_ok_iff`), extra-authority validation, and
     bounded decode limits.
   - Opt-in `PolyFunServer.Biscuit.Http`: single-pass Datalog HTTP-fact
-    authorization (`biscuitPolicyMiddleware`) plus `SessionAuth.biscuit`
+    authorization (`biscuitPolicyMiddleware`, `biscuitVerifyHandler`,
+    `biscuitSessionMiddleware` over `BiscuitAuthWire`) plus `SessionAuth.biscuit`
     and `SessionAuth.biscuitVerifier` for direct `HttpApp.ofService` assembly.
 - `packages/polyfun-server-api` (`PolyFunServer.Api`):
   - Pure typed HTTP wire model (`HttpBody`, `HttpRequest`, `HttpResponse`,
     `HttpWire`) over `Std.Http.Method` and `Std.Http.Status`, typed response &
-    error codecs (`ErrorStatus`, `HttpResponseCodec`,
-    `LawfulHttpResponseCodec`, `WithHeader`, `StatusTag`
-    (`UnwrapStatus`/`UnwrapStatusFamily`), `Created`, `Accepted`, `NoContent`,
-    `WithStatus`, `PlainText` with `Coe String PlainText`, `HttpError` (with `deriving ErrorStatus` / `HttpError`),
+    error codecs (`ErrorStatus`, `ResponseCodec`,
+    `LawfulResponseCodec`, `WithHeader`, `AtStatus`,
+    `Created`, `Accepted`, `NoContent`, `WithStatus`, `PlainText` with
+    `Coe String PlainText`, `HttpError` (with `deriving ErrorStatus`),
     `RouteError.unauthorized` / `.forbidden`), modular first-class combinator DSL
     (`Wire`, `Error`, `Form`, `Multipart`, `Response`, `Negotiation`,
-    `Parts`, `Request`, `Endpoint`, `Spec`, `Syntax`, `Verify`), `ApiM`,
-    curried `refine`, `EndpointMeta`, inline `when`/`guard`/`rateCost`/
+    `Parts`, `Request`, `Endpoint`, `Spec`, `DSL`, `WireBridge`, `Verify`),
+    `ApiM`, curried `refine`, `EndpointMeta`, inline `when`/`guard`/`rateCost`/
     `noRateLimit`/`tag`, `when%` / `prism%`, `:>` / `:<|>`, slash-delimited
-    mount paths, unified `SlotKind`/`FromSlot`/`MultiSlot` request slots,
-    `RespFamily` (`.const` / `.dep`) with `LawfulRespCodec`, `ApiSpec.focus` /
-    `focusOptic` / `focusBorrow`, `borrowSafe` / `allBorrow` / `hasBorrow`,
-    `routes` / `service` emitting `VerifiedApiGroup` / `VerifiedRoutes` /
-    `VerifiedServiceGroup` (paired with `ServiceHandlers` and `ServicePolicies`,
-    exposing `.Server`, `.Policies`, `.policyMatcher`, `.metaRateMatcher`,
-    `.allBorrow`, and stateless `.client`/`.loopbackClient`/`.testClient`),
-    deterministic `RouteTrie` (`httpServer`, `httpServerExcept`, `httpClient`,
-    `ApiSpec.WellFormedAt`, `ApiSpec.toProtocol`), `Lawful` typeclass with
-    `api_lawful` tactic, opt-in static introspection
-    (`PolyFunServer.Api.Introspect`: `formatRouteTable`, Draft 2020-12 JSON
-    Schema, `OpenApiSecurity`, manifest, DOT/Mermaid export), and split soundness modules
-    (`Soundness.Parts`, `Soundness.Route`, `Soundness.Middleware`).
+    mount paths, unified `RequestSlot`/`KeyedSlot`/`KeyedSlotCodec`/`BodyCodec`
+    request slots, `ResponseFamily` (`.const` / `.dep`) with `LawfulResponseCodec`,
+    `ApiSpec.focus` / `focusTransition`, `borrowSafe` / `allBorrow` / `hasBorrow`,
+    `routes` / `service` emitting `RouteGroup` / `VerifiedRouteGroup` /
+    `HasVerifiedRoutes` / `VerifiedServiceSpec` (erased) / `VerifiedService`
+    (group-indexed, exposing `.Server`, `.Policies`, `.policyMatcher`,
+    `.metaRateMatcher`, `.allBorrow`, `.publicServer`, `.sessionServer`),
+    deterministic `RouteTrie` (`routerMiddleware`, `fallibleRouterMiddleware`,
+    `clientCodecMiddleware`, `wireBridge`, `ApiSpec.wellFormedAt`,
+    `ApiSpec.toOpenProtocol`), `Lawful` typeclass with `api_lawful` tactic,
+    opt-in static introspection (`PolyFunServer.Api.Introspect`:
+    `formatRouteTable`, Draft 2020-12 JSON Schema, `OpenApiSecurity`, manifest,
+    DOT/Mermaid export), and split soundness modules (`Soundness.Parts`,
+    `Soundness.Route`, `Soundness.Middleware`).
 - `packages/polyfun-server-http` (`PolyFunServer.Http`, `PolyFunServer.Http.OpenApi`):
   - Re-exports `PolyFunServer.Schema` and `PolyFunServer.Api`.
   - Real async HTTP/1.1 TCP server and client built on Lean 4.37's `Std.Http`
     (`startServer`, `serveBlocking`, `withServer`, `sendHttpRequest`,
-    `tcpHttpClient`, `apiStatelessClient`, `HttpClient.client`, `HttpClient.ofApp`,
-    `HttpApp.ofRoutes`, `HasStatelessRoutes`, `HttpClientError`,
+    `tcpWireHandler`, `HttpClient.{forApi,forRoutes,ofApp}`,
+    `HttpApp.ofRoutes`, `IntoStatelessRoutes`, `HttpCallError` / `HttpClientError`,
+    `PublicClient`, `ToWireErrorBody`, `StdBridge`,
     `VerifiedApi.{client,loopbackClient,testClient}`,
-    `VerifiedApiGroup.{client,loopbackClient,testClient}`),
-    composable `HttpApp` (`withMaxBodySize`, `withSecurityHeaders`, `withCors`),
-    `ServerConfig` and `ClientConfig` (`parseHostAddr`), thread-safe keep-alive
-    `HttpPool` (`PoolConfig`, `maxInFlight`, `acquireTimeoutMs`, stale-socket
-    retry, idle eviction, `HttpPool.withPool`), streaming bodies and SSE
-    (`Http.Stream`), HTTP middleware and observability (`Http.Middleware`,
-    `Http.Observability`), wall-clock and monotonic `IO` clocks, and lossless
-    wire conversions.
-  - Opt-in `PolyFunServer.Http.OpenApi` (`HttpApp.withOpenApi`,
-    `HttpApp.withServiceOpenApi`, excluded from the default `PolyFunServer.Http`
+    `VerifiedApi.roundTrip`), composable `HttpApp` (`use`, `useIO`,
+    `withMaxBodySize`, `withSecurityHeaders`, `withCors`),
+    `ServerConfig` and `ClientConfig` (`hostName`, `parseHostAddr`),
+    thread-safe keep-alive `HttpPool` (`PoolConfig`, `maxInFlight`,
+    `acquireTimeoutMs`, stale-socket retry, idle eviction, `HttpPool.withPool`),
+    streaming bodies and SSE (`Http.Stream`), HTTP middleware and observability
+    (`Http.Middleware`, `Http.Observability` with `LoggedHttpWire`,
+    `MeteredHttpWire`, `AdmissionHttpWire`), wall-clock and monotonic `IO`
+    clocks, and lossless wire conversions.
+  - Opt-in `PolyFunServer.Http.OpenApi` (`HasOpenApi` and unified
+    `HttpApp.withOpenApi`, excluded from the default `PolyFunServer.Http`
     umbrella).
 - `packages/polyfun-server-auth` (`PolyFunServer.Auth`, `PolyFunServer.Auth.Http`):
   - Session-token state removal as middleware: `TokenClaims`, infrastructure effects
-    (`ClockE`, `NullifierE`, `IssueE`, `VerifyE`), `TokenStore`, record-shaped
-    `AuthInfra` (`toHandler`, `withApp`, `withServer`, `mapTarget`), `StatelessF` /
-    `ProtocolCodec`, `AuthConfig` (`expiry` / `ofTtl` / `constTtl`, optional
+    (`ClockE`, `NullifierE`, `NullifierCheckE`, `IssueE`, `VerifyE`), `NullifierStore`,
+    record-shaped `AuthInfra` / `VerifierInfra` (`AuthInfraE` / `VerifierInfraE`,
+    `AuthServerE` / `VerifierServerE`), `AuthWire` / `TokenEnvelope` / `TokenReply` /
+    `ProtocolCodec`, `TokenPolicy` (`expiry` / `ofTtl` / `constTtl`, optional
     `.borrow` revocation check closing post-logout/post-lock token reuse),
     `compile` (decode before consume, burn before handler on `.consume`),
-    `clientMiddleware` and `authAdapter`, in-memory `refBackend`,
-    `compile_atMostOneAppCall`, round-trip theorems `runRemote_compile` /
-    `runRemoteVal_compile`, and ideal-world adversarial safety theorems
-    (`ideal_step_safe`, `ideal_step_minted`, `ideal_step_error_unchanged`,
-    `ideal_run_safe`).
-  - `PolyFunServer.Auth.Http` (split into `Codec`, `Bearer`, `Cookie`, `Client`, `Mount`):
-    bridges stateful `ApiSpec S S` onto `ProtocolCodec` (`ApiSpec.toProtocolCodec`,
-    `toProtocolCodec_lawful`), bounded-by-default `TokenTextCodec.{sealedToken,keyedToken}`,
-    shared `TokenWireCodec` and `decodeAuthErrorHeader`, RFC 9110 `Authorization: Bearer`
-    middleware (`bearerServerMiddleware`, `bearerClientMiddleware`,
-    `bearerClient_apply_bearerServer_apply`), RFC 6265 session-cookie middleware
-    (`CookieConfig`, `SameSite`, `CookieAttrs`, `SetCookie`, `extractSessionCookie`,
-    `cookieServerMiddleware`, `cookieClientMiddleware`,
-    `cookieClient_apply_cookieServer_ok`), flat `RespFamily`- and
+    `compileClient` (`ProtocolClientError`) and `authBridge`, in-memory `refBackend`,
+    `compile_atMostOneAppCall`, round-trip theorems `runSessionExcept_authBridge` /
+    `runSessionValExcept_authBridge`, and ideal-world adversarial safety theorems
+    under `Safety.*` (`safeGhost_runIdealStep`, `runIdealStep_minted`,
+    `runIdealStep_snd_eq_of_error`, `safeGhost_runIdealTrace`).
+  - `PolyFunServer.Auth.Http` (split into `Codec`, `Bearer`, `Cookie`, `Client`,
+    `Mount`, `Service`): bridges stateful `ApiSpec S S` onto `ProtocolCodec`
+    (`ApiSpec.toProtocolCodec`, `toProtocolCodec_lawful`), `TokenTextCodec` instances
+    for `SealedToken` / `KeyedToken`, `AuthErrorConfig` (with `AuthErrorTag.policyError`),
+    shared `HttpTokenTransport` and `decodeAuthErrorHeader`, RFC 9110
+    `Authorization: Bearer` middleware (`bearerServerMiddleware`,
+    `bearerClientMiddleware`, `bearerClient_apply_bearerServer_apply`), RFC 6265
+    session-cookie middleware (`CookieConfig`, `SameSite`, `CookieAttrs`,
+    `SetCookie`, `cookieServerMiddleware`, `cookieClientMiddleware`,
+    `cookieClient_apply_cookieServer_ok`), flat `ResponseFamily`- and
     `Transition`-driven `ServiceClient` / `StoredServiceClient` with
-    `AuthClientError`, `VerifiedServiceGroup.Client` / `.SessionClient`,
-    `SessionStore` (`memory`, `0600` `atomicFile`),
-    `HttpClient.toTypedWireHandler`, `Endpoint.callSession`,
-    `VerifiedServiceGroup.{client,loopbackClient,withLoopbackClient,testClient}`,
-    `{sessionClient,loopbackSessionClient,withLoopbackSessionClient,testSessionClient}`,
+    `AuthClientError`, `PureSessionClientError`, `VerifiedService.Client` /
+    `.StoredClient`, `TokenJar` (`memory`, `0600` `atomicFile`),
+    `HttpClient.toTypedWireHandler`, `Endpoint.callHandle`,
+    `VerifiedService.{client,loopbackClient,withLoopbackClient,testClient}`,
+    `{storedClient,loopbackStoredClient,withLoopbackStoredClient,testStoredClient}`,
     `{cookieClient,loopbackCookieClient,withLoopbackCookieClient,testCookieClient}`,
-    and `{cookieSessionClient,loopbackCookieSessionClient,withLoopbackCookieSessionClient,testCookieSessionClient}`,
-    `SessionHandle Tok s` / `callHandleRecover`, `ServiceRuntimeConfig`,
-    `SessionAuth` / `SessionAuth.{hmac,hmacKeyRing,hmacCookie,hmacKeyRingCookie}` /
-    `HttpApp.ofService`, `ApiSpec.DisjointWith`, `mountPublicAndSession` (with
-    merged `405 Allow` headers), and `Std.Mutex`-backed `TokenStore.concurrentRef` /
-    `concurrentRefBackend` / `AuthInfra.concurrentRef`.
+    and `{cookieStoredClient,loopbackCookieStoredClient,withLoopbackCookieStoredClient,testCookieStoredClient}`,
+    `SessionHandle.init` / `ofToken`, `SessionServerConfig` (`tokenTtlSec`),
+    `SessionAuth` / `SessionAuth.{ofSealer,ofSealerCookie,hmac,hmacCookie}` /
+    `HttpApp.ofService`, `ApiSpec.disjointWith`, `mountPublicAndSession` (with
+    merged `405 Allow` headers), and `Std.Mutex`-backed
+    `NullifierStore.concurrentRef` / `mkConcurrentRef` / `concurrentRefBackend`.
 - `packages/polyfun-server-throttle` (`PolyFunServer.Throttle`, `PolyFunServer.Throttle.Http`):
   - Rate-limiting middleware `throttle` over `RateLimitE` (`throttle_unkeyed`,
     `throttle_keyed`, `throttle_allow`, `throttle_deny`, `throttle_withinCharge`)
-    and pure fixed-window reference backend `fixedWindow` (`step_allow_iff`,
-    `step_deny_iff`, `runTrace_admittedCost_le`,
+    and pure fixed-window reference backend `FixedWindow` (`RateDecision`,
+    `step_allow_iff`, `step_deny_iff`, `runTrace_admittedCost_le`,
     `runTrace_keyMonotone_admittedCost_le`, `runTrace_monotone_admittedCost_le`).
   - `PolyFunServer.Throttle.Http`: HTTP adapter (`HttpThrottleConfig`,
-    `RateLimitConfig`, `HasRateMatcher`, `HttpApp.withRateLimit`,
-    `HttpApp.withRateLimitFor`,
+    `RateLimitConfig` with `limit`/`windowMs`/`maxKeys`, `HasRateLimitMatcher`,
+    `HttpApp.withRateLimit`, `HttpApp.withRateLimitFor`,
     `ThrottlePolicy.ofMatcher`, `HttpApp.withThrottle`, `httpThrottle`,
     `httpThrottle_withinCharge`), RFC 9110 `Retry-After` helpers,
     `extractClientIp`, and bounded evicting `Std.Mutex`-backed
-    `mkConcurrentFixedWindow` (`BoundedWindowState`, `stepBounded`,
-    `stepBounded_size_le`, fail-closed `maxKeys` bound).
+    `mkConcurrentBoundedWindow` (`BoundedWindow.*`, fail-closed `maxKeys` bound).
 - `packages/polyfun-server-sqlite` (`PolyFunServer.Sqlite`, `PolyFunServer.Sqlite.Auth`):
   - Persistent WAL-mode SQLite infrastructure (`leansqlite`) providing
-    `SqliteStore`, `tokenStore`, `withDb`, `withTx`, exception-safe `withStmt`,
-    owner-only `restrictOwnerOnly` (`0600`), input validators (`natToInt64?`,
-    `hasNoNul`, `isValidIdentifier`), atomic monotonic `nextTokenId`,
-    fail-closed `pruneExpiredNullifiers`, and `nullifierHandler` /
-    `revocationCheckHandler` / `issueHandler`.
-  - Opt-in `PolyFunServer.Sqlite.Auth`: `SqliteStore.hmacAuth` and
-    `SqliteStore.hmacCookieAuth` turnkey HMAC `KeyRing` session adapters
-    (excluded from the base `PolyFunServer.Sqlite` umbrella).
+    `SqliteStore`, `nullifierStore`, `withDb`, `withTx`, exception-safe `withStmt`,
+    owner-only `restrictOwnerOnly` (`0600`), reusing `Schema.{natToInt64?,hasNoNul}`,
+    atomic monotonic `nextNullifierId`, fail-closed `pruneExpiredNullifiers`, and
+    `nullifierHandler` / `nullifierCheckHandler` / `issueHandler`.
+  - Opt-in `PolyFunServer.Sqlite.Auth`: `SqliteStore.hmacSessionAuth` and
+    `SqliteStore.hmacCookieSessionAuth` turnkey HMAC `HmacKeyRing` session adapters
+    (forwarding `(mac : Sealer.MacBackend := .pureHmacSha256)`, excluded from the base
+    `PolyFunServer.Sqlite` umbrella).
 - `examples/password-manager/` (`password-manager` — `PasswordManager`,
   `vault_server`, `vault_cli`, `password_manager_test`):
   - End-to-end persistent concurrent password manager built on
-    `PolyFunServer.Sqlite.SqliteStore`, `PolyFunServer.Sqlite.Auth`,
-    `PolyFunServer.Crypto.Sodium` Argon2id password hashing, RFC 6238
-    TOTP-SHA256 MFA with atomic replay protection, `BoundedString` DTOs,
-    `deriving Wire, HttpError`, cohesive `service` DSL (`VaultService`) with
-    inline `| noRateLimit` / `| tag "auth"` metadata and `PUnit`-elided
-    `| when` transitions, ownership-refined dependent response types
+    `PolyFunServer.Sqlite.SqliteStore`, `PolyFunServer.Crypto.Sodium` Argon2id
+    password hashing and HMAC-SHA256 TOTP MFA, atomic replay protection,
+    `BoundedString` DTOs, `deriving Wire, ErrorStatus`, cohesive `service` DSL
+    (`VaultService`) with inline `| noRateLimit` / `| tag "auth"` metadata and
+    `PUnit`-elided `| when` transitions, ownership-refined dependent response types
     (`OwnedEntry`, `OwnedEntries`, `OwnedExport`), flat `VaultService.Server IO`,
-    `ServiceRuntimeConfig` / `RateLimitConfig`, `HttpApp.ofService` +
-    `store.sql.hmacAuth` + zero-repeat `HttpApp.withRateLimit`, key-rotating
-    `KeyRing` + `KeyedToken` + `ByteCodec.binary` (`Sealer.Lawful`),
-    `SessionStore.atomicFile` + `VaultService.loopbackSessionClient` in
-    `vault_cli`, `VaultService.{client,loopbackClient,withLoopbackClient,testClient}`
-    in tests, `Cli`-based executables, and live TCP + SQLite integration tests.
+    `SessionServerConfig` + `RateLimitConfig`, `HttpApp.ofService` +
+    `SessionAuth.hmac (mac := .sodiumHmacSha256)` + zero-repeat
+    `HttpApp.withRateLimit`, key-rotating `HmacKeyRing` + `KeyedToken` +
+    `ByteCodec.binary`, `TokenJar.atomicFile` +
+    `VaultService.loopbackStoredClient` in `vault_cli`,
+    `VaultService.{client,loopbackClient,withLoopbackClient,testClient}` in tests,
+    `Cli`-based executables, and live TCP + SQLite integration tests.
 - `examples/biscuit-docs/` (`biscuit-docs` — `BiscuitDocs`, `docshare_server`,
   `docshare_cli`, `biscuit_docs_test`):
   - Complete zero-trust document workspace demonstrating **Eclipse Biscuit**
@@ -208,16 +215,15 @@ polyfun-server-core
     `GET /auth/public-keys`, delegated `.spawn` child tokens with immediate
     cascading revocation on `.borrow` calls, a split-key public-key-only
     verifier microservice (`--verifier-only`, proven via
-    `VerifiedServiceGroup.allBorrow` as `DocsVerifierService.allBorrow`),
-    `BoundedString` DTOs, `deriving Wire, HttpError`, inline `| noRateLimit` /
-    `| tag "auth"` metadata, cohesive `DocShareService` & `DocsVerifierService`
-    blocks with flat `.Server IO` handlers, `HttpApp.ofService` +
-    `SessionAuth.biscuit` / `SessionAuth.biscuitVerifier` + zero-repeat
-    `HttpApp.withRateLimit`, `SqliteStore` + Argon2id,
-    `SessionStore.atomicFile` + `DocShareService.sessionClient` in
-    `docshare_cli`, `Cli`-based executables, ownership-refined `OwnedDoc` /
-    `OwnedDocList`, zero-socket `testClient` checks, and live TCP integration
-    tests.
+    `DocsVerifierService.allBorrow`), `BoundedString` DTOs,
+    `deriving Wire, ErrorStatus`, inline `| noRateLimit` / `| tag "auth"`
+    metadata, cohesive `DocShareService` & `DocsVerifierService` blocks with
+    flat `.Server IO` handlers, `HttpApp.ofService` + `SessionAuth.biscuit` /
+    `SessionAuth.biscuitVerifier` + zero-repeat `HttpApp.withRateLimit`,
+    `SqliteStore` + Argon2id, `TokenJar.atomicFile` +
+    `DocShareService.storedClient` in `docshare_cli`, `Cli`-based executables,
+    ownership-refined `OwnedDoc` / `OwnedDocList`, zero-socket `testClient`
+    checks, and live TCP integration tests.
     See [examples/biscuit-docs/README.md](examples/biscuit-docs/README.md).
 
 ## Security & Trust Boundaries
@@ -230,18 +236,18 @@ networking and JSON parsing in `polyfun-server-http` rely on Lean 4.37's
 note the following explicit trust boundaries:
 
 - **HTTP JSON wire boundary**: Token sealing uses the kernel-verified
-  `ByteCodec.binary` codec (`LawfulHasSchema.decodeBinary_encodeBinary`), so
+  `ByteCodec.binary` codec (`LawfulWireCodec.decodeBinary_encodeBinary`), so
   token serialization carries no unproved parser axioms. HTTP JSON bodies,
   however, cross `Std.Http` byte buffers ↔ `Lean.Json.parse` / `Json.compress`,
   whose inversion is not proved in Lean core and is exercised by tests.
 - **Symbolic vs. computational security proofs**: The protocol-safety theorems
-  in `PolyFunServer.Auth` (`ideal_step_safe`, `ideal_run_safe`) are
-  kernel-verified in the symbolic `IdealOracle` model (assuming unforgeable
-  tokens). Bridging those guarantees to concrete computational PRF/EUF-CMA
-  security games is outside the current proof boundary.
+  in `PolyFunServer.Auth.Safety` (`safeGhost_runIdealStep`,
+  `safeGhost_runIdealTrace`) are kernel-verified in the symbolic `IdealOracle`
+  model (assuming unforgeable tokens). Bridging those guarantees to concrete
+  computational PRF/EUF-CMA security games is outside the current proof boundary.
 - **Pure-Lean reference crypto vs. native FFI packages**: The pure-Lean SHA-256,
-  HMAC-SHA256, and `constantTimeEq` implementations in `PolyFunServer.Seal` are
-  suitable for proofs, deterministic tests, and cross-checking, but are **not**
+  HMAC-SHA256, and `constantTimeEq` implementations in `PolyFunServer.Seal.PureHmac`
+  are suitable for proofs, deterministic tests, and cross-checking, but are **not**
   guaranteed constant-time against microarchitectural/cache timing side channels
   under the Lean runtime. For production deployments, use the optional native
   packages:
@@ -253,7 +259,7 @@ note the following explicit trust boundaries:
 - **Revocation on `.borrow` endpoints**: Token replay prevention checks the
   nullifier store on `.consume` transitions and performs read-only revocation
   checking on `.borrow` endpoints by default (`checkRevocationOnBorrow := true`
-  in `AuthConfig`). Disable `checkRevocationOnBorrow` only when stateless
+  in `TokenPolicy`). Disable `checkRevocationOnBorrow` only when stateless
   bearer verification without immediate post-logout / post-lock invalidation is
   explicitly desired.
 

@@ -86,7 +86,7 @@ def validateEntryFields (title username ciphertext : String) : Except VaultError
 def registerUser (store : VaultStore) (req : RegisterReq) :
     IO (Except VaultError RegisterResp) := do
   let (user, pass, mfa) := (req.username.val, req.masterPassword.val, req.mfaSecret.val)
-  if !isValidIdentifier user maxUsernameBytes then
+  if !isValidTokenString user maxUsernameBytes then
     return .error (.invalidInput
       "username must be 1..128 bytes with no whitespace or control characters")
   if pass.utf8ByteSize > maxPasswordBytes || !hasNoNul pass then
@@ -106,7 +106,7 @@ def registerUser (store : VaultStore) (req : RegisterReq) :
 
 /-- Look up a user record by username. -/
 def findUser (store : VaultStore) (username : String) : IO (Option UserRecord) := do
-  if !isValidIdentifier username maxUsernameBytes then
+  if !isValidTokenString username maxUsernameBytes then
     return none
   store.sql.withDb fun db ↦
     withStmt db

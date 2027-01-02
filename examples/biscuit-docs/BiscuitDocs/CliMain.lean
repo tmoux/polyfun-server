@@ -34,24 +34,25 @@ private def withOpts (p : Parsed) (f : CliOpts → IO UInt32) : IO UInt32 :=
   | .ok o => try f o catch err => do IO.eprintln s!"docshare_cli: {err}"; return 1
 private def withParsed {α : Type} (r : Except String α) (f : α → IO UInt32) : IO UInt32 :=
   match r with | .ok v => f v | .error msg => do IO.eprintln msg; return 2
-private abbrev DocShareSessionClient : Type := DocShareService.SessionClient BiscuitToken
-private def tokenStore (path : System.FilePath) : SessionStore IO BiscuitToken :=
-  SessionStore.atomicFile path TokenTextCodec.biscuitToken
-private def mkClient (o : CliOpts) (store := tokenStore o.tokenFile) : IO DocShareSessionClient :=
+private abbrev DocShareStoredClient : Type := DocShareService.StoredClient BiscuitToken
+private def tokenJar (path : System.FilePath) : TokenJar IO BiscuitToken :=
+  TokenJar.atomicFile path
+private def mkClient (o : CliOpts) (jar := tokenJar o.tokenFile) : IO DocShareStoredClient :=
   match ClientConfig.parseHostAddr o.host with
   | .ok ip =>
-    let cfg : ClientConfig := { host := ip, port := o.port, hostHeader := s!"{o.host}:{o.port}" }
-    pure (DocShareService.sessionClient TokenTextCodec.biscuitToken store (HttpClient.ofConfig cfg))
+    let cfg : ClientConfig :=
+      { host := ip, port := o.port, hostHeader := some (formatHostHeader o.host o.port) }
+    pure (DocShareService.storedClient jar (HttpClient.ofConfig cfg))
   | .error e => throw (IO.userError e)
 private def loadToken (path : System.FilePath) : IO BiscuitToken := do
-  match ← (tokenStore path).load with
+  match ← (tokenJar path).load with
   | some tok => pure tok | none => throw (IO.userError s!"no token file found at {path}")
 private def loadPubKeyRing (o : CliOpts) : IO BiscuitPublicKeyRing := do
   if o.pubkeySpec?.isSome && o.pubkeyFile?.isSome then
     throw (IO.userError "pass only one of --pubkey or --pubkey-file, not both")
   if let some spec := o.pubkeySpec? then
     let (kid, pk) ← IO.ofExcept ((parsePublicKeySpec spec).mapError IO.userError)
-    return GenericKeyRing.single kid pk
+    return KeyRing.single kid pk
   if let some path := o.pubkeyFile? then
     let lines := (← IO.FS.readFile path).splitOn "\n"
       |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
@@ -60,8 +61,9 @@ private def loadPubKeyRing (o : CliOpts) : IO BiscuitPublicKeyRing := do
     | activeLine :: retiredLines =>
       let (actKid, actPk) ← IO.ofExcept ((parsePublicKeySpec activeLine).mapError IO.userError)
       let retired ← IO.ofExcept ((retiredLines.mapM parsePublicKeySpec).mapError IO.userError)
-      IO.ofExcept ((checkDistinctKeyIds actKid (retired.map Prod.fst)).mapError IO.userError)
-      return ⟨actKid, actPk, retired⟩
+      let some kr := KeyRing.ofEntries? actKid actPk retired
+        | throw (IO.userError "duplicate rootKeyId in key ring")
+      return kr
   throw (IO.userError "offline command requires --pubkey <id>:<b64url> or --pubkey-file <path>")
 private def loadSessionUid (o : CliOpts) : IO String := do
   let tok ← loadToken o.tokenFile
@@ -76,9 +78,9 @@ private def loadSessionUid (o : CliOpts) : IO String := do
   match info.claims.state with
   | .active uid _ => pure uid
   | other => throw (IO.userError s!"token is not in active state: {reprStr other}")
-private def withOnline (p : Parsed) (f : CliOpts → DocShareSessionClient → IO UInt32) :
+private def withOnline (p : Parsed) (f : CliOpts → DocShareStoredClient → IO UInt32) :
     IO UInt32 := withOpts p fun o ↦ do f o (← mkClient o)
-private def withSession (p : Parsed) (f : CliOpts → DocShareSessionClient → String → IO UInt32) :
+private def withSession (p : Parsed) (f : CliOpts → DocShareStoredClient → String → IO UInt32) :
     IO UInt32 := withOpts p fun o ↦ do let uid ← loadSessionUid o; f o (← mkClient o) uid
 private def handleRes {α : Type} (r : Except AuthClientError α) (onOk : α → IO Unit) :
     IO UInt32 := match r with
@@ -104,8 +106,7 @@ private def runPublicKeys (p : Parsed) : IO UInt32 :=
         | .ok none => IO.println activeLine; return 0
         | .ok (some path) =>
           let retired := kr.retiredKeys.map fun (kid, pk) ↦ formatPublicKeySpec kid pk
-          (SessionStore.atomicFile path ⟨id, .ok⟩).save
-            (String.intercalate "\n" (activeLine :: retired) ++ "\n")
+          IO.FS.writeFile path (String.intercalate "\n" (activeLine :: retired) ++ "\n")
           IO.println s!"saved public key ring ({1 + retired.length} key(s)) to {path}"; return 0
 private def runRegister (p : Parsed) : IO UInt32 :=
   withOnline p fun _ c ↦ withParsed
@@ -115,13 +116,13 @@ private def runRegister (p : Parsed) : IO UInt32 :=
 private def runLogin (p : Parsed) : IO UInt32 :=
   withOpts p fun o ↦ withParsed
     (do pure (← reqBnd p "user", ← reqBnd p "password")) fun (u, pw) ↦ do
-      let mem ← SessionStore.memory (Tok := BiscuitToken) none
+      let mem ← TokenJar.memory (Tok := BiscuitToken) none
       let c ← mkClient o mem
       match ← c.auth.login ⟨u, pw⟩ with
       | .ok (.ok r) =>
         let some tok ← mem.load
           | IO.eprintln "client error: login succeeded without session token"; return 1
-        (tokenStore o.tokenFile).save tok
+        (tokenJar o.tokenFile).save tok
         IO.println s!"logged in as {r.userId} ({reprStr r.role}); saved token to {o.tokenFile}"
         return 0
       | .ok (.error e) => IO.eprintln s!"login error: {reprStr e}"; return 1
@@ -129,14 +130,14 @@ private def runLogin (p : Parsed) : IO UInt32 :=
 private def runDelegate (p : Parsed) : IO UInt32 :=
   withSession p fun _ c _ ↦ withParsed (reqArg (α := String) p "outToken") fun outPath ↦ do
     handleRes (← c.auth.delegate) fun (r, child) ↦ do
-      (tokenStore outPath).save child
+      (tokenJar outPath).save child
       IO.println s!"minted child Biscuit for {r.userId} ({reprStr r.role}) -> {outPath}"
 private def runLogout (p : Parsed) : IO UInt32 :=
   withSession p fun o _ _ ↦ do
-    let mem ← SessionStore.memory (Tok := BiscuitToken) (← (tokenStore o.tokenFile).load)
+    let mem ← TokenJar.memory (Tok := BiscuitToken) (← (tokenJar o.tokenFile).load)
     let cli ← mkClient o mem
     handleRes (← cli.auth.logout) fun () ↦ do
-      (tokenStore o.tokenFile).clear
+      (tokenJar o.tokenFile).clear
       IO.println s!"logged out (token nullifier burned, removed {o.tokenFile})"
 private def runList (p : Parsed) : IO UInt32 :=
   withSession p fun _ c uid ↦ do
@@ -166,7 +167,7 @@ private def runOffline (p : Parsed) (label : String)
     (do pure (← reqArg (α := String) p "inToken", ← reqArg (α := String) p "outToken"))
       fun (inP, outP) ↦ do
       match ← fn (← loadPubKeyRing o) (← loadToken inP) with
-      | .ok tok' => (tokenStore outP).save tok'; IO.println s!"{label} saved to {outP}"; return 0
+      | .ok tok' => (tokenJar outP).save tok'; IO.println s!"{label} saved to {outP}"; return 0
       | .error e => IO.eprintln e; return 1
 private def runAttDoc (p : Parsed) : IO UInt32 :=
   withParsed (reqArg (α := Nat) p "docId") fun id ↦
@@ -174,7 +175,7 @@ private def runAttDoc (p : Parsed) : IO UInt32 :=
 private def runAttExp (p : Parsed) : IO UInt32 :=
   withParsed (reqArg (α := Nat) p "deadline") fun dl ↦
     runOffline p s!"offline expiry attenuation (<= {dl})"
-      (fun pk tok ↦ BiscuitDocs.attenuateExpiresAt pk tok dl)
+      (fun pk tok ↦ attenuateDocShareExpiresAt pk tok dl)
 private def runAttDl (p : Parsed) : IO UInt32 :=
   withParsed (reqArg (α := String) p "code") fun code ↦
     runOffline p "offline custom attenuation" (fun pk tok ↦ attenuateDatalog pk tok code)
@@ -225,7 +226,7 @@ private def updateCmd := withSharedFlags `[Cli|
 private def deleteCmd := withSharedFlags `[Cli|
   delete VIA runDelete; "Delete a document by ID." ARGS: docId : Nat; "Document ID." ]
 private def runAttRo (p : Parsed) :=
-  runOffline p "offline read-only attenuation" BiscuitDocs.attenuateReadOnly
+  runOffline p "offline read-only attenuation" attenuateDocShareReadOnly
 private def attRoCmd := withSharedFlags `[Cli|
   "attenuate-readonly" VIA runAttRo; "Restrict token to read-only operations offline."
   ARGS: inToken : String; "Input token file." outToken : String; "Output token file." ]

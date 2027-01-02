@@ -8,7 +8,7 @@ public import PasswordManager.Model
 @[expose] public section
 namespace PasswordManager
 open PolyFunServer.Schema PolyFunServer.Api
-open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
+open scoped PolyFunServer.Api.DSL
 
 /-- Vault entry CRUD endpoints written directly over the authenticated `userId`. -/
 routes EntriesRoutes (String) where

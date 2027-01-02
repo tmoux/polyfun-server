@@ -35,7 +35,7 @@ private structure ServerOpts where
   publicKeySpec? : Option String
   ephemeralKey : Bool
   verifierOnly : Bool
-  tokenTtlSeconds : Nat
+  tokenTtlSec : Nat
   rateLimitPerWindow : Nat
   rateLimitWindowMs : Nat
 
@@ -63,7 +63,7 @@ private def parseServerOpts (p : Parsed) : Except String ServerOpts := do
     publicKeySpec? := ← optFlag? (α := String) p "public-key"
     ephemeralKey := p.hasFlag "ephemeral-key"
     verifierOnly := p.hasFlag "verifier-only"
-    tokenTtlSeconds := ttl
+    tokenTtlSec := ttl
     rateLimitPerWindow := rateLimit
     rateLimitWindowMs := windowMs
   }
@@ -95,9 +95,8 @@ private def warnIfNonLoopback (host : String) : IO Unit := do
 private def toCommonConfig (opts : ServerOpts) : CommonServerConfig :=
   { http := { host := opts.ip, port := opts.port }
     dbPath := opts.dbPath
-    tokenTtlSeconds := opts.tokenTtlSeconds
-    rateLimitPerWindow := opts.rateLimitPerWindow
-    rateLimitWindowMs := opts.rateLimitWindowMs }
+    tokenTtlSec := opts.tokenTtlSec
+    rateLimit := { limit := opts.rateLimitPerWindow, windowMs := opts.rateLimitWindowMs } }
 
 private def runVerifierMode (opts : ServerOpts) : IO UInt32 := do
   let envKey? ← IO.getEnv "DOCSHARE_SECRET_KEY"
@@ -110,10 +109,9 @@ private def runVerifierMode (opts : ServerOpts) : IO UInt32 := do
   let (actKid, actPk) ← match parsePublicKeySpec spec with
     | .ok p => pure p
     | .error msg => IO.eprintln msg; return 2
-  if let .error msg := checkDistinctKeyIds actKid (opts.retired.map Prod.fst) then
-    IO.eprintln msg; return 2
+  let some pkRing := PolyFunServer.Seal.KeyRing.ofEntries? actKid actPk opts.retired
+    | IO.eprintln "duplicate rootKeyId in key ring"; return 2
   warnIfNonLoopback opts.host
-  let pkRing : BiscuitPublicKeyRing := ⟨actKid, actPk, opts.retired⟩
   IO.println s!"Starting BiscuitDocs VERIFIER-ONLY server on http://{opts.host}:{opts.port}"
   IO.println s!"Active public key: {formatPublicKeySpec actKid actPk}"
   IO.println DocsVerifierService.sessionApi.formatRouteTable
@@ -121,8 +119,6 @@ private def runVerifierMode (opts : ServerOpts) : IO UInt32 := do
   return 0
 
 private def runIssuerMode (opts : ServerOpts) : IO UInt32 := do
-  if let .error msg := checkDistinctKeyIds opts.keyId (opts.retired.map Prod.fst) then
-    IO.eprintln msg; return 2
   warnIfNonLoopback opts.host
   let envKey? ← IO.getEnv "DOCSHARE_SECRET_KEY"
   if (opts.secretKeySpec?.isSome || envKey?.isSome) && opts.ephemeralKey then
@@ -141,7 +137,8 @@ private def runIssuerMode (opts : ServerOpts) : IO UInt32 := do
         IO.eprintln ("ERROR: set DOCSHARE_SECRET_KEY, pass --secret-key <b64url>, " ++
           "or pass --ephemeral-key for local dev.")
         return 2
-  let keyRing : BiscuitKeyRing := ⟨opts.keyId, keyPair, opts.retired⟩
+  let some keyRing := PolyFunServer.Seal.KeyRing.ofEntries? opts.keyId keyPair opts.retired
+    | IO.eprintln "duplicate rootKeyId in key ring"; return 2
   IO.println s!"Starting BiscuitDocs server on http://{opts.host}:{opts.port}"
   IO.println s!"Active public key: {formatPublicKeySpec opts.keyId keyPair.publicKey}"
   IO.println "=== Public API ==="

@@ -68,12 +68,6 @@ def toPublicKeyRingResp (kr : BiscuitPublicKeyRing) : PublicKeyRingResp :=
     retired := kr.retiredKeys.map fun (kid, pk) ↦
       ⟨kid.map (·.toNat), encodePublicKeyB64 pk⟩ }
 
-/-- Ensure all `Option UInt32` key IDs across active and retired entries are pairwise distinct. -/
-def checkDistinctKeyIds (activeId : Option UInt32) (retiredIds : List (Option UInt32)) :
-    Except String Unit :=
-  if PolyFunServer.Seal.GenericKeyRing.listNodupB (activeId :: retiredIds) then .ok ()
-  else .error "duplicate rootKeyId in key ring"
-
 /-- Convert a wire `PublicKeyRingResp` back into a `BiscuitPublicKeyRing`, validating every
 key length, `UInt32` key ID bound, and pairwise distinctness of key IDs. -/
 def ofPublicKeyRingResp (resp : PublicKeyRingResp) : Except String BiscuitPublicKeyRing := do
@@ -86,7 +80,7 @@ def ofPublicKeyRingResp (resp : PublicKeyRingResp) : Except String BiscuitPublic
     return (kid, ← decodePublicKeyB64 e.publicKeyB64)
   let (actKid, actPk) ← parseEntry resp.active
   let retired ← resp.retired.mapM parseEntry
-  let some kr := GenericKeyRing.ofEntries? actKid actPk retired
+  let some kr := KeyRing.ofEntries? actKid actPk retired
     | throw "duplicate rootKeyId in key ring"
   return kr
 
@@ -110,7 +104,7 @@ def attenuateDatalog (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
     attenuateBiscuit BiscuitExtern.suite pkRing cfg tok blockCode params
 
 /-- Offline read-only attenuation: permits only safe read methods (`GET`, `HEAD`, `OPTIONS`). -/
-def attenuateReadOnly (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
+def attenuateDocShareReadOnly (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
     (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) :=
   (·.mapError formatBiscuitErr) <$> PolyFunServer.Biscuit.attenuateReadOnly pkRing tok cfg
 
@@ -122,8 +116,9 @@ def attenuateDocId (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (docId :
   attenuateDatalog pkRing tok code params cfg
 
 /-- Offline time-bounded attenuation: rejects requests once `current_time > deadlineSec`. -/
-def attenuateExpiresAt (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (deadlineSec : Nat)
-    (cfg : BiscuitConfig := docShareBiscuitConfig) : IO (Except String BiscuitToken) :=
+def attenuateDocShareExpiresAt (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
+    (deadlineSec : Nat) (cfg : BiscuitConfig := docShareBiscuitConfig) :
+    IO (Except String BiscuitToken) :=
   (·.mapError formatBiscuitErr) <$>
     PolyFunServer.Biscuit.attenuateExpiresAt pkRing tok deadlineSec cfg
 

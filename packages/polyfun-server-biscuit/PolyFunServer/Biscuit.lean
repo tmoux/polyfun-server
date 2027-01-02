@@ -1,5 +1,7 @@
-import PolyFunServer.Biscuit.Sealer
+import PolyFunServer.Biscuit.Token
+import PolyFunServer.Biscuit.Auth
 import PolyFunServer.Biscuit.Keys
+import PolyFunServer.Biscuit.Attenuate
 
 /-!
 # `polyfun-server-biscuit`

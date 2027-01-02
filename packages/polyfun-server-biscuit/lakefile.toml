@@ -59,8 +59,10 @@ name = "PolyFunServer.Biscuit"
 roots = ["PolyFunServer.Biscuit"]
 globs = [
   "PolyFunServer.Biscuit",
-  "PolyFunServer.Biscuit.Sealer",
+  "PolyFunServer.Biscuit.Token",
+  "PolyFunServer.Biscuit.Auth",
   "PolyFunServer.Biscuit.Keys",
+  "PolyFunServer.Biscuit.Attenuate",
 ]
 
 [[lean_lib]]

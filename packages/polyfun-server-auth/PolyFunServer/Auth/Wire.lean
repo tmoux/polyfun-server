@@ -13,9 +13,9 @@ state recorded in the token, decoding is state-dependent.
 
 ## Main definitions
 
-* `Envelope`, `Accepted`, `AuthError`, `StatelessF`.
+* `TokenEnvelope`, `TokenReply`, `AuthError`, `AuthWire`.
 * `ProtocolCodec P Wire WireResp DErr` and `ProtocolCodec.Lawful`.
-* `ProtocolCodec.json P`: the codec given by `HasSchema` instances for every request and
+* `ProtocolCodec.json P`: the codec given by `WireCodec` instances for every request and
   response type; lawful whenever the schemas are.
 -/
 
@@ -28,14 +28,14 @@ namespace PolyFunServer.Auth
 open PFunctor PolyFunServer.Core PolyFunServer.Schema
 
 /-- A request on the wire: the client's current token, if any, and the encoded request. -/
-structure Envelope (Tok Wire : Type) where
+structure TokenEnvelope (Tok Wire : Type) where
   /-- The token presented with the request; `none` starts a fresh session. -/
   token : Option Tok
   /-- The encoded request. -/
   body : Wire
 
 /-- A successful answer on the wire. -/
-structure Accepted (Tok WireResp : Type) where
+structure TokenReply (Tok WireResp : Type) where
   /-- The encoded response. -/
   body : WireResp
   /-- The token for the next protocol state, when the transition mints one. -/
@@ -48,15 +48,15 @@ inductive AuthError (TokErr DErr : Type) where
   /-- The token verified but has expired. -/
   | expired
   /-- The body is not a valid request at the token's protocol state. -/
-  | badRequest (e : DErr)
+  | requestError (e : DErr)
   /-- The request consumes the token, and the token was already consumed. -/
   | replayed
   deriving DecidableEq, Repr
 
 /-- The single stateless operation of a compiled server. -/
-abbrev StatelessF (Tok Wire WireResp TokErr DErr : Type) : PFunctor.{0, 0} where
-  A := Envelope Tok Wire
-  B _ := Except (AuthError TokErr DErr) (Accepted Tok WireResp)
+abbrev AuthWire (Tok Wire WireResp TokErr DErr : Type) : PFunctor.{0, 0} where
+  A := TokenEnvelope Tok Wire
+  B _ := Except (AuthError TokErr DErr) (TokenReply Tok WireResp)
 
 /-- How the requests and responses of `P` are carried on the wire. Requests are decoded at a
 given protocol state, responses for a given request. -/
@@ -83,19 +83,19 @@ class Lawful (codec : ProtocolCodec P Wire WireResp DErr) : Prop where
 
 attribute [simp] Lawful.decodeReq_encodeReq Lawful.decodeResp_encodeResp
 
-/-- JSON bodies through the `HasSchema` instance of every request and response type. -/
-def json (P : Protocol.{0, 0, 0} S) [∀ s, HasSchema (P.Req s)]
-    [∀ s r, HasSchema (P.Resp s r)] : ProtocolCodec P Lean.Json Lean.Json DecodeError where
-  encodeReq _ r := HasSchema.encodeJson r
-  decodeReq _ j := HasSchema.decodeJson j
-  encodeResp _ _ b := HasSchema.encodeJson b
-  decodeResp _ _ j := HasSchema.decodeJson j
+/-- JSON bodies through the `WireCodec` instance of every request and response type. -/
+def json (P : Protocol.{0, 0, 0} S) [∀ s, WireCodec (P.Req s)]
+    [∀ s r, WireCodec (P.Resp s r)] : ProtocolCodec P Lean.Json Lean.Json DecodeError where
+  encodeReq _ r := WireCodec.encodeJson r
+  decodeReq _ j := WireCodec.decodeJson j
+  encodeResp _ _ b := WireCodec.encodeJson b
+  decodeResp _ _ j := WireCodec.decodeJson j
 
-instance (P : Protocol.{0, 0, 0} S) [∀ s, HasSchema (P.Req s)] [∀ s, LawfulHasSchema (P.Req s)]
-    [∀ s r, HasSchema (P.Resp s r)] [∀ s r, LawfulHasSchema (P.Resp s r)] :
+instance (P : Protocol.{0, 0, 0} S) [∀ s, WireCodec (P.Req s)] [∀ s, LawfulWireCodec (P.Req s)]
+    [∀ s r, WireCodec (P.Resp s r)] [∀ s r, LawfulWireCodec (P.Resp s r)] :
     (json P).Lawful where
-  decodeReq_encodeReq _ r := LawfulHasSchema.decodeJson_encodeJson r
-  decodeResp_encodeResp _ _ b := LawfulHasSchema.decodeJson_encodeJson b
+  decodeReq_encodeReq _ r := LawfulWireCodec.decodeJson_encodeJson r
+  decodeResp_encodeResp _ _ b := LawfulWireCodec.decodeJson_encodeJson b
 
 end ProtocolCodec
 

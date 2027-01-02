@@ -6,8 +6,9 @@ public import PolyFunServer.Auth.Http.Bearer
 # Session-cookie HTTP transport middleware (`PolyFunServer.Auth.Http.Cookie`)
 
 Transport-level counterpart to `PolyFunServer.Auth.Http.Bearer`, mapping
-`StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) TokErr RouteError` onto RFC 6265
-`Cookie` / `Set-Cookie` headers while reusing `TokenWireCodec` and `decodeAuthErrorHeader`.
+`AuthWire Tok (HttpRequest HttpBody) (HttpResponse HttpBody) TokErr RouteError` onto RFC 6265
+`Cookie` / `Set-Cookie` headers while reusing `HttpTokenTransport`, `AuthErrorConfig`, and
+`decodeAuthErrorHeader`.
 -/
 
 @[expose] public section
@@ -19,7 +20,7 @@ universe v
 open PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Api
 
 /-- Validate a cookie name: non-empty and consisting solely of RFC 9110 `tchar` characters. -/
-abbrev validCookieName : String → Bool := validHttpToken
+abbrev validCookieName : String → Bool := isValidHttpToken
 
 /-- RFC 6265bis `SameSite` cookie attribute. -/
 inductive SameSite : Type where
@@ -63,6 +64,25 @@ structure SetCookie where
   attrs : CookieAttrs := {}
   deriving DecidableEq, BEq, Repr
 
+/-- Percent-decode a cookie value, bounding raw input to `3 * m` and decoded output to `m`.
+Emits static error messages without echoing raw cookie bytes. -/
+def decodeCookieValue (maxTokenBytes? : Option Nat) (encVal : String) : Except String String :=
+  if maxTokenBytes?.any (encVal.utf8ByteSize > 3 * ·) then
+    .error "session cookie exceeds maximum size"
+  else
+    match percentDecode encVal with
+    | .error (.parse "percent-escape" _) =>
+      .error "malformed percent-escape in session cookie"
+    | .error (.parse "utf8" _) =>
+      .error "invalid UTF-8 in session cookie"
+    | .error _ => .error "malformed session cookie encoding"
+    | .ok val =>
+      if maxTokenBytes?.any (val.utf8ByteSize > ·) then
+        .error "session cookie exceeds maximum size"
+      else .ok val
+
+namespace CookieInternal
+
 /-- Strip non-printable ASCII, non-ASCII, and `;`, then trim surrounding ASCII whitespace to
 prevent header injection in total `Set-Cookie` encoders. -/
 def sanitizeCookieAttrValue (s : String) : String :=
@@ -70,10 +90,51 @@ def sanitizeCookieAttrValue (s : String) : String :=
     let n := c.toNat
     n ≥ 0x20 && n < 0x7F && c != ';')
 
+/-- Parse a `name=value` cookie pair from characters, trimming each side and validating `name`. -/
+def parseCookiePairChars? (cs : List Char) : Option (String × String) :=
+  match splitFirstChar '=' cs with
+  | none => none
+  | some (k, v) =>
+    let name := trimAsciiWs (String.ofList k)
+    if validCookieName name then some (name, trimAsciiWs (String.ofList v))
+    else none
+
+/-- Scan `;`-separated cookie segments, extracting a unique `cookieName` value while keeping
+non-target non-empty trimmed segments in order. -/
+def stripCookieSegs (cookieName : String) (maxB : Option Nat) :
+    List (List Char) → Option String → Bool → List String →
+    Except String (Option String × Bool × List String)
+  | [], found, matched, kept => .ok (found, matched, kept.reverse)
+  | segChars :: rest, found, matched, kept =>
+    let seg := String.ofList segChars
+    let keepSeg :=
+      let t := trimAsciiWs seg
+      if t.isEmpty then kept else t :: kept
+    match parseCookiePairChars? segChars with
+    | some (name, encVal) =>
+      if name == cookieName then
+        if found.isSome then .error "duplicate session cookie"
+        else match decodeCookieValue maxB encVal with
+          | .error msg => .error msg
+          | .ok val => stripCookieSegs cookieName maxB rest (some val) true kept
+      else stripCookieSegs cookieName maxB rest found matched keepSeg
+    | none => stripCookieSegs cookieName maxB rest found matched keepSeg
+
+/-- Strip `cookieName` from one `Cookie` header value, preserving `raw` verbatim when absent and
+returning `none` when no other non-empty segments remain. -/
+def stripCookieFromHeader (cookieName : String) (maxB : Option Nat)
+    (prev : Option String) (raw : String) : Except String (Option String × Option String) := do
+  let (found, matched, kept) ←
+    stripCookieSegs cookieName maxB (splitCharsOn ';' raw.toList) prev false []
+  if !matched then return (found, some raw)
+  else return (found, if kept.isEmpty then none else some (String.intercalate "; " kept))
+
+end CookieInternal
+
 /-- Format trailing `Set-Cookie` attribute segments with sanitized `Path` and `Domain`. -/
 def CookieAttrs.toAttrSegs (attrs : CookieAttrs) : List String :=
-  (attrs.path.map (fun p ↦ "Path=" ++ sanitizeCookieAttrValue p) |>.toList) ++
-  (attrs.domain.map (fun d ↦ "Domain=" ++ sanitizeCookieAttrValue d) |>.toList) ++
+  (attrs.path.map (fun p ↦ "Path=" ++ CookieInternal.sanitizeCookieAttrValue p) |>.toList) ++
+  (attrs.domain.map (fun d ↦ "Domain=" ++ CookieInternal.sanitizeCookieAttrValue d) |>.toList) ++
   (attrs.maxAge.map (fun a ↦ "Max-Age=" ++ Int.repr a) |>.toList) ++
   (if attrs.httpOnly then ["HttpOnly"] else []) ++
   (if attrs.secure then ["Secure"] else []) ++
@@ -103,54 +164,23 @@ structure CookieConfig where
 header name distinct from `cookie`, `set-cookie`, `allow`, and `www-authenticate`. -/
 def CookieConfig.isValid (cfg : CookieConfig) : Bool :=
   let errH := normalizeHeaderName cfg.authErrorHeader
-  validCookieName cfg.cookieName && validHeaderName cfg.authErrorHeader &&
+  validCookieName cfg.cookieName && isValidHeaderName cfg.authErrorHeader &&
     errH != "set-cookie" && errH != "cookie" && errH != "allow" && errH != "www-authenticate"
 
-/-- Adapt error-header settings to `BearerConfig` with empty `scheme` (omits `WWW-Authenticate`)
-and empty `newTokenHeader`. -/
-def CookieConfig.toErrorBearerConfig (cfg : CookieConfig) : BearerConfig :=
-  { authHeader := "cookie"
-    scheme := ""
-    newTokenHeader := ""
-    authErrorHeader := cfg.authErrorHeader
-    maxTokenBytes? := cfg.maxTokenBytes? }
-
-/-- Parse a `name=value` cookie pair from characters, trimming each side and validating `name`. -/
-def parseCookiePairChars? (cs : List Char) : Option (String × String) :=
-  match splitFirstChar '=' cs with
-  | none => none
-  | some (k, v) =>
-    let name := trimAsciiWs (String.ofList k)
-    if validCookieName name then some (name, trimAsciiWs (String.ofList v))
-    else none
+/-- Project a `CookieConfig` onto its shared `AuthErrorConfig` (omitting `WWW-Authenticate`). -/
+def CookieConfig.toErrorConfig (cfg : CookieConfig) : AuthErrorConfig :=
+  { authErrorHeader := cfg.authErrorHeader, challengeScheme? := none }
 
 /-- Parse a single `name=value` cookie pair, trimming ASCII whitespace and validating `name`. -/
 def parseCookiePair? (raw : String) : Option (String × String) :=
-  parseCookiePairChars? raw.toList
-
-/-- Percent-decode a cookie value, bounding raw input to `3 * m` and decoded output to `m`.
-Emits static error messages without echoing raw cookie bytes. -/
-def decodeCookieValue (maxTokenBytes? : Option Nat) (encVal : String) : Except String String :=
-  if maxTokenBytes?.any (encVal.utf8ByteSize > 3 * ·) then
-    .error "session cookie exceeds maximum size"
-  else
-    match percentDecode encVal with
-    | .error (.parseError "percent-escape" _) =>
-      .error "malformed percent-escape in session cookie"
-    | .error (.parseError "utf8" _) =>
-      .error "invalid UTF-8 in session cookie"
-    | .error _ => .error "malformed session cookie encoding"
-    | .ok val =>
-      if maxTokenBytes?.any (val.utf8ByteSize > ·) then
-        .error "session cookie exceeds maximum size"
-      else .ok val
+  CookieInternal.parseCookiePairChars? raw.toList
 
 /-- Parse the leading raw `name=value` pair from a `Set-Cookie` header value. -/
 def SetCookie.parseHead? (raw : String) : Option (String × String) :=
   let headChars := match splitFirstChar ';' raw.toList with
     | some (h, _) => h
     | none => raw.toList
-  parseCookiePairChars? headChars
+  CookieInternal.parseCookiePairChars? headChars
 
 /-- Parse and percent-decode the leading `name=value` pair from a `Set-Cookie` header, bounding
 raw `encVal` length to `3 * m` before decoding when `maxTokenBytes? = some m` (default `4096`). -/
@@ -185,36 +215,6 @@ where
         | none => go cookieName maxB rest found ((k, v) :: acc)
       else go cookieName maxB rest found ((k, v) :: acc)
 
-/-- Scan `;`-separated cookie segments, extracting a unique `cookieName` value while keeping
-non-target non-empty trimmed segments in order. -/
-def stripCookieSegs (cookieName : String) (maxB : Option Nat) :
-    List (List Char) → Option String → Bool → List String →
-    Except String (Option String × Bool × List String)
-  | [], found, matched, kept => .ok (found, matched, kept.reverse)
-  | segChars :: rest, found, matched, kept =>
-    let seg := String.ofList segChars
-    let keepSeg :=
-      let t := trimAsciiWs seg
-      if t.isEmpty then kept else t :: kept
-    match parseCookiePairChars? segChars with
-    | some (name, encVal) =>
-      if name == cookieName then
-        if found.isSome then .error "duplicate session cookie"
-        else match decodeCookieValue maxB encVal with
-          | .error msg => .error msg
-          | .ok val => stripCookieSegs cookieName maxB rest (some val) true kept
-      else stripCookieSegs cookieName maxB rest found matched keepSeg
-    | none => stripCookieSegs cookieName maxB rest found matched keepSeg
-
-/-- Strip `cookieName` from one `Cookie` header value, preserving `raw` verbatim when absent and
-returning `none` when no other non-empty segments remain. -/
-def stripCookieFromHeader (cookieName : String) (maxB : Option Nat)
-    (prev : Option String) (raw : String) : Except String (Option String × Option String) := do
-  let (found, matched, kept) ←
-    stripCookieSegs cookieName maxB (splitOnChar ';' raw.toList) prev false []
-  if !matched then return (found, some raw)
-  else return (found, if kept.isEmpty then none else some (String.intercalate "; " kept))
-
 /-- Scan all `Cookie` request headers for `cookieName`, rejecting duplicate occurrences and
 bounding raw value length to `3 * m` before `percentDecode` (`m` after, default `4096`). Non-target
 segments are preserved; a `Cookie` header containing only `cookieName` is dropped completely. -/
@@ -230,7 +230,7 @@ where
     | [], found, acc => .ok (found, acc.reverse)
     | (k, v) :: rest, found, acc =>
       if normalizeHeaderName k == "cookie" then
-        match stripCookieFromHeader cookieName maxB found v with
+        match CookieInternal.stripCookieFromHeader cookieName maxB found v with
         | .error msg => .error msg
         | .ok (found', none) => go cookieName maxB rest found' acc
         | .ok (found', some v') => go cookieName maxB rest found' ((k, v') :: acc)
@@ -239,7 +239,7 @@ where
 /-- Parse and strip the session cookie named `cfg.cookieName` from an incoming `HttpRequest`.
 Empty cookie values (e.g. `session=`) fail closed as malformed tokens rather than absent. -/
 def parseCookieRequest {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
-    (req : HttpRequest HttpBody) : Except String (Envelope Tok (HttpRequest HttpBody)) := do
+    (req : HttpRequest HttpBody) : Except String (TokenEnvelope Tok (HttpRequest HttpBody)) := do
   if !cfg.isValid then
     .error "invalid session cookie configuration"
   let (tok?, stripped) ← extractSessionCookie req.headers cfg.cookieName cfg.maxTokenBytes?
@@ -253,7 +253,7 @@ def parseCookieRequest {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCo
 /-- Inject an outbound session cookie named `cfg.cookieName` onto an `HttpRequest`. Leaves `body`
 unchanged if `cfg.isValid` is `false`. -/
 def encodeCookieRequest {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
-    (env : Envelope Tok (HttpRequest HttpBody)) : HttpRequest HttpBody :=
+    (env : TokenEnvelope Tok (HttpRequest HttpBody)) : HttpRequest HttpBody :=
   match env.token with
   | none => env.body
   | some tok =>
@@ -265,7 +265,7 @@ def encodeCookieRequest {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextC
 /-- Attach a newly minted successor session token as a `Set-Cookie` response header. Leaves `body`
 unchanged if `cfg.isValid` is `false`. -/
 def attachCookieToken {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
-    (acc : Accepted Tok (HttpResponse HttpBody)) : HttpResponse HttpBody :=
+    (acc : TokenReply Tok (HttpResponse HttpBody)) : HttpResponse HttpBody :=
   match acc.newToken with
   | none => acc.body
   | some tok =>
@@ -279,7 +279,7 @@ def attachCookieToken {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCod
 values (e.g. `session=; Max-Age=0`) fail closed as malformed tokens. -/
 def extractCookieToken {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
     (resp : HttpResponse HttpBody) :
-    Except (AuthError String RouteError) (Accepted Tok (HttpResponse HttpBody)) :=
+    Except (AuthError String RouteError) (TokenReply Tok (HttpResponse HttpBody)) :=
   if !cfg.isValid then
     .error (.badToken "invalid session cookie configuration")
   else
@@ -291,10 +291,10 @@ def extractCookieToken {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCo
       | .ok tok => .ok ⟨{ resp with headers := stripped }, some tok⟩
       | .error msg => .error (.badToken s!"malformed response token: {msg}")
 
-/-- `TokenWireCodec` for RFC 6265 `Cookie` / `Set-Cookie` session transport. -/
-def CookieConfig.wireCodec {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
-    TokenWireCodec Tok where
-  errorCfg := cfg.toErrorBearerConfig
+/-- `HttpTokenTransport` for RFC 6265 `Cookie` / `Set-Cookie` session transport. -/
+def CookieConfig.transport {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
+    HttpTokenTransport Tok where
+  errorCfg := cfg.toErrorConfig
   parseRequest := parseCookieRequest cfg tokCodec
   encodeRequest := encodeCookieRequest cfg tokCodec
   attachToken := attachCookieToken cfg tokCodec
@@ -304,27 +304,27 @@ def CookieConfig.wireCodec {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTe
 rejecting invalid `CookieConfig` before inspecting `authErrorHeader`. -/
 def decodeCookieResponse {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
     (resp : HttpResponse HttpBody) :
-    Except (AuthError String RouteError) (Accepted Tok (HttpResponse HttpBody)) :=
+    Except (AuthError String RouteError) (TokenReply Tok (HttpResponse HttpBody)) :=
   if !cfg.isValid then .error (.badToken "invalid session cookie configuration")
-  else (cfg.wireCodec tokCodec).decodeResponse resp
+  else (cfg.transport tokCodec).decodeResponse resp
 
-/-- Server-side HTTP session-cookie middleware bridging `HttpWire HttpBody` onto `StatelessF`. -/
+/-- Server-side HTTP session-cookie middleware bridging `HttpWire HttpBody` onto `AuthWire`. -/
 def cookieServerMiddleware {S Tok TokErr : Type}
     (api : ApiSpec S S) (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
     Middleware (HttpWire HttpBody)
-      (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) TokErr RouteError) :=
-  (cfg.wireCodec tokCodec).serverMiddleware api
+      (AuthWire Tok (HttpRequest HttpBody) (HttpResponse HttpBody) TokErr RouteError) :=
+  (cfg.transport tokCodec).serverMiddleware api
 
-/-- Polynomial lens embedding client `Envelope` requests onto session cookies. -/
+/-- Polynomial lens embedding client `TokenEnvelope` requests onto session cookies. -/
 def cookieClientLens {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
-    Lens (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)
+    Lens (AuthWire Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)
       (HttpWire HttpBody) where
   toFunA := encodeCookieRequest cfg tokCodec
   toFunB _ resp := decodeCookieResponse cfg tokCodec resp
 
-/-- Client-side HTTP session-cookie middleware bridging `StatelessF` onto `HttpWire HttpBody`. -/
+/-- Client-side HTTP session-cookie middleware bridging `AuthWire` onto `HttpWire HttpBody`. -/
 def cookieClientMiddleware {Tok : Type} (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
-    Middleware (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)
+    Middleware (AuthWire Tok (HttpRequest HttpBody) (HttpResponse HttpBody) String RouteError)
       (HttpWire HttpBody) :=
   Middleware.ofLens (cookieClientLens cfg tokCodec)
 
@@ -414,7 +414,7 @@ private theorem no_ws_percentEncode (s : String) :
 
 private theorem validCookieName_props {name : String} (h : validCookieName name = true) :
     ∀ c ∈ name.toList, c ≠ '=' ∧ c ≠ ';' ∧ c ≠ ' ' ∧ c ≠ '\t' ∧ c ≠ '\r' ∧ c ≠ '\n' := by
-  simp only [validCookieName, validHttpToken, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [validCookieName, isValidHttpToken, Bool.and_eq_true, List.all_eq_true] at h
   intro c hc; have hch := h.2 c hc
   have hne : ∀ x : Char, Std.Http.Internal.Char.tchar x = false → c ≠ x :=
     fun x hx heq ↦ by subst heq; simp [hx] at hch
@@ -434,12 +434,12 @@ private theorem no_semi_in_cookie_line {name val : String} (hn : validCookieName
 
 private theorem parseCookiePairChars?_cookie_line {name val : String}
     (hn : validCookieName name = true) :
-    parseCookiePairChars? (name ++ "=" ++ percentEncode val).toList =
+    CookieInternal.parseCookiePairChars? (name ++ "=" ++ percentEncode val).toList =
       some (name, percentEncode val) := by
   have hlist : (name ++ "=" ++ percentEncode val).toList =
       name.toList ++ '=' :: (percentEncode val).toList := by
     simp [String.toList_append, List.append_assoc]
-  unfold parseCookiePairChars?
+  unfold CookieInternal.parseCookiePairChars?
   rw [hlist, splitFirstChar_append_sep '=' name.toList (percentEncode val).toList
     (fun hm ↦ (validCookieName_props hn '=' hm).1 rfl)]
   simp [String.ofList_toList, trimAsciiWs_eq_self _ (no_ws_validCookieName hn),
@@ -498,14 +498,14 @@ section Laws
 
 variable {S Tok TokErr : Type} {Valid : Tok → Prop}
 
-/-- `cookieServerMiddleware` invokes `StatelessF` at most once per HTTP request. -/
+/-- `cookieServerMiddleware` invokes `AuthWire` at most once per HTTP request. -/
 theorem cookieServerMiddleware_withinCharge
     (api : ApiSpec S S) (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
     (cookieServerMiddleware (TokErr := TokErr) api cfg tokCodec).WithinCharge
       (fun _ ↦ 1) (fun _ ↦ 1) :=
-  (cfg.wireCodec tokCodec).serverMiddleware_withinCharge api
+  (cfg.transport tokCodec).serverMiddleware_withinCharge api
 
-/-- `cookieClientMiddleware` issues exactly one `HttpWire` request per `Envelope`. -/
+/-- `cookieClientMiddleware` issues exactly one `HttpWire` request per envelope. -/
 theorem cookieClientMiddleware_withinCharge (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok) :
     (cookieClientMiddleware cfg tokCodec).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
   Handler.withinCharge_ofLens (cookieClientLens cfg tokCodec) (fun _ ↦ 1)
@@ -514,7 +514,7 @@ theorem cookieClientMiddleware_withinCharge (cfg : CookieConfig) (tokCodec : Tok
 `BoundedLawful` token codec (`SealedToken`, `KeyedToken`, etc.). -/
 theorem parseCookieRequest_encodeCookieRequest (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
     [tokCodec.BoundedLawful Valid] (hCfg : cfg.isValid = true)
-    (env : Envelope Tok (HttpRequest HttpBody))
+    (env : TokenEnvelope Tok (HttpRequest HttpBody))
     (hValid : ∀ t, env.token = some t → Valid t)
     (hNoCookie : lookupHeader env.body.headers "cookie" = none)
     (hTokSize : ∀ t, env.token = some t →
@@ -527,18 +527,18 @@ theorem parseCookieRequest_encodeCookieRequest (cfg : CookieConfig) (tokCodec : 
     simp [encodeCookieRequest, parseCookieRequest, extractSessionCookie, hCfg, he,
       bind, Except.bind]
   · have hnorm : normalizeHeaderName "cookie" = "cookie" := by decide
-    have hsplit : splitOnChar ';'
+    have hsplit : splitCharsOn ';'
         (cfg.cookieName ++ "=" ++ percentEncode (tokCodec.toText tok)).toList =
         [(cfg.cookieName ++ "=" ++ percentEncode (tokCodec.toText tok)).toList] :=
-      splitOnChar_of_not_mem ';' _ (no_semi_in_cookie_line hName)
-    have hstrip : stripCookieFromHeader cfg.cookieName cfg.maxTokenBytes? none
+      splitCharsOn_of_not_mem ';' _ (no_semi_in_cookie_line hName)
+    have hstrip : CookieInternal.stripCookieFromHeader cfg.cookieName cfg.maxTokenBytes? none
         (cfg.cookieName ++ "=" ++ percentEncode (tokCodec.toText tok)) =
         .ok (some (tokCodec.toText tok), none) := by
-      unfold stripCookieFromHeader
-      rw [hsplit, stripCookieSegs]
+      unfold CookieInternal.stripCookieFromHeader
+      rw [hsplit, CookieInternal.stripCookieSegs]
       dsimp only
       rw [parseCookiePairChars?_cookie_line hName]
-      simp [stripCookieSegs,
+      simp [CookieInternal.stripCookieSegs,
         decodeCookieValue_percentEncode cfg.maxTokenBytes? _ (hTokSize tok rfl),
         bind, Except.bind, pure, Except.pure]
     have he := extractSessionCookie_go_of_none cfg.cookieName cfg.maxTokenBytes?
@@ -570,7 +570,7 @@ private theorem parseHead?_encodeHeader (sc : SetCookie) (hName : validCookieNam
 `acc` for any `BoundedLawful` token codec (`SealedToken`, `KeyedToken`, etc.). -/
 theorem decodeCookieResponse_attachCookieToken (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
     [tokCodec.BoundedLawful Valid] (hCfg : cfg.isValid = true)
-    (acc : Accepted Tok (HttpResponse HttpBody))
+    (acc : TokenReply Tok (HttpResponse HttpBody))
     (hValid : ∀ t, acc.newToken = some t → Valid t)
     (hNoErr : lookupHeader acc.body.headers cfg.authErrorHeader = none)
     (hNoSC : lookupHeader acc.body.headers "set-cookie" = none)
@@ -582,9 +582,9 @@ theorem decodeCookieResponse_attachCookieToken (cfg : CookieConfig) (tokCodec : 
   rcases acc with ⟨body, _ | tok⟩
   · have hm := extractMatchingSetCookie_go_of_none cfg.cookieName cfg.maxTokenBytes?
       body.headers [] none hNoSC
-    simp [decodeCookieResponse, TokenWireCodec.decodeResponse, decodeAuthErrorHeader,
-      attachCookieToken, CookieConfig.wireCodec, extractCookieToken,
-      CookieConfig.toErrorBearerConfig, hCfg, hNoErr, extractMatchingSetCookie, hm]
+    simp [decodeCookieResponse, HttpTokenTransport.decodeResponse, decodeAuthErrorHeader,
+      attachCookieToken, CookieConfig.transport, extractCookieToken,
+      CookieConfig.toErrorConfig, hCfg, hNoErr, extractMatchingSetCookie, hm]
   · have hnormSC : normalizeHeaderName "set-cookie" = "set-cookie" := by decide
     have hErrNone : lookupHeader
         (("set-cookie", SetCookie.encodeHeader
@@ -597,57 +597,58 @@ theorem decodeCookieResponse_attachCookieToken (cfg : CookieConfig) (tokCodec : 
       body.headers [] (some (tokCodec.toText tok)) hNoSC
     have hof := PolyFunServer.Seal.TokenTextCodec.BoundedLawful.ofText_toText
       (codec := tokCodec) tok (hValid tok rfl)
-    simp [decodeCookieResponse, TokenWireCodec.decodeResponse, decodeAuthErrorHeader,
-      attachCookieToken, CookieConfig.wireCodec, extractCookieToken,
-      CookieConfig.toErrorBearerConfig, hCfg, hErrNone, extractMatchingSetCookie,
+    simp [decodeCookieResponse, HttpTokenTransport.decodeResponse, decodeAuthErrorHeader,
+      attachCookieToken, CookieConfig.transport, extractCookieToken,
+      CookieConfig.toErrorConfig, hCfg, hErrNone, extractMatchingSetCookie,
       extractMatchingSetCookie.go, hnormSC, hhead,
       decodeCookieValue_percentEncode cfg.maxTokenBytes? _ (hNewTokSize tok rfl), hm, hof]
 
 private theorem cookieClientMiddleware_eq_wire (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
     (hCfg : cfg.isValid = true) :
-    cookieClientMiddleware cfg tokCodec = (cfg.wireCodec tokCodec).clientMiddleware := by
-  have hDec : (fun (_ : Envelope Tok (HttpRequest HttpBody)) r ↦
+    cookieClientMiddleware cfg tokCodec = (cfg.transport tokCodec).clientMiddleware := by
+  have hDec : (fun (_ : TokenEnvelope Tok (HttpRequest HttpBody)) r ↦
       decodeCookieResponse cfg tokCodec r) =
-      (fun _ r ↦ (cfg.wireCodec tokCodec).decodeResponse r) := by
+      (fun _ r ↦ (cfg.transport tokCodec).decodeResponse r) := by
     funext _ r; simp [decodeCookieResponse, hCfg]
-  simp only [cookieClientMiddleware, cookieClientLens, TokenWireCodec.clientMiddleware,
-    TokenWireCodec.clientLens, hDec, CookieConfig.wireCodec]
+  simp only [cookieClientMiddleware, cookieClientLens, HttpTokenTransport.clientMiddleware,
+    HttpTokenTransport.clientLens, hDec, CookieConfig.transport]
 
 /-- General one-step evaluation law for `cookieClientMiddleware` composed over
 `cookieServerMiddleware` in any lawful monad `m`. -/
-theorem cookieClient_apply_cookieServer_apply {m : Type → Type v} [Monad m] [LawfulMonad m]
+theorem cookieClient_wrap_cookieServer_wrap {m : Type → Type v} [Monad m] [LawfulMonad m]
     (api : ApiSpec S S) (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
     [tokCodec.BoundedLawful Valid] (hCfg : cfg.isValid = true)
-    (srv : Handler m (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
+    (srv : Handler m (AuthWire Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
       TokErr RouteError))
-    (env : Envelope Tok (HttpRequest HttpBody))
+    (env : TokenEnvelope Tok (HttpRequest HttpBody))
     (hValid : ∀ t, env.token = some t → Valid t)
     (hNoCookie : lookupHeader env.body.headers "cookie" = none)
     (hTokSize : ∀ t, env.token = some t →
       cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false) :
     ((cookieClientMiddleware cfg tokCodec).andThen
-      (cookieServerMiddleware api cfg tokCodec)).apply srv env =
+      (cookieServerMiddleware api cfg tokCodec)).wrap srv env =
       (srv env) >>= fun
         | .error err =>
           pure (decodeCookieResponse cfg tokCodec
             (authErrorToHttpResponseWithHint (RouteTrie.compile api).routeHintIgnoringGuards
-              cfg.toErrorBearerConfig env.token.isSome env.body err))
+              cfg.toErrorConfig env.token.isSome env.body err))
         | .ok acc =>
           pure (decodeCookieResponse cfg tokCodec (attachCookieToken cfg tokCodec acc)) := by
   rw [cookieClientMiddleware_eq_wire cfg tokCodec hCfg]
-  have hEq : ∀ r, (cfg.wireCodec tokCodec).decodeResponse r =
+  have hEq : ∀ r, (cfg.transport tokCodec).decodeResponse r =
       decodeCookieResponse cfg tokCodec r := fun r ↦ by simp [decodeCookieResponse, hCfg]
-  have h := (cfg.wireCodec tokCodec).client_apply_server_apply api srv env
+  have h := (cfg.transport tokCodec).client_wrap_server_wrap api srv env
     (parseCookieRequest_encodeCookieRequest cfg tokCodec hCfg env hValid hNoCookie hTokSize)
   simp only [hEq] at h; exact h
 
 /-- **End-to-end session-cookie HTTP round-trip on accepted responses.** -/
-theorem cookieClient_apply_cookieServer_ok {m : Type → Type v} [Monad m] [LawfulMonad m]
+theorem cookieClient_wrap_cookieServer_ok {m : Type → Type v} [Monad m] [LawfulMonad m]
     (api : ApiSpec S S) (cfg : CookieConfig) (tokCodec : TokenTextCodec Tok)
     [tokCodec.BoundedLawful Valid] (hCfg : cfg.isValid = true)
-    (srv : Handler m (StatelessF Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
+    (srv : Handler m (AuthWire Tok (HttpRequest HttpBody) (HttpResponse HttpBody)
       TokErr RouteError))
-    (env : Envelope Tok (HttpRequest HttpBody)) (acc : Accepted Tok (HttpResponse HttpBody))
+    (env : TokenEnvelope Tok (HttpRequest HttpBody))
+    (acc : TokenReply Tok (HttpResponse HttpBody))
     (hValid : ∀ t, env.token = some t → Valid t)
     (hNewValid : ∀ t, acc.newToken = some t → Valid t)
     (hNoCookie : lookupHeader env.body.headers "cookie" = none)
@@ -659,14 +660,14 @@ theorem cookieClient_apply_cookieServer_ok {m : Type → Type v} [Monad m] [Lawf
       cfg.maxTokenBytes?.any ((tokCodec.toText t).utf8ByteSize > ·) = false)
     (hok : srv env = pure (.ok acc)) :
     ((cookieClientMiddleware cfg tokCodec).andThen
-      (cookieServerMiddleware api cfg tokCodec)).apply srv env = pure (.ok acc) := by
+      (cookieServerMiddleware api cfg tokCodec)).wrap srv env = pure (.ok acc) := by
   rw [cookieClientMiddleware_eq_wire cfg tokCodec hCfg]
-  have hDec : (cfg.wireCodec tokCodec).decodeResponse (attachCookieToken cfg tokCodec acc) =
+  have hDec : (cfg.transport tokCodec).decodeResponse (attachCookieToken cfg tokCodec acc) =
       .ok acc := by
     have h := decodeCookieResponse_attachCookieToken cfg tokCodec hCfg acc hNewValid hNoErr hNoSC
       hNewTokSize
     simpa [decodeCookieResponse, hCfg] using h
-  exact (cfg.wireCodec tokCodec).client_apply_server_ok api srv env acc
+  exact (cfg.transport tokCodec).client_wrap_server_ok api srv env acc
     (parseCookieRequest_encodeCookieRequest cfg tokCodec hCfg env hValid hNoCookie hTokSize)
     hDec hok
 

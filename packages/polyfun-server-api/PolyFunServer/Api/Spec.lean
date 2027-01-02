@@ -207,7 +207,7 @@ def allBorrow {S_in S_out : Type} : ApiSpec S_in S_out → Bool
   | .focus _ _ _ inner | .focusTransition _ _ inner => inner.allBorrow
 
 /-- Decidable condition guaranteeing every `.borrow` endpoint in `api` preserves outer state:
-borrow-unsafe `ApiSpec.focusTransition` nodes may contain only non-`.borrow` transitions. -/
+transition-only `ApiSpec.focusTransition` nodes may contain only non-`.borrow` transitions. -/
 def borrowSafe {S_in S_out : Type} : ApiSpec S_in S_out → Bool
   | .empty | .ep _ => true
   | .alt l r => l.borrowSafe && r.borrowSafe

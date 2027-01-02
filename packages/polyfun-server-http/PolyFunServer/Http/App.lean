@@ -237,7 +237,7 @@ private def toFlatPublicEndpoint {err : Type} {m : Type → Type v}
     simpa [Endpoint.Handler, Endpoint.Handler.aux, hsa] using call
 
 /-- Derive a flat public client tree over a focus-free `ApiSpec PUnit PUnit`. -/
-private def toFlatPublicClientAux {err : Type} {m : Type → Type v}
+def toPublicClientAux {err : Type} {m : Type → Type v}
     [Monad m] (onDecode : Std.Http.Status → DecodeError → err)
     (wire : Handler (ExceptT err m) (HttpWire HttpBody)) :
     (api : ApiSpec PUnit PUnit) → (pfx : List String) →
@@ -246,10 +246,10 @@ private def toFlatPublicClientAux {err : Type} {m : Type → Type v}
   | .ep e, pfx, _ => toFlatPublicEndpoint e onDecode wire pfx
   | .alt l r, pfx, hff => by
     simp only [ApiSpec.isFocusFree, Bool.and_eq_true] at hff
-    exact ⟨toFlatPublicClientAux onDecode wire l pfx hff.1,
-           toFlatPublicClientAux onDecode wire r pfx hff.2⟩
+    exact ⟨toPublicClientAux onDecode wire l pfx hff.1,
+           toPublicClientAux onDecode wire r pfx hff.2⟩
   | .prefixPath segs inner, pfx, hff =>
-    toFlatPublicClientAux onDecode wire inner (pfx ++ segs) hff
+    toPublicClientAux onDecode wire inner (pfx ++ segs) hff
   | .focus _ _ _ _, _, hff | .focusTransition _ _ _, _, hff => by
     simp [ApiSpec.isFocusFree] at hff
 
@@ -315,13 +315,13 @@ def forApi (c : HttpClient) (api : ApiSpec PUnit PUnit)
     (hff : api.isFocusFree = true := by
       first | rfl | (try dsimp only [api_spec_simp]; decide)) :
     api.Server (fun β ↦ IO (Except HttpClientError β)) :=
-  toFlatPublicClientAux HttpCallError.decode c.toTypedWireHandler api [] hff
+  toPublicClientAux HttpCallError.decode c.toTypedWireHandler api [] hff
 
 /-- Derive a flat single-`Except` named record client for a stateless `RouteGroup`. -/
 def forRoutes {G : Type 1} [inst : RouteGroup.{0} G PUnit PUnit] (c : HttpClient) (g : G)
     (hff : (HasApiSpec.toApiSpec g).isFocusFree = true := by
       first | rfl | (try dsimp only [api_spec_simp]; decide)) : PublicClient g :=
-  inst.ofAlt (toFlatPublicClientAux HttpCallError.decode c.toTypedWireHandler
+  inst.ofAlt (toPublicClientAux HttpCallError.decode c.toTypedWireHandler
     (HasApiSpec.toApiSpec g) [] hff)
 
 end HttpClient

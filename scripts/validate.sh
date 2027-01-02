@@ -117,9 +117,15 @@ for name, rset in sorted(revs.items()):
 for rel in [
     "examples/password-manager/PasswordManager/Client.lean",
     "examples/biscuit-docs/BiscuitDocs/Client.lean",
+    "packages/polyfun-server-core/PolyFunServer/Core/TokenUsage.lean",
+    "packages/polyfun-server-schema/PolyFunServer/Schema/UrlCodec.lean",
+    "packages/polyfun-server-api/PolyFunServer/Api/Syntax.lean",
+    "packages/polyfun-server-api/PolyFunServer/Api/Middleware.lean",
+    "packages/polyfun-server-http/PolyFunServer/Http/Codec.lean",
+    "packages/polyfun-server-biscuit/PolyFunServer/Biscuit/Sealer.lean",
 ]:
     if (root / rel).exists():
-        errors.append(f"deleted example wrapper still exists: {rel}")
+        errors.append(f"deleted legacy file still exists: {rel}")
 
 def strip_lean_comments_and_strings(text):
     out = []
@@ -176,8 +182,21 @@ legacy_re = re.compile(
     r"|VaultLifecycleRoutes|DocsVerifierRoutes|VerifierPublicRoutes"
     r"|WithSetCookie|withSetCookie|FromCookie|LawfulFromCookie"
     r"|Api\.Cookie|CookieName|ValidCookieName|lookupCookie|parseCookieHeader"
-    r"|putCookie|getCookie\?|ReqSlot\.cookie|ParamLoc\.cookie)\b"
-    r"|consumeOnOk\?|spawnOnOk\?"
+    r"|putCookie|getCookie\?|ReqSlot\.cookie|ParamLoc\.cookie"
+    r"|TransitionSpec|TokenUsage|ClientFamily|ClientIndexed|runSessionVal|runSessionIndexed"
+    r"|WithCtx|HasAtom|LawfulHasAtom|HasSchema|LawfulHasSchema|JsonMap|JsonValRaw|RecSchema"
+    r"|JsonEncodingOptions|VerifiedServiceGroup|VerifiedApiGroup|VerifiedRoutes"
+    r"|HasStatelessRoutes|ServerT|HandlerT|ClientT|HandlerAlt|invokeGuard|CtxPass"
+    r"|RoutePart|ReqSlot|SlotKind|FromSlot|FromBody|HttpResponseCodec|StatusTag|RefineTarget"
+    r"|StatelessClientError|StatelessClient|FromWireError|LogEff|MetricsEff|AdmissionEff"
+    r"|StatelessF|BiscuitStatelessF|TokenStore|SessionStore|VerifierAuthInfra|ServerInner"
+    r"|VerifierServerInner|RevocationCheckE|GenericKeyRing|TokenWireCodec"
+    r"|ServiceRuntimeConfig|SessionClientError|HasRateMatcher|verifyBiscuitToVerified"
+    r"|biscuitVerifyEffectHandler|sodiumMacBackend|sodiumHmacSealer|sodiumKeyRingSealer"
+    r"|consumeOnOkWith|spawnOnOkWith"
+    r"|Api\.Syntax|Api\.Middleware|Core\.TokenUsage|Schema\.UrlCodec"
+    r"|Biscuit\.Sealer)\b"
+    r"|(?<!Auth\.)\bHttp\.Codec\b|consumeOnOk\?|spawnOnOk\?|deriving[^\n]*\bHttpError\b"
 )
 decl_start_re = re.compile(
     r"^(?:  )?(?:/--[^\n]*-/\s*)?(?:@\[[^\]]*\]\s*)*"

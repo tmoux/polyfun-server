@@ -1,6 +1,6 @@
 import LSpec
 import PolyFunServer.Auth.Http
-import PolyFunServer.Api.Syntax
+import PolyFunServer.Api.DSL
 
 /-!
 # Tests for `PolyFunServer.Auth.Http`
@@ -8,7 +8,7 @@ import PolyFunServer.Api.Syntax
 Exercises trie-backed `ApiSpec.toProtocolCodec`, `AuthErrorTag`, `bearerServerMiddleware`,
 `bearerClientMiddleware`, `parseAllowHeader` via `Std.Http.Method.ofString?`, unified
 `ServiceClient`, `SessionHandle`, `.borrow`/`.consume`/`.spawn` return signatures,
-`Endpoint.callHandleRecover`, `mountMiddleware` (`WithinCharge` + `mountMiddleware_disjoint`),
+`Endpoint.callHandle`, `mountMiddleware` (`WithinCharge` + `mountMiddleware_disjoint`),
 and `mkConcurrentRefBackend`.
 -/
 
@@ -16,7 +16,7 @@ namespace PolyFunServer.AuthTest.Http
 
 open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal
 open PolyFunServer.Api PolyFunServer.Auth
-open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
+open scoped PolyFunServer.Api.DSL
 
 /-- Minimal two-state session protocol for HTTP auth adapter tests. -/
 inductive SessionState where
@@ -24,14 +24,14 @@ inductive SessionState where
   | anon
   /-- Authenticated state for user `uid`. -/
   | active (uid : String)
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Domain error returned by an authenticated endpoint (to ensure 404 domain errors
-round-trip as `Accepted` rather than `AuthError`). -/
+round-trip as `TokenReply` rather than `AuthError`). -/
 inductive ItemErr where
   /-- Requested item does not exist. -/
   | missing
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 instance : ErrorStatus ItemErr where
   toStatus | .missing => .notFound
@@ -67,7 +67,7 @@ abbrev delegateInnerEp : Endpoint String String :=
 
 /-- Scoped `POST /delegate` API active only in `.active _`. -/
 abbrev delegateEp : ApiSpec SessionState :=
-  ApiSpec.focusOptic activePreview (fun _ u ↦ .active u)
+  ApiSpec.focus activePreview (fun _ u ↦ .active u)
     (by intro s u h; cases s <;> simp_all [activePreview]) delegateInnerEp
 
 /-- `POST /logout` in `active uid` consumes the token and returns to `anon`. -/
@@ -96,7 +96,7 @@ abbrev publicApi : ApiSpec :=
 
 theorem sessionApi_borrowSafe : sessionApi.borrowSafe = true := by decide
 theorem sessionApi_lawful : sessionApi.Lawful := by api_lawful
-theorem sessionApi_wf : ∀ s : SessionState, sessionApi.WellFormedAt s = true :=
+theorem sessionApi_wf : ∀ s : SessionState, sessionApi.wellFormedAt s = true :=
   sessionApi.wellFormedAt_of_globallyWellFormed (by decide)
 
 /-- Compiled `Protocol` and lawful trie-backed `ProtocolCodec`. -/
@@ -108,7 +108,7 @@ abbrev sessionCodec : ProtocolCodec sessionProto (HttpRequest HttpBody) (HttpRes
 instance : sessionCodec.Lawful := sessionApi.toProtocolCodec_lawful .anon
 
 /-- Pure in-memory session server for tests. -/
-def sessionHandlers : sessionApi.ServerT Id :=
+def sessionHandlers : sessionApi.Server Id :=
   (fun (user : String) ↦ (s!"welcome:{user}" : Id String)) :<|>
   ((fun (uid : String) (id : Nat) ↦
       (if id == 1 then .ok s!"{uid}:item1" else .error .missing : Id (Except ItemErr String))) :<|>
@@ -123,9 +123,9 @@ def testSealer : Sealer (TokenClaims SessionState Nat Nat) SealedToken Unit
 def bearerCfg : BearerConfig := {}
 
 def compiledHttpServer (now : Nat := 10) :
-    Handler (StateT RefStore Id) (HttpWire HttpBody) :=
-  ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).andThen
-    (compile (AuthConfig.ofTtl (fun _ ↦ some 60)) sessionCodec)).apply
+    Handler (StateT RefNullifierState Id) (HttpWire HttpBody) :=
+  ((bearerServerMiddleware sessionApi bearerCfg SealedToken.textCodec).andThen
+    (compile (TokenPolicy.ofTtl (fun _ ↦ some 60)) sessionCodec)).wrap
       (refBackend sessionHandlers.toServer (pure now) testSealer (fun _ ↦ ()))
 
 private def authMiddlewareSpec : Spec :=
@@ -138,11 +138,11 @@ private def authMiddlewareSpec : Spec :=
       let r405 := ((compiledHttpServer 10 ⟨.delete, ["login"], [], [], .empty, none⟩).run {}).1
       let r400 :=
         ((compiledHttpServer 10 ⟨.post, ["login"], [], [], .json (.num 42), none⟩).run {}).1
-      let dec405 := decodeBearerResponse bearerCfg TokenTextCodec.sealedToken r405
+      let dec405 := decodeBearerResponse bearerCfg SealedToken.textCodec r405
       shouldBe r404.status.toCode 404
       shouldBe r405.status.toCode 405
       expect (match dec405 with
-        | .error (.badRequest (.methodNotAllowed [.post])) => true | _ => false)
+        | .error (.requestError (.methodNotAllowed [.post])) => true | _ => false)
       shouldBe r400.status.toCode 400
       shouldBe (parseAllowHeader "GET, PROPFIND, MKCOL, BOGUS") [.get, .propfind, .mkcol]
     it "rejects wrong scheme, malformed, duplicate, tampered, and expired tokens" do
@@ -193,7 +193,7 @@ private def sessionFlowSpec : Spec :=
           (lookupHeader itemResp1.headers "x-session-token").isNone)
         expect (itemResp2.status.toCode == 404 &&
           (lookupHeader itemResp2.headers "x-auth-error").isNone)
-        expect (match decodeBearerResponse bearerCfg TokenTextCodec.sealedToken itemResp2 with
+        expect (match decodeBearerResponse bearerCfg SealedToken.textCodec itemResp2 with
           | .ok acc => acc.newToken.isNone && acc.body.status.toCode == 404
           | .error _ => false)
         expect (logoutResp.status.toCode == 204 &&
@@ -204,7 +204,7 @@ private def sessionFlowSpec : Spec :=
 private def clientMountSpec : Spec :=
   describe "Bearer client middleware and public mount" do
     it "runs bearerClientMiddleware and mountPublicAndSession" do
-      let client := (bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).apply
+      let client := (bearerClientMiddleware bearerCfg SealedToken.textCodec).wrap
         (compiledHttpServer 10)
       let loginReq : HttpRequest HttpBody :=
         ⟨.post, ["login"], [], [], .json (.str "alice"), none⟩
@@ -216,10 +216,10 @@ private def clientMountSpec : Spec :=
           | .ok ⟨resp2, none⟩ => resp1.status.toCode == 200 && resp2.status.toCode == 200
           | _ => false)
       | _ => fail "client login failed"
-      let pubServerT : publicApi.ServerT (StateT RefStore Id) :=
-        ⟨(pure (PlainText.mk "ok") : StateT RefStore Id PlainText),
-         (pure "public-list" : StateT RefStore Id String)⟩
-      let pubHandler := (httpServer publicApi).apply pubServerT.toPFunctorHandler
+      let pubSrv : publicApi.Server (StateT RefNullifierState Id) :=
+        ⟨(pure (PlainText.mk "ok") : StateT RefNullifierState Id PlainText),
+         (pure "public-list" : StateT RefNullifierState Id String)⟩
+      let pubHandler := (routerMiddleware publicApi).wrap pubSrv.toPFunctorHandler
       let combined := mountPublicAndSession publicApi sessionApi pubHandler (compiledHttpServer 10)
       let (rHealth, _) := (combined ⟨.get, ["health"], [], [], .empty, none⟩).run {}
       let (rPubItems, _) := (combined ⟨.get, ["items"], [], [], .empty, none⟩).run {}
@@ -231,34 +231,35 @@ private def clientMountSpec : Spec :=
         lookupHeader rMerged405.headers "allow" == some "GET, POST" &&
         lookupHeader rMerged405.headers bearerCfg.authErrorHeader == some "method_not_allowed")
 
--- 8. Named `ApiGroup`s, flat `ServiceClient`, and `.borrow`/`.consume`/`.spawn` signatures.
+-- 8. Named `RouteGroup`s, flat `ServiceClient`, and `.borrow`/`.consume`/`.spawn` signatures.
 structure PublicTestGroup where
   health : Endpoint := healthEp
   items : Endpoint := publicItemsEp
-  deriving ApiGroup
+  deriving RouteGroup
 
 structure AuthTestGroup where
   login : ApiSpec SessionState := loginEp
   getItem : ApiSpec SessionState := ApiSpec.focusBorrow activePreview getItemEp
   delegate : ApiSpec SessionState := delegateEp
   logout : ApiSpec SessionState := logoutEp
-  deriving ApiGroup
+  deriving RouteGroup
 
 abbrev pubTestRoutes : PublicTestGroup := {}
 abbrev authTestRoutes : AuthTestGroup := {}
 
-def mountedTestServer : Handler (StateT RefStore Id) (HttpWire HttpBody) :=
-  let pubH := (httpServer publicApi).apply
-    (ApiSpec.ServerT.toPFunctorHandler
-      (⟨(pure (PlainText.mk "ok") : StateT RefStore Id PlainText),
-        (pure "pub-list" : StateT RefStore Id String)⟩ : publicApi.ServerT (StateT RefStore Id)))
+def mountedTestServer : Handler (StateT RefNullifierState Id) (HttpWire HttpBody) :=
+  let pubH := (routerMiddleware publicApi).wrap
+    (ApiSpec.Server.toPFunctorHandler
+      (⟨(pure (PlainText.mk "ok") : StateT RefNullifierState Id PlainText),
+        (pure "pub-list" : StateT RefNullifierState Id String)⟩ :
+          publicApi.Server (StateT RefNullifierState Id)))
   mountPublicAndSession publicApi sessionApi pubH (compiledHttpServer 10)
 
 private def sessionClientSpec : Spec :=
   describe "ServiceClient and error tags" do
     it "runs flat ServiceClient borrow/consume/spawn workflow" do
-      let svc := ServiceClient.ofPureWire pubTestRoutes authTestRoutes bearerCfg
-        TokenTextCodec.sealedToken mountedTestServer
+      let svc := ServiceClient.ofPureWire (Tok := SealedToken) pubTestRoutes authTestRoutes
+        bearerCfg mountedTestServer
       let (hp, st0) := svc.pub.health.run {}
       match hp with
       | .error _ => fail "health failed"
@@ -281,20 +282,20 @@ private def sessionClientSpec : Spec :=
               (stillValid matches .ok (.ok "alice:item1")))
           | .error _ => fail "delegate failed"
         | .error _ => fail "login failed"
-    it "distinguishes 401/403/404 tags and DisjointWith" do
-      let r401 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg false
-        ⟨.post, ["logout"], [], [], .empty, none⟩ (.badRequest .notFound)
-      let r403 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg true
-        ⟨.post, ["logout"], [], [], .empty, none⟩ (.badRequest .notFound)
-      let r404 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg true
-        ⟨.get, ["nope"], [], [], .empty, none⟩ (.badRequest .notFound)
-      expect (match decodeBearerResponse bearerCfg TokenTextCodec.sealedToken r401 with
-        | .error (.badRequest .unauthorized) => true | _ => false)
-      expect (match decodeBearerResponse bearerCfg TokenTextCodec.sealedToken r403 with
-        | .error (.badRequest .forbidden) => true | _ => false)
-      expect (match decodeBearerResponse bearerCfg TokenTextCodec.sealedToken r404 with
-        | .error (.badRequest .notFound) => true | _ => false)
-      expect (publicApi.DisjointWith sessionApi && !sessionApi.DisjointWith sessionApi)
+    it "distinguishes 401/403/404 tags and disjointWith" do
+      let r401 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg.toErrorConfig
+        false ⟨.post, ["logout"], [], [], .empty, none⟩ (.requestError .notFound)
+      let r403 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg.toErrorConfig
+        true ⟨.post, ["logout"], [], [], .empty, none⟩ (.requestError .notFound)
+      let r404 := authErrorToHttpResponse (TokErr := String) sessionApi bearerCfg.toErrorConfig
+        true ⟨.get, ["nope"], [], [], .empty, none⟩ (.requestError .notFound)
+      expect (match decodeBearerResponse bearerCfg SealedToken.textCodec r401 with
+        | .error (.requestError .unauthorized) => true | _ => false)
+      expect (match decodeBearerResponse bearerCfg SealedToken.textCodec r403 with
+        | .error (.requestError .forbidden) => true | _ => false)
+      expect (match decodeBearerResponse bearerCfg SealedToken.textCodec r404 with
+        | .error (.requestError .notFound) => true | _ => false)
+      expect (publicApi.disjointWith sessionApi && !sessionApi.disjointWith sessionApi)
 
 abbrev ownedCheckEp : Endpoint String :=
   "owned" :> (Get String).refine fun uid s ↦ s = uid
@@ -302,40 +303,42 @@ abbrev ownedCheckEp : Endpoint String :=
 -- 11. Proof instantiations: charge bounds, `mountMiddleware_disjoint`, round-trips.
 example :
     (bearerServerMiddleware (TokErr := SealError DecodeError) sessionApi bearerCfg
-      TokenTextCodec.sealedToken).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
-  bearerServerMiddleware_withinCharge sessionApi bearerCfg TokenTextCodec.sealedToken
+      SealedToken.textCodec).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
+  bearerServerMiddleware_withinCharge sessionApi bearerCfg SealedToken.textCodec
 
 example :
-    (bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).WithinCharge
+    (bearerClientMiddleware bearerCfg SealedToken.textCodec).WithinCharge
       (fun _ ↦ 1) (fun _ ↦ 1) :=
-  bearerClientMiddleware_withinCharge bearerCfg TokenTextCodec.sealedToken
+  bearerClientMiddleware_withinCharge bearerCfg SealedToken.textCodec
 
 example :
-    (mountMiddleware publicApi sessionApi bearerCfg).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
-  mountMiddleware_withinCharge publicApi sessionApi bearerCfg
+    (mountMiddleware publicApi sessionApi bearerCfg.toErrorConfig).WithinCharge
+      (fun _ ↦ 1) (fun _ ↦ 1) :=
+  mountMiddleware_withinCharge publicApi sessionApi bearerCfg.toErrorConfig
 
-example (s : SessionState) (req : HttpRequest HttpBody) (r : sessionApi.toTransitionSpec.Req s)
+example (s : SessionState) (req : HttpRequest HttpBody) (r : sessionApi.toOpenProtocol.Req s)
     (hmatch : sessionApi.matchRequestAt s req = .ok r) :
-    mountMiddleware publicApi sessionApi bearerCfg req =
+    mountMiddleware publicApi sessionApi bearerCfg.toErrorConfig req =
       FreeM.lift (P := HttpWire HttpBody + HttpWire HttpBody) (.inr req) :=
-  mountMiddleware_disjoint publicApi sessionApi (by decide) s req r hmatch bearerCfg
+  mountMiddleware_disjoint publicApi sessionApi (by decide) s req r hmatch bearerCfg.toErrorConfig
 
 example (tok' : SealedToken)
-    (srv : Handler Id (StatelessF SealedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
+    (srv : Handler Id (AuthWire SealedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
       (SealError DecodeError) RouteError))
     (hNewTokSize : bearerCfg.maxTokenBytes?.any
-      ((TokenTextCodec.sealedToken.toText tok').utf8ByteSize > ·) = false)
+      ((SealedToken.textCodec.toText tok').utf8ByteSize > ·) = false)
     (hok : srv ⟨none, loginInnerEp.encodeRequest "alice"⟩ =
       pure (.ok ⟨loginInnerEp.encodeResponse (s := PUnit.unit) (p := "alice") "welcome:alice",
         some tok'⟩)) :
-    loginInnerEp.callHandleRecover SessionClientError.auth SessionClientError.decode
-        ((bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).apply
-          ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).apply srv))
-        (SessionHandle.init SealedToken PUnit.unit) "alice" =
+    loginInnerEp.callHandle PureSessionClientError.auth PureSessionClientError.decode
+        ((bearerClientMiddleware bearerCfg SealedToken.textCodec).wrap
+          ((bearerServerMiddleware sessionApi bearerCfg SealedToken.textCodec).wrap srv))
+        (SessionHandle.init PUnit.unit) "alice" =
       pure (.ok ⟨"welcome:alice", ⟨some tok'⟩⟩) :=
-  loginInnerEp.callHandleRecover_bearerServer_ok SessionClientError.auth SessionClientError.decode
-    sessionApi bearerCfg TokenTextCodec.sealedToken (by decide) srv
-    (SessionHandle.init SealedToken PUnit.unit) (some tok') "alice" "welcome:alice" []
+  loginInnerEp.callHandle_bearerServer_ok
+    PureSessionClientError.auth PureSessionClientError.decode
+    sessionApi bearerCfg SealedToken.textCodec (by decide) srv
+    (SessionHandle.init PUnit.unit) (some tok') "alice" "welcome:alice" []
     rfl (fun _ h ↦ nomatch h) (fun _ h ↦ nomatch h) (fun _ h ↦ by cases h; exact hNewTokSize)
     rfl rfl (fun _ ↦ rfl) hok
 
@@ -343,7 +346,7 @@ private def maxTokenBytesSpec : Spec :=
   describe "BearerConfig.maxTokenBytes?" do
     it "enforces exact boundary, rejects oversize, and allows none on req and resp" do
       let tok : SealedToken := testSealer.mint ⟨.anon, 1, none⟩ ()
-      let txt := TokenTextCodec.sealedToken.toText tok
+      let txt := SealedToken.textCodec.toText tok
       let sz := txt.utf8ByteSize
       let req : HttpRequest HttpBody :=
         ⟨.get, [], [], [(bearerCfg.authHeader, s!"Bearer {txt}")], .empty, none⟩
@@ -352,36 +355,36 @@ private def maxTokenBytesSpec : Spec :=
       let cfgOver : BearerConfig := { bearerCfg with maxTokenBytes? := some (sz - 1) }
       let cfgExact : BearerConfig := { bearerCfg with maxTokenBytes? := some sz }
       let cfgNone : BearerConfig := { bearerCfg with maxTokenBytes? := none }
-      expect (parseBearerRequest cfgOver TokenTextCodec.sealedToken req matches .error _)
-      expect (parseBearerRequest cfgExact TokenTextCodec.sealedToken req matches .ok ⟨some _, _⟩)
-      expect (parseBearerRequest cfgNone TokenTextCodec.sealedToken req matches .ok ⟨some _, _⟩)
-      expect (decodeBearerResponse cfgOver TokenTextCodec.sealedToken resp matches
+      expect (parseBearerRequest cfgOver SealedToken.textCodec req matches .error _)
+      expect (parseBearerRequest cfgExact SealedToken.textCodec req matches .ok ⟨some _, _⟩)
+      expect (parseBearerRequest cfgNone SealedToken.textCodec req matches .ok ⟨some _, _⟩)
+      expect (decodeBearerResponse cfgOver SealedToken.textCodec resp matches
         .error (.badToken _))
-      expect (decodeBearerResponse cfgExact TokenTextCodec.sealedToken resp matches
+      expect (decodeBearerResponse cfgExact SealedToken.textCodec resp matches
         .ok ⟨_, some _⟩)
-      expect (decodeBearerResponse cfgNone TokenTextCodec.sealedToken resp matches
+      expect (decodeBearerResponse cfgNone SealedToken.textCodec resp matches
         .ok ⟨_, some _⟩)
       let hugeKid := String.ofList (List.replicate 300 'k')
       let hugeReq : HttpRequest HttpBody :=
         ⟨.get, [], [], [(bearerCfg.authHeader, s!"Bearer {hugeKid}.AA.AA")], .empty, none⟩
-      expect (parseBearerRequest cfgNone TokenTextCodec.keyedToken hugeReq matches .error _)
+      expect (parseBearerRequest cfgNone KeyedToken.textCodec hugeReq matches .error _)
 
 private def recoverySpec : Spec :=
   describe "Token recovery and refinement" do
     it "retains rotated token on decode failure and enforces Endpoint.refine" do
       let fakeTok : SealedToken := testSealer.mint ⟨.anon, 99, none⟩ ()
       let badWire : Handler Id (HttpWire HttpBody) :=
-        ⟨fun _ ↦ ⟨.ok, [(bearerCfg.newTokenHeader, TokenTextCodec.sealedToken.toText fakeTok)],
+        ⟨fun _ ↦ ⟨.ok, [(bearerCfg.newTokenHeader, SealedToken.textCodec.toText fakeTok)],
           .json (.num 123)⟩⟩
-      let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).apply badWire
-      let h0 : SessionHandle SealedToken PUnit.unit := .init SealedToken PUnit.unit
-      expect (match loginInnerEp.callHandleRecover SessionClientError.auth SessionClientError.decode
-          sessCli h0 "alice" with
+      let sessCli := (bearerClientMiddleware bearerCfg SealedToken.textCodec).wrap badWire
+      let h0 : SessionHandle SealedToken PUnit.unit := .init PUnit.unit
+      expect (match loginInnerEp.callHandle
+          PureSessionClientError.auth PureSessionClientError.decode sessCli h0 "alice" with
         | .error (.decode _ _, some tok) => tok == fakeTok | _ => false)
       let okWire : Handler Id (HttpWire HttpBody) :=
         ⟨fun _ ↦ ⟨.ok, [], .json (.str "alice")⟩⟩
-      let svc := ServiceClient.ofPureWire pubTestRoutes ownedCheckEp bearerCfg
-        TokenTextCodec.sealedToken okWire
+      let svc := ServiceClient.ofPureWire (Tok := SealedToken) pubTestRoutes ownedCheckEp
+        bearerCfg okWire
       let rA := svc.session fakeTok "alice"
       let rB := svc.session fakeTok "bob"
       expect ((match rA with | .ok ⟨"alice", _⟩ => true | _ => false) &&
@@ -392,33 +395,34 @@ private def errorPropagationSpec : Spec :=
     it "rejects missing successor token, propagates ExceptT errors, and blocks replay" do
       let noTokWire : Handler Id (HttpWire HttpBody) :=
         ⟨fun _ ↦ ⟨.ok, [], .json (.str "welcome:alice")⟩⟩
-      let sessCli := (bearerClientMiddleware bearerCfg TokenTextCodec.sealedToken).apply noTokWire
-      let h0 : SessionHandle SealedToken PUnit.unit := .init SealedToken PUnit.unit
-      expect (match loginInnerEp.callSession SessionClientError.auth SessionClientError.decode
+      let sessCli := (bearerClientMiddleware bearerCfg SealedToken.textCodec).wrap noTokWire
+      let h0 : SessionHandle SealedToken PUnit.unit := .init PUnit.unit
+      expect (match loginInnerEp.callSession
+          PureSessionClientError.auth PureSessionClientError.decode
           sessCli h0.token PUnit.unit "alice" with
         | (.error (.auth (.badToken _)), none) => true | _ => false)
-      let outerFailWire : Handler (ExceptT SessionClientError Id) (HttpWire HttpBody) :=
+      let outerFailWire : Handler (ExceptT PureSessionClientError Id) (HttpWire HttpBody) :=
         ⟨fun _ ↦ throw (.decode .serviceUnavailable (.invalidValue "transport down"))⟩
-      let innerFailWire : Handler (ExceptT SessionClientError Id) (HttpWire HttpBody) :=
+      let innerFailWire : Handler (ExceptT PureSessionClientError Id) (HttpWire HttpBody) :=
         ⟨fun _ ↦ pure ⟨.forbidden, [(bearerCfg.authErrorHeader, "forbidden")], .empty⟩⟩
-      let svcOut := ServiceClient.ofGroups pubTestRoutes authTestRoutes bearerCfg
-        TokenTextCodec.sealedToken SessionClientError.auth SessionClientError.decode outerFailWire
-      let svcIn := ServiceClient.ofGroups pubTestRoutes authTestRoutes bearerCfg
-        TokenTextCodec.sealedToken SessionClientError.auth SessionClientError.decode innerFailWire
+      let svcOut := ServiceClient.ofBearer (Tok := SealedToken) pubTestRoutes authTestRoutes
+        bearerCfg PureSessionClientError.auth PureSessionClientError.decode outerFailWire
+      let svcIn := ServiceClient.ofBearer (Tok := SealedToken) pubTestRoutes authTestRoutes
+        bearerCfg PureSessionClientError.auth PureSessionClientError.decode innerFailWire
       expect (match svcOut.session.login none "alice" with
         | .error (.decode .serviceUnavailable (.invalidValue "transport down")) => true
         | _ => false)
       expect (match svcIn.session.login none "alice" with
-        | .error (.auth (.badRequest .forbidden)) => true | _ => false)
-      let svc := ServiceClient.ofPureWire pubTestRoutes authTestRoutes bearerCfg
-        TokenTextCodec.sealedToken mountedTestServer
+        | .error (.auth (.requestError .forbidden)) => true | _ => false)
+      let svc := ServiceClient.ofPureWire (Tok := SealedToken) pubTestRoutes authTestRoutes
+        bearerCfg mountedTestServer
       let (loginRes, st1) := (svc.session.login none "alice").run {}
       match loginRes with
       | .ok (_, tokActive) =>
         let (badState, st2) := (svc.session.login tokActive "bob").run st1
         let (outRes, st3) := (svc.session.logout tokActive).run st2
         let (replayed, _) := (svc.session.logout tokActive).run st3
-        expect ((badState matches .error (.auth (.badRequest .forbidden))) &&
+        expect ((badState matches .error (.auth (.requestError .forbidden))) &&
           (outRes matches .ok ((), _)) &&
           (replayed matches .error (.auth .replayed)))
       | .error _ => fail "expected initial login to succeed"
@@ -439,17 +443,18 @@ private def flatInlineSpec : Spec :=
     it "serves and calls flat public and session routes via testClient" do
       let srv : FlatInlineService.Server IO :=
         { ping := pure "pong", enter := fun u ↦ pure u, whoami := fun u ↦ pure u }
-      let store ← Std.Mutex.new ({} : RefStore)
+      let store ← Std.Mutex.new ({} : RefNullifierState)
       let infra := AuthInfra.concurrentRef store (pure 10) testSealer (fun _ ↦ ())
-      let svc := FlatInlineService.toVerifiedService
+      let svc := FlatInlineService.toSpec
       let auth : SessionAuth svc :=
-        { bearer := bearerCfg
+        { errorCfg := bearerCfg.toErrorConfig
           buildSession s := pure <| ((bearerServerMiddleware svc.sessionApi bearerCfg
-            TokenTextCodec.sealedToken).andThen
-            (compile (AuthConfig.ofTtl (fun _ ↦ some 60)) svc.toProtocolCodec)).apply
+            SealedToken.textCodec).andThen
+            (compile (TokenPolicy.ofTtl (fun _ ↦ some 60)) svc.toProtocolCodec)).wrap
             (infra.withServer s) }
       let app := PolyFunServer.Http.HttpApp.ofService FlatInlineService srv auth
-      let client ← FlatInlineService.testClient TokenTextCodec.sealedToken app bearerCfg
+      let client : FlatInlineService.Client SealedToken ←
+        FlatInlineService.testClient app bearerCfg
       let pRes ← client.ping
       let eRes ← client.enter none "alice"
       match pRes, eRes with
@@ -463,13 +468,13 @@ private def flatInlineSpec : Spec :=
 /-- Custom 3-state error for testing `.consume` rotation recovery on domain `Except.error`. -/
 private inductive CustomErr : Type
   | rejected
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 private instance : ErrorStatus CustomErr where toStatus | .rejected => .unprocessableEntity
 
 /-- Custom 3-state user-defined inductive verifying zero prescriptive session shape. -/
 private inductive CustomPhase : Type
   | start | ready (user : String) | finished (user : String)
-  deriving DecidableEq, Repr, HasSchema
+  deriving DecidableEq, Repr, Wire
 
 service CustomThreeStateService (CustomPhase, .start) where
   public where
@@ -487,36 +492,36 @@ service CustomThreeStateService (CustomPhase, .start) where
     finish : POST "finish" => String
       | when .ready u => u | consume fun u _ ↦ .finished u
 
-private def verifyAtomicSessionStore : IO (Option String) := do
+private def verifyAtomicTokenJar : IO (Option String) := do
   let tag := PolyFunServer.Schema.base64UrlEncode (← IO.getRandomBytes 8)
   let path : System.FilePath := s!"/tmp/polyfun-auth-tok-{tag}"
-  let store := SessionStore.atomicFile path TokenTextCodec.keyedToken
+  let jar : TokenJar IO KeyedToken := TokenJar.atomicFile path
   try
-    if (← store.load).isSome then return some "expected none for missing token file"
-    store.clear -- idempotent on missing file
+    if (← jar.load).isSome then return some "expected none for missing token file"
+    jar.clear -- idempotent on missing file
     let t : KeyedToken := ⟨"k1", "hi".toUTF8, "sig".toUTF8⟩
-    store.save t
-    let loaded ← store.load
+    jar.save t
+    let loaded ← jar.load
     if loaded != some t then return some "atomicFile round-trip mismatch"
     IO.FS.writeFile path "   \n"
-    let emptyThrew ← try let _ ← store.load; pure false catch _ => pure true
+    let emptyThrew ← try let _ ← jar.load; pure false catch _ => pure true
     if !emptyThrew then return some "expected empty file to throw"
     IO.FS.writeFile path "not-a-valid-token!!!"
-    let corruptThrew ← try let _ ← store.load; pure false catch _ => pure true
+    let corruptThrew ← try let _ ← jar.load; pure false catch _ => pure true
     if !corruptThrew then return some "expected corrupt file to throw"
-    store.clear
-    if (← store.load).isSome then return some "expected none after clear"
+    jar.clear
+    if (← jar.load).isSome then return some "expected none after clear"
     pure none
   finally
-    try store.clear catch _ => pure ()
+    try jar.clear catch _ => pure ()
 
 private def storedSessionSpec : Spec :=
-  describe "Custom 3-state inductive with hmacKeyRing and SessionStore" do
+  describe "Custom 3-state inductive with SessionAuth.hmac and TokenJar" do
     it "persists rotated .consume tokens on domain/decode errors and leaves .spawn parent" do
       let pruned ← IO.mkRef (0 : Nat)
-      let baseTs ← TokenStore.mkConcurrentRef (Time := Nat)
-      let ts : TokenStore IO Nat Nat :=
-        { baseTs with pruneExpired := fun _ ↦ do pruned.modify (· + 1); pure 0 }
+      let baseNs ← NullifierStore.mkConcurrentRef (Time := Nat)
+      let ns : NullifierStore IO Nat Nat :=
+        { baseNs with pruneExpired := fun _ ↦ do pruned.modify (· + 1); pure 0 }
       let kr := KeyRing.single "k1" "custom-three-state-test-key-32b!".toUTF8
       let srv : CustomThreeStateService.Server IO :=
         { ping := pure "pong", begin := fun u ↦ pure u
@@ -524,10 +529,9 @@ private def storedSessionSpec : Spec :=
           mintChild := fun u ↦ pure s!"child:{u}", status := fun u ↦ pure s!"ok:{u}"
           finish := fun u ↦ pure s!"done:{u}" }
       let app := PolyFunServer.Http.HttpApp.ofService CustomThreeStateService srv
-        (SessionAuth.hmacKeyRing (AuthConfig.constTtl 60) kr ts (pure 10) bearerCfg)
-      let store ← SessionStore.memory (Tok := KeyedToken)
-      let client ← CustomThreeStateService.testSessionClient TokenTextCodec.keyedToken
-        store app bearerCfg
+        (SessionAuth.hmac (TokenPolicy.constTtl 60) kr ns (clock := pure 10) (bearer := bearerCfg))
+      let jar ← TokenJar.memory (Tok := KeyedToken)
+      let client ← CustomThreeStateService.testStoredClient jar app bearerCfg
       shouldBe (← pruned.get) 1
       match ← client.begin "alice" with
       | .error e => fail s!"begin failed: {reprStr e}"
@@ -536,12 +540,12 @@ private def storedSessionSpec : Spec :=
       match ← client.check false with
       | .ok (.error .rejected) => pure ()
       | other => fail s!"expected domain rejected, got {reprStr other}"
-      let parentAfterErr ← store.load
+      let parentAfterErr ← jar.load
       match ← client.mintChild with
       | .ok (childMsg, _) =>
         shouldBe childMsg "child:alice"
-        -- .spawn MUST NOT overwrite parent token in store.
-        expect ((← store.load) == parentAfterErr)
+        -- .spawn MUST NOT overwrite parent token in jar.
+        expect ((← jar.load) == parentAfterErr)
       | .error e => fail s!"mintChild failed: {reprStr e}"
       -- Corrupt response body on .consume MUST still save rotated token before decoding fails.
       let rawApp ← app.build
@@ -549,13 +553,13 @@ private def storedSessionSpec : Spec :=
         let resp ← rawApp req
         pure (if req.path == ["finish"] then { resp with body := .raw "text/plain" "bad".toUTF8 }
               else resp)⟩
-      let corruptCli := CustomThreeStateService.sessionClient TokenTextCodec.keyedToken
-        store (PolyFunServer.Http.HttpClient.ofHandler corruptHandler) bearerCfg
-      let tokBeforeFinish ← store.load
+      let corruptCli := CustomThreeStateService.storedClient jar
+        (PolyFunServer.Http.HttpClient.ofHandler corruptHandler) bearerCfg
+      let tokBeforeFinish ← jar.load
       match ← corruptCli.finish with
-      | .error (.decode _ _) => expect ((← store.load) != tokBeforeFinish)
+      | .error (.decode _ _) => expect ((← jar.load) != tokBeforeFinish)
       | other => fail s!"expected decode error on corrupted finish, got {reprStr other}"
-      match ← verifyAtomicSessionStore with
+      match ← verifyAtomicTokenJar with
       | none => pure ()
       | some msg => fail msg
 
@@ -576,7 +580,7 @@ def spec : Spec :=
 def makeConcurrentServer : IO (Handler IO (HttpWire HttpBody)) := do
   let ioSrv : sessionProto.Server IO := (sessionHandlers.hoist (fun a ↦ pure a)).toServer
   let backend ← mkConcurrentRefBackend ioSrv (pure 10) testSealer (fun _ ↦ ())
-  pure <| ((bearerServerMiddleware sessionApi bearerCfg TokenTextCodec.sealedToken).andThen
-    (compile (AuthConfig.ofTtl (fun _ ↦ some 60)) sessionCodec)).apply backend
+  pure <| ((bearerServerMiddleware sessionApi bearerCfg SealedToken.textCodec).andThen
+    (compile (TokenPolicy.ofTtl (fun _ ↦ some 60)) sessionCodec)).wrap backend
 
 end PolyFunServer.AuthTest.Http

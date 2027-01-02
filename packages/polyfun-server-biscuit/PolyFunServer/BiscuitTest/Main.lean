@@ -7,10 +7,10 @@ import PolyFunServer.BiscuitTest.Property
 # Live Ed25519 Biscuit token backend and HTTP middleware tests
 
 Exercises `PolyFunServer.Biscuit` and opt-in `PolyFunServer.Biscuit.Http` with real Ed25519
-signatures via `BiscuitExtern.suite`, including generic key-ring rotation, AST authority-block
+signatures via `BiscuitExtern.suite`, including key-ring rotation, AST authority-block
 minting, keyword/rule-head spoofing rejection, `.date` facts, `sealBiscuit`, `inspectBiscuit`,
 `Repr (BiscuitError _)`, `.datalog` → `403`, non-truncating `httpRequestFacts`, `maxSegments`
-rejection (`400`), single-pass `biscuitBearerServerMiddleware` handoff, `WithinCharge` proofs,
+rejection (`400`), single-pass `biscuitSessionMiddleware` handoff, `WithinCharge` proofs,
 and fixed-seed `Plausible` properties.
 -/
 
@@ -18,13 +18,13 @@ namespace PolyFunServer.BiscuitTest
 
 open LSpec PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Biscuit
 open PolyFunServer.Api
-open scoped PolyFunServer.Api.Notation
+open scoped PolyFunServer.Api.DSL
 
 private structure TestClaims where
   user : String
   role : String
   tokenId : Nat
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 private def checkEq {α : Type} [BEq α] [Repr α] (label : String) (actual expected : α) :
     IO Unit := do
@@ -45,21 +45,20 @@ private def flipByte (bs : ByteArray) (i : Nat) (mask : UInt8) : ByteArray :=
 
 private def verifyBasicAndRotation (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : BiscuitKeyRing)
     (cfg : BiscuitConfig) (tok1 : BiscuitToken) : IO Unit := do
-  let pk1 := kr1.toVerifyRing
-  let pk2 := kr2.toVerifyRing
+  let pk1 := kr1.toPublicRing
+  let pk2 := kr2.toPublicRing
   let codec := ByteCodec.binary TestClaims
   let claims : TestClaims := ⟨"alice", "admin", 42⟩
   checkEq "mint + verifyIO"
     (← verifyBiscuitIO BiscuitExtern.suite pk1 cfg codec tok1).toOption (some claims)
   expect "BiscuitToken text round-trip" ((BiscuitToken.ofText tok1.toText).toOption == some tok1)
   expect "TokenTextCodec round-trip"
-    ((TokenTextCodec.biscuitToken.ofText (TokenTextCodec.biscuitToken.toText tok1)).toOption ==
-      some tok1)
+    ((BiscuitToken.textCodec.ofText (BiscuitToken.textCodec.toText tok1)).toOption == some tok1)
   expect "rejects invalid base64url" (BiscuitToken.ofText "!!!not-base64!!!").toOption.isNone
   expect "rotate? rejects dup active keyId" (kr2.rotate? (some 2) kp1).isNone
   expect "rotate? rejects dup retired keyId" (kr2.rotate? (some 1) kp1).isNone
   expect "ofEntries? rejects dup keyId"
-    (GenericKeyRing.ofEntries? (some 1) pk1.activeKey [(some 1, pk2.activeKey)]).isNone
+    (KeyRing.ofEntries? (some 1) pk1.activeKey [(some 1, pk2.activeKey)]).isNone
   let tok2 ← match ← mintBiscuit BiscuitExtern.suite kr2 cfg codec ⟨"bob", "user", 43⟩ with
     | .ok t => pure t
     | .error _ => throw (IO.userError "FAIL: mintBiscuit after rotate failed")
@@ -79,17 +78,17 @@ private def verifyBasicAndRotation (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : Bis
 
 private def verifyHardening (kp1 : Biscuit.Crypto.KeyPair) (kr1 : BiscuitKeyRing)
     (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig) (tok1 : BiscuitToken) : IO Unit := do
-  let pk1 := kr1.toVerifyRing
+  let pk1 := kr1.toPublicRing
   let codec := ByteCodec.binary TestClaims
   let claims : TestClaims := ⟨"alice", "admin", 42⟩
   let badTail := flipByte tok1.bytes (tok1.bytes.size - 1) 0xff
   expect "tampered proof bytes rejected" <|
     match verifyBiscuit BiscuitExtern.suite pk2 cfg codec ⟨badTail⟩ with
-    | .error (.biscuit _) => true | _ => false
+    | .error (.auth _) => true | _ => false
   let badBlk0 := flipByte tok1.bytes 4 0x01
   expect "tampered block-0 bytes rejected" <|
     match verifyBiscuit BiscuitExtern.suite pk2 cfg codec ⟨badBlk0⟩ with
-    | .error (.biscuit _) => true | _ => false
+    | .error (.auth _) => true | _ => false
   for kw in ["allow", "check", "if", "bad); allow if true; ("] do
     expect s!"mintBiscuit rejects predicate '{kw}'" <|
       match ← mintBiscuit BiscuitExtern.suite kr1
@@ -126,7 +125,7 @@ private def verifyAttenuationAndSeal (pk1 pk2 : BiscuitPublicKeyRing)
   expect "date attenuation denies after deadline" <|
     match ← verifyBiscuitWithFactsIO BiscuitExtern.suite pk2 cfg codec dateTok
         [timeDateFact 1100] with
-    | .error (.biscuit _) => true | _ => false
+    | .error (.auth _) => true | _ => false
   let spoofed := codec.encode ⟨"eve", "superadmin", 999⟩
   let spoofTok ← match ← attenuateBiscuit BiscuitExtern.suite pk2 cfg tok1
       "polyfun_claims({fake});" { terms := #[("fake", .bytes spoofed)] } with
@@ -144,14 +143,14 @@ private def verifyAttenuationAndSeal (pk1 pk2 : BiscuitPublicKeyRing)
   expect "verifyBiscuit rejects sealed token when allowSealed=false" <|
     match verifyBiscuit BiscuitExtern.suite pk1 { cfg with allowSealed := false }
         codec sealedTok with
-    | .error (.biscuit _) => true | _ => false
+    | .error (.auth _) => true | _ => false
   expect "attenuateBiscuit rejects sealed token" <|
     match ← attenuateBiscuit BiscuitExtern.suite pk1 cfg sealedTok "check if true;" with
-    | .error (.biscuit _) => true | _ => false
+    | .error (.auth _) => true | _ => false
   expect "verifyBiscuit rejects token exceeding decodeLimits" <|
     match verifyBiscuit BiscuitExtern.suite pk1
         { cfg with decodeLimits := { maxMessageSize := 8 } } codec tok1 with
-    | .error (.biscuit (.decode _)) => true | _ => false
+    | .error (.auth (.decode _)) => true | _ => false
   expect "verifyBiscuit surfaces badPayload on claims decode failure" <|
     match verifyBiscuit BiscuitExtern.suite pk1 cfg (ByteCodec.binary Nat) tok1 with
     | .error (.badPayload _) => true | _ => false
@@ -184,10 +183,15 @@ private def verifyHttpPolicy (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
   checkEq "read-only denies DELETE"
     (rDel.status.toCode, lookupHeader rDel.headers "x-auth-error", ← innerCalls.get)
     (403, some "forbidden", 2)
-  let datalogErrResp := biscuitErrorToHttpResponse {} (.biscuit (.datalog .tooManyFacts))
+  let datalogErrResp := biscuitErrorToHttpResponse {} (.auth (.datalog .tooManyFacts))
   checkEq ".datalog maps to 403"
     (datalogErrResp.status.toCode, lookupHeader datalogErrResp.headers "x-auth-error")
     (403, some "forbidden")
+  let parseErrResp := biscuitErrorToHttpResponse {}
+    (.auth (.parse { offset := 0, message := "bad" }))
+  checkEq ".parse maps to 500 policy_error"
+    (parseErrResp.status.toCode, lookupHeader parseErrResp.headers "x-auth-error")
+    (500, some "policy_error")
   let longReq : HttpRequest HttpBody := ⟨.get, List.replicate 100 "seg", [], [], .empty, none⟩
   checkEq "httpRequestFacts no truncation"
     ((httpRequestFacts longReq).filter (·.predicate == "http_segment") |>.length) 100
@@ -215,8 +219,8 @@ private def verifyRouteFacts (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
       facts.any (fun f ↦ f.predicate == "resource_id" && f.args == [.str "42"])
   expect "apiRouteFacts empty on ambiguous route" (apiRouteFacts ambigApi req42).isEmpty
   expect "extractCaptures rejects short path and mismatch" <|
-    (PathPattern.extractCaptures (RequestSpec.pathPattern epGet.parts) ["vault"]).isNone &&
-      (PathPattern.extractCaptures (RequestSpec.pathPattern epGet.parts)
+    (PathPattern.extractCaptures (RequestParts.pathPattern epGet.parts) ["vault"]).isNone &&
+      (PathPattern.extractCaptures (RequestParts.pathPattern epGet.parts)
         ["other", "entries", "42"]).isNone
   let inner : PFunctor.Handler IO (HttpWire HttpBody) := ⟨fun _ ↦ pure ⟨.ok, [], .empty⟩⟩
   let h := withBiscuitPolicy vaultApi pk2 cfg (inner := inner)
@@ -229,7 +233,7 @@ private def verifyRouteFacts (pk2 : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
   checkEq "scoped denies injection" rInj.status.toCode 403
 
 private def verifySinglePassSession (kr2 : BiscuitKeyRing) (cfg : BiscuitConfig) : IO Unit := do
-  let pk2 := kr2.toVerifyRing
+  let pk2 := kr2.toPublicRing
   let hIssue : PFunctor.Handler IO (IssueE String Nat BiscuitSessionToken) :=
     biscuitSessionIssueHandler (S := String) (Id := Nat) (Time := Nat) kr2 cfg (pure 7)
   let hVerify : PFunctor.Handler IO
@@ -241,24 +245,24 @@ private def verifySinglePassSession (kr2 : BiscuitKeyRing) (cfg : BiscuitConfig)
   let ep : Endpoint String := "ping" :> Get PlainText
   let pingApi : ApiSpec String String := .ep ep
   let verifyCalls ← IO.mkRef 0
-  let vRaw := biscuitVerifyEffectHandler pingApi pk2 cfg
+  let vRaw := biscuitVerifyHandler pingApi pk2 cfg
   let countedVerify : PFunctor.Handler IO BiscuitVerifyE :=
     ⟨fun p ↦ do verifyCalls.modify (· + 1); vRaw p⟩
-  let stateless : PFunctor.Handler IO BiscuitStatelessF :=
+  let stateless : PFunctor.Handler IO BiscuitAuthWire :=
     ⟨fun env ↦ do
       match env.token with
       | some tok =>
         match ← hVerify tok with
         | .ok c => pure (.ok ⟨⟨.ok, [], .raw "text/plain" c.state.toUTF8⟩, none⟩)
         | .error _ => pure (.error (.badToken .missingClaims))
-      | none => pure (.error (.badRequest .unauthorized))⟩
+      | none => pure (.error (.requestError .unauthorized))⟩
   let singlePass :=
-    (biscuitBearerServerMiddleware pingApi).apply (PFunctor.Handler.sum countedVerify stateless)
+    (biscuitSessionMiddleware pingApi).wrap (PFunctor.Handler.sum countedVerify stateless)
   let resp ← singlePass ⟨.get, ["ping"], [],
     [("authorization", "Bearer " ++ mintedTok.toBiscuitToken.toText)], .empty, none⟩
   checkEq "single-pass verifies once and returns 200"
     (resp.status.toCode, ← verifyCalls.get) (200, 1)
-  let verifiedOk ← verifyBiscuitToVerifiedIO (E := DecodeError)
+  let verifiedOk ← authorizeBiscuitIO (E := DecodeError)
     BiscuitExtern.suite pk2 cfg mintedTok.toBiscuitToken
   let hVerifyOther : PFunctor.Handler IO
       (VerifyE String Nat Nat BiscuitSessionToken (BiscuitError DecodeError)) :=
@@ -276,43 +280,40 @@ example (bearerCfg : BearerConfig) (maxSegs maxTok : Nat) :
   biscuitPolicyMiddleware_withinCharge bearerCfg maxSegs maxTok 1 0
 
 example {S : Type} (api : ApiSpec S S) (bearerCfg : BearerConfig) (maxSegs maxTok : Nat) :
-    (biscuitBearerServerMiddleware api bearerCfg maxSegs maxTok).WithinCharge
+    (biscuitSessionMiddleware api bearerCfg maxSegs maxTok).WithinCharge
       (Sum.elim (fun _ ↦ 1) (fun _ ↦ 0)) (fun _ ↦ 1) :=
-  biscuitBearerServerMiddleware_withinCharge api bearerCfg maxSegs maxTok 1 0
+  biscuitSessionMiddleware_withinCharge api bearerCfg maxSegs maxTok 1 0
 
 example {S : Type} (api : ApiSpec S S) (bearerCfg : BearerConfig) (maxSegs maxTok : Nat) :
-    (biscuitBearerServerMiddleware api bearerCfg maxSegs maxTok).WithinCharge
+    (biscuitSessionMiddleware api bearerCfg maxSegs maxTok).WithinCharge
       (Sum.elim (fun _ ↦ 0) (fun _ ↦ 1)) (fun _ ↦ 1) :=
-  biscuitBearerServerMiddleware_withinCharge api bearerCfg maxSegs maxTok 0 1
+  biscuitSessionMiddleware_withinCharge api bearerCfg maxSegs maxTok 0 1
 
 private inductive DocTestState : Type
   | guest | reader (user : String)
-  deriving DecidableEq, Repr, HasSchema
+  deriving DecidableEq, Repr, Wire
 
 private def docTestApi : ApiSpec DocTestState DocTestState :=
   ApiSpec.focusBorrow (fun | .reader u => some u | _ => none) (.ep ("doc" :> Get String))
 
 private def verifyBiscuitSessionAuth (kr : BiscuitKeyRing) (cfg : BiscuitConfig) : IO Unit := do
-  -- 1. bearer.maxTokenBytes? tighter than maxTokenBytes wins via min.
   let tightMw := biscuitPolicyMiddleware { maxTokenBytes? := some 8 } 64 8192
   let req11 : HttpRequest HttpBody :=
     ⟨.get, ["doc"], [], [("authorization", "Bearer 12345678901")], .empty, none⟩
   let innerH : PFunctor.Handler Id (BiscuitVerifyE + HttpWire HttpBody) :=
     PFunctor.Handler.sum ⟨fun _ ↦ .error (.unknownRootKey none)⟩ ⟨fun _ ↦ ⟨.ok, [], .empty⟩⟩
-  let rTight : HttpResponse HttpBody := (tightMw.apply innerH) req11
+  let rTight : HttpResponse HttpBody := (tightMw.wrap innerH) req11
   checkEq "effectiveMaxTokenBytes honors stricter bearer cap" rTight.status.toCode 401
-  -- 2. SessionAuth.biscuit calls TokenStore.pruneExpired on build.
   let pruned ← IO.mkRef (0 : Nat)
-  let baseTs ← TokenStore.mkConcurrentRef (Time := Nat)
-  let ts : TokenStore IO Nat Nat :=
-    { baseTs with pruneExpired := fun t ↦ do pruned.modify (· + 1); pure t }
-  let svc : VerifiedService DocTestState := { init := .guest, sessionApi := docTestApi }
-  let auth := SessionAuth.biscuit (svc := svc) (AuthConfig.constTtl 60) kr ts cfg
+  let baseNs ← NullifierStore.mkConcurrentRef (Time := Nat)
+  let ns : NullifierStore IO Nat Nat :=
+    { baseNs with pruneExpired := fun t ↦ do pruned.modify (· + 1); pure t }
+  let svc : VerifiedServiceSpec DocTestState := { init := .guest, sessionApi := docTestApi }
+  let auth := SessionAuth.biscuit (svc := svc) (TokenPolicy.constTtl 60) kr ns cfg
   auth.onStartup
   checkEq "SessionAuth.biscuit onStartup invokes pruneExpired" (← pruned.get) 1
-  -- 3. SessionAuth.biscuitVerifier discharges default hall automatically on String state.
-  let _vAuth := SessionAuth.biscuitVerifier (svc := svc) (AuthConfig.constTtl 60)
-    kr.toVerifyRing ts.revocationCheck cfg
+  let _vAuth := SessionAuth.biscuitVerifier (svc := svc) (TokenPolicy.constTtl 60)
+    kr.toPublicRing ns.nullifierCheck cfg
   expect "SessionAuth.biscuitVerifier default AllBorrow compiles on String state" true
 
 /-- Build the `LSpec` suite for `PolyFunServer.Biscuit` from freshly minted test tokens. -/
@@ -322,24 +323,24 @@ private def buildSpec (kp1 : Biscuit.Crypto.KeyPair) (kr1 kr2 : BiscuitKeyRing)
     ioCase "mints, verifies, rotates, and prunes Ed25519 key rings"
       (verifyBasicAndRotation kp1 kr1 kr2 cfg tok1)
     ioCase "rejects tampering, reserved keywords, and duplicate/spoofed claims"
-      (verifyHardening kp1 kr1 kr2.toVerifyRing cfg tok1)
+      (verifyHardening kp1 kr1 kr2.toPublicRing cfg tok1)
     ioCase "supports date attenuation, sealing, inspection, and decode limits"
-      (verifyAttenuationAndSeal kr1.toVerifyRing kr2.toVerifyRing cfg tok1)
+      (verifyAttenuationAndSeal kr1.toPublicRing kr2.toPublicRing cfg tok1)
     ioCase "enforces HTTP policy middleware, segment caps, and token size limits"
-      (verifyHttpPolicy kr2.toVerifyRing cfg tok1)
+      (verifyHttpPolicy kr2.toPublicRing cfg tok1)
     ioCase "emits route/resource facts and denies injection strings"
-      (verifyRouteFacts kr2.toVerifyRing cfg scopedTok)
+      (verifyRouteFacts kr2.toPublicRing cfg scopedTok)
     ioCase "hands off verified claims in single-pass session middleware"
       (verifySinglePassSession kr2 cfg)
-    ioCase "enforces min token cap, TokenStore startup pruning, and default AllBorrow"
+    ioCase "enforces min token cap, NullifierStore startup pruning, and default AllBorrow"
       (verifyBiscuitSessionAuth kr2 cfg)
-    Property.spec kr2.toVerifyRing cfg (ByteCodec.binary TestClaims) scopedTok
+    Property.spec kr2.toPublicRing cfg (ByteCodec.binary TestClaims) scopedTok
 
 /-- Run all live Biscuit backend, middleware, and property tests. -/
 def runMain (args : List String) : IO UInt32 := do
   let kp1 ← genEd25519KeyPair
   let kp2 ← genEd25519KeyPair
-  let kr1 := GenericKeyRing.single (some 1) kp1
+  let kr1 := KeyRing.single (some 1) kp1
   let kr2 ← match kr1.rotate? (some 2) kp2 with
     | some r => pure r
     | none => throw (IO.userError "FAIL: rotate? rejected distinct keyId")
@@ -350,7 +351,7 @@ def runMain (args : List String) : IO UInt32 := do
       (ByteCodec.binary TestClaims) ⟨"alice", "admin", 42⟩ with
     | .ok t => pure t
     | .error _ => throw (IO.userError "FAIL: mintBiscuit failed")
-  let scopedTok ← match ← attenuateBiscuit BiscuitExtern.suite kr2.toVerifyRing cfg tok1
+  let scopedTok ← match ← attenuateBiscuit BiscuitExtern.suite kr2.toPublicRing cfg tok1
       "check if route_template(\"/vault/entries/:id\"); check if resource_id(\"42\");" {} with
     | .ok t => pure t
     | .error _ => throw (IO.userError "FAIL: scoped attenuation failed")

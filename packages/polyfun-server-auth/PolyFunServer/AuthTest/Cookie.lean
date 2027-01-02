@@ -1,11 +1,11 @@
 import LSpec
 import PolyFunServer.Auth.Http
-import PolyFunServer.Api.Syntax
+import PolyFunServer.Api.DSL
 
 /-!
 # Tests for `PolyFunServer.Auth.Http.Cookie`
 
-Exercises end-to-end `SessionAuth.hmacKeyRingCookie` + `testCookieSessionClient` across
+Exercises end-to-end `SessionAuth.hmacCookie` + `testCookieStoredClient` across
 `.borrow`, `.consume` (including domain `Except.error` token rotation), and `.spawn`,
 sibling browser cookie coexistence, duplicate/oversized/post-decode/empty/invalid cookie
 rejections, non-reflecting error messages, `Set-Cookie` attribute formatting and sanitization,
@@ -16,7 +16,7 @@ namespace PolyFunServer.AuthTest.Cookie
 
 open LSpec PFunctor PolyFunServer.Core PolyFunServer.Schema PolyFunServer.Seal
 open PolyFunServer.Api PolyFunServer.Auth
-open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
+open scoped PolyFunServer.Api.DSL
 
 /-- Session state for cookie transport tests. -/
 inductive CookieState where
@@ -26,13 +26,13 @@ inductive CookieState where
   | ready (user : String)
   /-- Completed session state. -/
   | done (user : String)
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 /-- Domain error verifying rotated cookie persistence on `.consume`. -/
 inductive CheckErr where
   /-- Business-rule rejection. -/
   | rejected
-  deriving DecidableEq, Repr, HasSchema, LawfulHasSchema
+  deriving DecidableEq, Repr, Wire
 
 instance : ErrorStatus CheckErr where
   toStatus | .rejected => .unprocessableEntity
@@ -65,19 +65,19 @@ private def containsSubstr (haystack needle : String) : Bool :=
 -- Compile-time theorem instantiations covering `KeyedToken` (`BoundedLawful`).
 example :
     (cookieServerMiddleware (TokErr := Unit) CookieTestService.sessionApi cookieCfg
-      (TokenTextCodec.keyedToken 64 512)).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
+      (KeyedToken.textCodec 64 512)).WithinCharge (fun _ ↦ 1) (fun _ ↦ 1) :=
   cookieServerMiddleware_withinCharge _ _ _
 
 example :
-    (cookieClientMiddleware cookieCfg (TokenTextCodec.keyedToken 64 512)).WithinCharge
+    (cookieClientMiddleware cookieCfg (KeyedToken.textCodec 64 512)).WithinCharge
       (fun _ ↦ 1) (fun _ ↦ 1) :=
   cookieClientMiddleware_withinCharge _ _
 
 example {m : Type → Type} [Monad m] [LawfulMonad m]
-    (srv : Handler m (StatelessF KeyedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
+    (srv : Handler m (AuthWire KeyedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
       Unit RouteError))
-    (env : Envelope KeyedToken (HttpRequest HttpBody))
-    (acc : Accepted KeyedToken (HttpResponse HttpBody))
+    (env : TokenEnvelope KeyedToken (HttpRequest HttpBody))
+    (acc : TokenReply KeyedToken (HttpResponse HttpBody))
     (hV : ∀ t, env.token = some t → t.toText.utf8ByteSize ≤ 512 ∧ t.kid.toUTF8.size ≤ 64)
     (hNV : ∀ t, acc.newToken = some t → t.toText.utf8ByteSize ≤ 512 ∧ t.kid.toUTF8.size ≤ 64)
     (hNoC : lookupHeader env.body.headers "cookie" = none)
@@ -88,60 +88,59 @@ example {m : Type → Type} [Monad m] [LawfulMonad m]
     (hNSz : ∀ t, acc.newToken = some t →
       cookieCfg.maxTokenBytes?.any (t.toText.utf8ByteSize > ·) = false)
     (hok : srv env = pure (.ok acc)) :
-    ((cookieClientMiddleware cookieCfg (TokenTextCodec.keyedToken 64 512)).andThen
+    ((cookieClientMiddleware cookieCfg (KeyedToken.textCodec 64 512)).andThen
       (cookieServerMiddleware CookieTestService.sessionApi cookieCfg
-        (TokenTextCodec.keyedToken 64 512))).apply srv env = pure (.ok acc) :=
-  cookieClient_apply_cookieServer_ok CookieTestService.sessionApi cookieCfg
-    (TokenTextCodec.keyedToken 64 512) (by decide)
+        (KeyedToken.textCodec 64 512))).wrap srv env = pure (.ok acc) :=
+  cookieClient_wrap_cookieServer_ok CookieTestService.sessionApi cookieCfg
+    (KeyedToken.textCodec 64 512) (by decide)
     srv env acc hV hNV hNoC hNoE hNoSC hSz hNSz hok
 
 private def flowSpec : Spec :=
-  describe "SessionAuth.hmacKeyRingCookie end-to-end" do
+  describe "SessionAuth.hmacCookie end-to-end" do
     it "handles borrow, consume rotation on domain error, and spawn" do
-      let ts ← TokenStore.mkConcurrentRef (Time := Nat)
+      let ns ← NullifierStore.mkConcurrentRef (Time := Nat)
       let kr := KeyRing.single "k1" "cookie-transport-test-key-32byte".toUTF8
       let srv : CookieTestService.Server IO :=
         { ping := pure "pong", login := fun u ↦ pure u
           check := fun u ok ↦ pure (if ok then .ok u else .error .rejected)
           spawnChild := fun u ↦ pure s!"child:{u}", whoami := fun u ↦ pure u }
       let app := PolyFunServer.Http.HttpApp.ofService CookieTestService srv
-        (SessionAuth.hmacKeyRingCookie (AuthConfig.constTtl 60) kr ts (pure 10) cookieCfg)
-      let store ← SessionStore.memory (Tok := KeyedToken)
-      let client ← CookieTestService.testCookieSessionClient TokenTextCodec.keyedToken
-        store app cookieCfg
+        (SessionAuth.hmacCookie (TokenPolicy.constTtl 60) kr ns (clock := pure 10)
+          (cookie := cookieCfg))
+      let jar ← TokenJar.memory (Tok := KeyedToken)
+      let client ← CookieTestService.testCookieStoredClient jar app cookieCfg
       match ← client.login "alice" with
       | .ok u => shouldBe u "alice"
       | .error e => fail s!"login failed: {reprStr e}"
       match ← client.whoami with
       | .ok u => shouldBe u "alice"
       | .error e => fail s!"whoami failed: {reprStr e}"
-      let tokBeforeCheck ← store.load
+      let tokBeforeCheck ← jar.load
       match ← client.check false with
-      | .ok (.error .rejected) => expect ((← store.load) != tokBeforeCheck)
+      | .ok (.error .rejected) => expect ((← jar.load) != tokBeforeCheck)
       | other => fail s!"expected domain rejected, got {reprStr other}"
-      let parentAfterCheck ← store.load
+      let parentAfterCheck ← jar.load
       match ← client.spawnChild with
       | .ok (msg, _) =>
         shouldBe msg "child:alice"
-        expect ((← store.load) == parentAfterCheck)
+        expect ((← jar.load) == parentAfterCheck)
       | .error e => fail s!"spawnChild failed: {reprStr e}"
 
 private def siblingSpec : Spec :=
   describe "Sibling browser cookies" do
     it "strips session cookie while preserving sibling cookies verbatim when absent" do
-      let rawTok := TokenTextCodec.keyedToken.toText ⟨"k1", "hi".toUTF8, "sig".toUTF8⟩
+      let rawTok := KeyedToken.textCodec.toText ⟨"k1", "hi".toUTF8, "sig".toUTF8⟩
       let captured ← IO.mkRef ([] : List (String × String))
-      let inner : Handler IO (StatelessF KeyedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
+      let inner : Handler IO (AuthWire KeyedToken (HttpRequest HttpBody) (HttpResponse HttpBody)
           Unit RouteError) := ⟨fun env ↦ do
         captured.set env.body.headers
         pure (.ok ⟨⟨.ok, [], .raw "text/plain" "ok".toUTF8⟩, none⟩)⟩
-      let mw := cookieServerMiddleware CookieTestService.sessionApi cookieCfg
-        TokenTextCodec.keyedToken
+      let mw := cookieServerMiddleware CookieTestService.sessionApi cookieCfg KeyedToken.textCodec
       let req : HttpRequest HttpBody :=
         { method := .get, path := ["whoami"]
           headers := [("Cookie", s!"theme=dark; sid={percentEncode rawTok}; locale=en")]
           body := .empty }
-      let resp ← (mw.apply inner) req
+      let resp ← (mw.wrap inner) req
       shouldBe resp.status.toCode 200
       shouldBe (← captured.get) [("Cookie", "theme=dark; locale=en")]
       let untouched := extractSessionCookie [("Cookie", "a=1; ; b=2")] "sid"
@@ -163,26 +162,27 @@ private def securitySpec : Spec :=
         expect (!validCookieName bad)
       let badCfg : CookieConfig := { cookieName := "sid; Domain=evil.com" }
       let req : HttpRequest HttpBody := ⟨.get, ["whoami"], [], [], .empty, none⟩
-      expect (parseCookieRequest badCfg TokenTextCodec.sealedToken req matches .error _)
+      expect (parseCookieRequest badCfg SealedToken.textCodec req matches .error _)
       let tok : SealedToken := ⟨"hi".toUTF8, "sig".toUTF8⟩
-      shouldBe (encodeCookieRequest badCfg TokenTextCodec.sealedToken ⟨some tok, req⟩).headers []
+      shouldBe (encodeCookieRequest badCfg SealedToken.textCodec ⟨some tok, req⟩).headers []
       let baseResp : HttpResponse HttpBody := ⟨.ok, [], .empty⟩
-      shouldBe (attachCookieToken badCfg TokenTextCodec.sealedToken ⟨baseResp, some tok⟩).headers []
+      shouldBe (attachCookieToken badCfg SealedToken.textCodec ⟨baseResp, some tok⟩).headers []
       let collideCfg : CookieConfig := { cookieName := "sid", authErrorHeader := "Set-Cookie" }
       expect (!collideCfg.isValid)
       let leakResp : HttpResponse HttpBody := ⟨.ok, [("Set-Cookie", "sid=SECRET; Path=/")], .empty⟩
-      expect (decodeCookieResponse collideCfg TokenTextCodec.sealedToken leakResp matches
+      expect (decodeCookieResponse collideCfg SealedToken.textCodec leakResp matches
         .error (.badToken "invalid session cookie configuration"))
       expect (decodeAuthErrorHeader "x-auth-error"
         ⟨.unauthorized, [("x-auth-error", "SECRET")], .empty⟩ ==
         some (.badToken "unrecognized auth error tag"))
-      let ts ← TokenStore.mkConcurrentRef (Time := Nat)
+      let ns ← NullifierStore.mkConcurrentRef (Time := Nat)
       let kr := KeyRing.single "k1" "cookie-transport-test-key-32byte".toUTF8
       let srv : CookieTestService.Server IO :=
         { ping := pure "pong", login := fun u ↦ pure u, check := fun u _ ↦ pure (.ok u)
           spawnChild := fun u ↦ pure u, whoami := fun u ↦ pure u }
       let app ← (PolyFunServer.Http.HttpApp.ofService CookieTestService srv
-        (SessionAuth.hmacKeyRingCookie (AuthConfig.constTtl 60) kr ts (pure 10) cookieCfg)).build
+        (SessionAuth.hmacCookie (TokenPolicy.constTtl 60) kr ns (clock := pure 10)
+          (cookie := cookieCfg))).build
       for hdrs in [[], [("cookie", "sid=a; sid=b")], [("cookie", "sid=")]] do
         let resp ← app ⟨.get, ["whoami"], [], hdrs, .empty, none⟩
         shouldBe resp.status.toCode 401

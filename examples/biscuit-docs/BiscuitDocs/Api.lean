@@ -4,7 +4,7 @@ import BiscuitDocs.Model
 /-! # Declarative API specifications for BiscuitDocs -/
 namespace BiscuitDocs
 open PolyFunServer.Schema PolyFunServer.Api
-open scoped PolyFunServer.Api.Notation PolyFunServer.Api.DSL
+open scoped PolyFunServer.Api.DSL
 
 /-- Document CRUD endpoints over the authenticated `userId` (strictly `.borrow`). -/
 routes DocsRoutes (String) where

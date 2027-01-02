@@ -4,15 +4,15 @@ import PolyFunServer.Sqlite
 /-!
 # Integration tests for `PolyFunServer.Sqlite`
 
-Covers `:memory:` and on-disk `openDb`, `withStmt` cleanup on thrown errors, `nextTokenId`
+Covers `:memory:` and on-disk `openDb`, `withStmt` cleanup on thrown errors, `nextNullifierId`
 monotonicity under concurrent `IO.asTask` callers, `nullifierHandler` `.burn`/`.check` persistence
-across reopen, `Int64` overflow fail-closed semantics, `revocationCheckHandler`,
+across reopen, `Int64` overflow fail-closed semantics, `nullifierCheckHandler`,
 `pruneExpiredNullifiers`, and `issueHandler`.
 -/
 
 namespace PolyFunServer.SqliteTest
 
-open LSpec PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Sqlite
+open LSpec PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Auth PolyFunServer.Sqlite
 
 private def cleanupDb (dbPath : System.FilePath) : IO Unit := do
   for suffix in ["", "-wal", "-shm"] do
@@ -21,17 +21,17 @@ private def cleanupDb (dbPath : System.FilePath) : IO Unit := do
 
 private def helpersAndWithStmtSpec : Spec :=
   describe "Helpers and withStmt" do
-    it "checks natToInt64?, hasNoNul, and isValidIdentifier bounds" do
+    it "checks Schema.{natToInt64?, hasNoNul, isValidTokenString} bounds" do
       shouldBe (natToInt64? 0) (some 0)
       shouldBe (natToInt64? Int64.maxValue.toNatClampNeg).isSome true
       shouldBe (natToInt64? (Int64.maxValue.toNatClampNeg + 1)).isNone true
       shouldBe (hasNoNul "abc" && !hasNoNul "a\x00c") true
-      shouldBe (isValidIdentifier "alice_1") true
-      shouldBe (isValidIdentifier "") false
-      shouldBe (isValidIdentifier "a b") false
-      shouldBe (isValidIdentifier "a\nb") false
-      shouldBe (isValidIdentifier "a\x00b") false
-      shouldBe (isValidIdentifier (String.ofList (List.replicate 129 'x'))) false
+      shouldBe (isValidTokenString "alice_1") true
+      shouldBe (isValidTokenString "") false
+      shouldBe (isValidTokenString "a b") false
+      shouldBe (isValidTokenString "a\nb") false
+      shouldBe (isValidTokenString "a\x00b") false
+      shouldBe (isValidTokenString (String.ofList (List.replicate 129 'x'))) false
     it "propagates thrown errors cleanly through withStmt" do
       let store ← SqliteStore.openDb ":memory:"
       let threw ← store.withDb fun db ↦ do
@@ -48,7 +48,7 @@ private def persistenceSpec (dbPath : System.FilePath) : Spec :=
     it "allocates unique IDs concurrently, persists nullifiers, and fails closed on overflow" do
       let overflowId := Int64.maxValue.toNatClampNeg + 1
       let store1 ← SqliteStore.openDb dbPath
-      let tasks ← liftM (m := IO) <| (List.range 8).mapM fun _ ↦ IO.asTask store1.nextTokenId
+      let tasks ← liftM (m := IO) <| (List.range 8).mapM fun _ ↦ IO.asTask store1.nextNullifierId
       let mut ids : List Nat := []
       for t in tasks do
         ids := (← IO.ofExcept t.get) :: ids
@@ -57,7 +57,7 @@ private def persistenceSpec (dbPath : System.FilePath) : Spec :=
       shouldBe (← store1.nullifierHandler (.burn 42 (some 100))) .spent
       shouldBe (← store1.nullifierHandler (.burn 7 none)) .fresh
       shouldBe (← store1.nullifierHandler (.burn overflowId (some 100))) .spent
-      shouldBe (← store1.revocationCheckHandler overflowId) .spent
+      shouldBe (← store1.nullifierCheckHandler overflowId) .spent
       let kr := KeyRing.single "k1" "sqlite-test-signing-key-32-bytes!".toUTF8
       let sealer := Sealer.hmacKeyRing kr (ByteCodec.binary (TokenClaims String Nat Nat))
       let tok ← store1.issueHandler sealer (pure ()) ("alice", some 500)
@@ -65,21 +65,21 @@ private def persistenceSpec (dbPath : System.FilePath) : Spec :=
         | .ok c => c.state == "alice" && c.id == 8 && c.exp == some 500
         | .error _ => false) true
       let store2 ← SqliteStore.openDb dbPath
-      shouldBe (← store2.revocationCheckHandler 42) .spent
-      shouldBe (← store2.revocationCheckHandler 7) .spent
+      shouldBe (← store2.nullifierCheckHandler 42) .spent
+      shouldBe (← store2.nullifierCheckHandler 7) .spent
       shouldBe (← store2.pruneExpiredNullifiers overflowId) 0
-      shouldBe (← store2.revocationCheckHandler 42) .spent
+      shouldBe (← store2.nullifierCheckHandler 42) .spent
       shouldBe (← store2.pruneExpiredNullifiers 100) 1
-      shouldBe (← store2.revocationCheckHandler 42) .fresh
-      shouldBe (← store2.revocationCheckHandler 7) .spent
-      shouldBe (← store2.nextTokenId) 9
-      let ts := store2.tokenStore
-      shouldBe (← ts.nextId) 10
-      shouldBe (← ts.nullifier (.burn 99 (some 200))) .fresh
-      shouldBe (← ts.revocationCheck 99) .spent
-      shouldBe (← ts.pruneExpired 200) 1
-      shouldBe (← ts.revocationCheck 99) .fresh
-      let tok2 ← ts.issueHandler sealer (fun _ ↦ pure ()) ("bob", some 600)
+      shouldBe (← store2.nullifierCheckHandler 42) .fresh
+      shouldBe (← store2.nullifierCheckHandler 7) .spent
+      shouldBe (← store2.nextNullifierId) 9
+      let ns := store2.nullifierStore
+      shouldBe (← ns.nextId) 10
+      shouldBe (← ns.nullifier (.burn 99 (some 200))) .fresh
+      shouldBe (← ns.nullifierCheck 99) .spent
+      shouldBe (← ns.pruneExpired 200) 1
+      shouldBe (← ns.nullifierCheck 99) .fresh
+      let tok2 ← ns.issueHandler sealer (fun _ ↦ pure ()) ("bob", some 600)
       shouldBe (match sealer.verify tok2 with
         | .ok c => c.state == "bob" && c.id == 11 && c.exp == some 600
         | .error _ => false) true

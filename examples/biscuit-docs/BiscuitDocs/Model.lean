@@ -1,18 +1,17 @@
 import PolyFunServer.Schema
 import PolyFunServer.Api
-import PolyFunServer.Sqlite
 
 /-!
 # Domain model, session states, and ownership-refined responses for BiscuitDocs
 
 Defines wire schemas, typed error taxonomy, `DocSessionState`,
 and ownership-refined subtypes (`OwnedDoc`, `OwnedDocList`), reusing input validation helpers
-from `PolyFunServer.Sqlite`.
+from `PolyFunServer.Schema`.
 -/
 
 namespace BiscuitDocs
 
-open PolyFunServer.Schema PolyFunServer.Api PolyFunServer.Sqlite
+open PolyFunServer.Schema PolyFunServer.Api
 
 /-! ## Roles and session states -/
 
@@ -48,9 +47,9 @@ def maxTitleBytes : Nat := 256
 /-- Maximum document body byte length. -/
 def maxBodyBytes : Nat := 65536
 
-/-- Validate a username via `PolyFunServer.Sqlite.isValidIdentifier`. -/
+/-- Validate a username via `PolyFunServer.Schema.isValidTokenString`. -/
 def validUsername (s : String) : Bool :=
-  isValidIdentifier s maxUsernameBytes
+  isValidTokenString s maxUsernameBytes
 
 /-- Validate a password: non-empty, bounded length, no NUL bytes. -/
 def validPassword (s : String) : Bool :=
@@ -78,7 +77,7 @@ inductive DocError where
   | notFound
   /-- Optimistic concurrency mismatch during document update. -/
   | versionConflict (currentVersion : Nat)
-  deriving DecidableEq, Repr, Wire, HttpError
+  deriving DecidableEq, Repr, Wire, ErrorStatus
 
 /-! ## Wire request and response records -/
 

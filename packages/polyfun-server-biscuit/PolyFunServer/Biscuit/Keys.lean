@@ -1,15 +1,14 @@
-import PolyFunServer.Biscuit.Sealer
+import PolyFunServer.Biscuit.Token
 
 /-!
-# Ed25519 key management, time facts, and offline Biscuit attenuation helpers
+# Ed25519 key management helpers (`PolyFunServer.Biscuit.Keys`)
 
-Reusable helpers for generating/encoding/decoding Ed25519 keys, injecting integer or date time
-facts, and attenuating Biscuit tokens offline using only a `BiscuitPublicKeyRing`.
+Reusable helpers for generating, encoding, and decoding Ed25519 root keys.
 -/
 
 namespace PolyFunServer.Biscuit
 
-open PolyFunServer.Schema _root_.Biscuit.Crypto _root_.Biscuit.Datalog.Parser
+open PolyFunServer.Schema _root_.Biscuit.Crypto
 
 /-- Generate a fresh Ed25519 root key pair using `libsodium` via `BiscuitExtern.suite`. -/
 def genEd25519KeyPair : IO KeyPair := do
@@ -48,39 +47,5 @@ def decodeSecretKeyB64 (s : String) : Except String KeyPair := do
   match base64UrlDecode s with
   | .error err => throw s!"invalid base64url secret key: {reprStr err}"
   | .ok bs => keyPairFromSecretBytes bs
-
-private def natToInt64? (n : Nat) : Option Int64 :=
-  if n ≤ Int64.maxValue.toNatClampNeg then some (Int64.ofNat n) else none
-
-/-- Structured `current_time(<unix_seconds>)` integer fact (clamped to `Int64.maxValue`
-fail-closed on overflow). -/
-def currentTimeFact (nowSec : Nat) : DatalogFact :=
-  { predicate := "current_time", args := [.int ((natToInt64? nowSec).getD Int64.maxValue)] }
-
-/-- Structured `time(<date>)` Datalog fact using native `DatalogValue.date`. -/
-def timeDateFact (nowSec : UInt64) : DatalogFact :=
-  { predicate := "time", args := [.date nowSec] }
-
-/-- Offline read-only attenuation: permits only safe read methods (`GET`, `HEAD`, `OPTIONS`). -/
-def attenuateReadOnly (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
-    (cfg : BiscuitConfig := {}) : IO (Except (BiscuitError Unit) BiscuitToken) :=
-  attenuateBiscuit BiscuitExtern.suite pkRing cfg tok "check if operation(\"read\");" {}
-
-/-- Offline integer time-bounded attenuation (`current_time($t), $t <= deadlineSec`). -/
-def attenuateExpiresAt (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken) (deadlineSec : Nat)
-    (cfg : BiscuitConfig := {}) : IO (Except (BiscuitError Unit) BiscuitToken) := do
-  let some deadline64 := natToInt64? deadlineSec
-    | return .error (.biscuit (.parse
-        { offset := 0, message := s!"deadline exceeds signed Int64 range: {deadlineSec}" }))
-  let params : Params := { terms := #[("deadline", .integer deadline64)] }
-  attenuateBiscuit BiscuitExtern.suite pkRing cfg tok
-    "check if current_time($t), $t <= {deadline};" params
-
-/-- Offline native date time-bounded attenuation (`time($t), $t <= deadlineSec`). -/
-def attenuateDateExpiresAt (pkRing : BiscuitPublicKeyRing) (tok : BiscuitToken)
-    (deadlineSec : UInt64) (cfg : BiscuitConfig := {}) :
-    IO (Except (BiscuitError Unit) BiscuitToken) :=
-  let params : Params := { terms := #[("deadline", .date deadlineSec)] }
-  attenuateBiscuit BiscuitExtern.suite pkRing cfg tok "check if time($t), $t <= {deadline};" params
 
 end PolyFunServer.Biscuit

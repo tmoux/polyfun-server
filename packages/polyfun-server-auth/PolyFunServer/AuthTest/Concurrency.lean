@@ -5,7 +5,7 @@ import PolyFunServer.AuthTest.Checkout
 /-!
 # Concurrency contention tests for `PolyFunServer.Auth`
 
-Exercises `AuthInfra.concurrentRef`, `VerifierAuthInfra.concurrentRef`, and `mkConcurrentRefBackend`
+Exercises `AuthInfra.concurrentRef`, `VerifierInfra.concurrentRef`, and `mkConcurrentRefBackend`
 through the compiled stateless server under concurrent `IO.asTask` calls sharing a `Std.Mutex`.
 -/
 
@@ -21,7 +21,7 @@ private def testSealer :
 private def burnRaceSpec : Spec :=
   describe "Nullifier burn contention" do
     it "allows exactly one of 16 concurrent burns on the same token id" do
-      let store ← Std.Mutex.new ({} : RefStore)
+      let store ← Std.Mutex.new ({} : RefNullifierState)
       let infra := AuthInfra.concurrentRef store (pure 10) testSealer (fun _ ↦ ())
       let tasks ← (List.range 16).mapM fun _ ↦
         (IO.asTask (infra.nullifier (.burn 42 none)) :
@@ -39,7 +39,7 @@ private def burnRaceSpec : Spec :=
 private def issueAndVerifierSpec : Spec :=
   describe "Issue uniqueness and verifier consistency" do
     it "mints distinct revocation ids across 16 concurrent issue calls" do
-      let store ← Std.Mutex.new ({} : RefStore)
+      let store ← Std.Mutex.new ({} : RefNullifierState)
       let infra := AuthInfra.concurrentRef store (pure 10) testSealer (fun _ ↦ ())
       let tasks ← (List.range 16).mapM fun _ ↦
         (IO.asTask (infra.issue ((), some 99)) : IO (Task (Except IO.Error SealedToken)))
@@ -53,14 +53,14 @@ private def issueAndVerifierSpec : Spec :=
         | .error e => fail s!"unexpected task failure: {e}"
       shouldBe ids.length 16
       shouldBe ids.eraseDups.length 16
-    it "observes burned ids via VerifierAuthInfra.concurrentRef" do
-      let store ← Std.Mutex.new ({} : RefStore)
+    it "observes burned ids via VerifierInfra.concurrentRef" do
+      let store ← Std.Mutex.new ({} : RefNullifierState)
       let full := AuthInfra.concurrentRef store (pure 10) testSealer (fun _ ↦ ())
-      let ver := VerifierAuthInfra.concurrentRef store (pure 10) testSealer
-      let before ← ver.checkNullifier 7
+      let ver := VerifierInfra.concurrentRef store (pure 10) testSealer
+      let before ← ver.nullifierCheck 7
       let burnRes ← full.nullifier (.burn 7 none)
       let checks ← (List.range 8).mapM fun _ ↦
-        (IO.asTask (ver.checkNullifier 7) : IO (Task (Except IO.Error NullifierStatus)))
+        (IO.asTask (ver.nullifierCheck 7) : IO (Task (Except IO.Error NullifierStatus)))
       shouldBe before .fresh
       shouldBe burnRes .fresh
       for t in checks do
@@ -69,19 +69,19 @@ private def issueAndVerifierSpec : Spec :=
         | .error e => fail s!"unexpected task failure: {e}"
 
 private abbrev CompiledPayRes :=
-  Except (AuthError (SealError DecodeError) DecodeError) (Accepted SealedToken Lean.Json)
+  Except (AuthError (SealError DecodeError) DecodeError) (TokenReply SealedToken Lean.Json)
 
 private def compiledPayRaceSpec : Spec :=
   describe "Compiled server consume contention" do
     it "accepts exactly one of 16 concurrent pay requests for the same cart token" do
       let ioSrv : checkoutProtocol.Server IO := ⟨fun req ↦ pure (checkoutServer.toFun req)⟩
       let backend ← mkConcurrentRefBackend ioSrv (pure 100) checkoutSealer (fun _ ↦ ())
-      let wire := (compile checkoutCfg checkoutCodec).apply backend
-      let loginEnv : Envelope SealedToken Lean.Json :=
+      let wire := (compile checkoutCfg checkoutCodec).wrap backend
+      let loginEnv : TokenEnvelope SealedToken Lean.Json :=
         ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
       match ← wire loginEnv with
       | .ok ⟨_, some cartTok⟩ =>
-        let payEnv : Envelope SealedToken Lean.Json :=
+        let payEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
         let tasks ← (List.range 16).mapM fun _ ↦
           (IO.asTask (wire payEnv) : IO (Task (Except IO.Error CompiledPayRes)))

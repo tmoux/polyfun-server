@@ -54,20 +54,21 @@ private def cleanupDbs (tmpBase : String) : IO Unit := do
 
 private def verifyAttenuation (port : UInt16) (pkRing : BiscuitPublicKeyRing)
     (aliceTok : BiscuitToken) (docAId docBId : Nat) (nowRef : IO.Ref Nat) : IO Unit := do
-  let roTok ← unwrapStr "attenuateReadOnly" (← BiscuitDocs.attenuateReadOnly pkRing aliceTok)
+  let roTok ← unwrapStr "attenuateDocShareReadOnly"
+    (← BiscuitDocs.attenuateDocShareReadOnly pkRing aliceTok)
   let roInfo ← unwrapStr "inspect roTok" (inspectBiscuitToken pkRing roTok)
   check "offline attenuation increments blockCount to 2" (roInfo.blockCount == 2)
   let roList ← rawBearerReq port .get ["docs"] (some roTok)
   let roGet ← rawBearerReq port .get ["docs", toString docAId] (some roTok)
   let roPost ← rawBearerReq port .post ["docs"] (some roTok)
-    (.json (HasSchema.encodeJson (CreateDocReq.mk (← bnd "No") (← bnd "Denied"))))
+    (.json (WireCodec.encodeJson (CreateDocReq.mk (← bnd "No") (← bnd "Denied"))))
   let roLogout ← rawBearerReq port .post ["auth", "logout"] (some roTok)
   check "read-only token allows GET" (roList.status.toCode == 200 && roGet.status.toCode == 200)
   check "read-only token denies POST/logout (403)"
     (roPost.status.toCode == 403 && roLogout.status.toCode == 403 &&
      lookupHeader roLogout.headers "x-auth-error" == some "forbidden")
   let afterDenied ← rawBearerReq port .post ["docs"] (some aliceTok)
-    (.json (HasSchema.encodeJson (CreateDocReq.mk (← bnd "StillAlive") (← bnd "yes"))))
+    (.json (WireCodec.encodeJson (CreateDocReq.mk (← bnd "StillAlive") (← bnd "yes"))))
   check "denied logout did not burn parent nullifier" (afterDenied.status.toCode == 201)
   let docTok ← unwrapStr "attenuateDocId" (← attenuateDocId pkRing roTok docAId)
   let rDocA ← rawBearerReq port .get ["docs", toString docAId] (some docTok)
@@ -77,8 +78,8 @@ private def verifyAttenuation (port : UInt16) (pkRing : BiscuitPublicKeyRing)
   check "doc-scoped read-only allows only GET /docs/docA"
     (rDocA.status.toCode == 200 && rDocB.status.toCode == 403 && rList.status.toCode == 403)
   check "Datalog injection payload denied (403)" (rInj.status.toCode == 403)
-  let expTok ← unwrapStr "attenuateExpiresAt"
-    (← BiscuitDocs.attenuateExpiresAt pkRing roTok 1700000060)
+  let expTok ← unwrapStr "attenuateDocShareExpiresAt"
+    (← BiscuitDocs.attenuateDocShareExpiresAt pkRing roTok 1700000060)
   nowRef.set 1700000050
   let rBefore ← rawBearerReq port .get ["docs", toString docAId] (some expTok)
   nowRef.set 1700000061
@@ -89,7 +90,7 @@ private def verifyAttenuation (port : UInt16) (pkRing : BiscuitPublicKeyRing)
   let sealedTok ← unwrapStr "sealBiscuitToken" (← sealBiscuitToken pkRing docTok)
   let sealedInfo ← unwrapStr "inspect sealedTok" (inspectBiscuitToken pkRing sealedTok)
   let rSealed ← rawBearerReq port .get ["docs", toString docAId] (some sealedTok)
-  let attSealed ← BiscuitDocs.attenuateReadOnly pkRing sealedTok
+  let attSealed ← BiscuitDocs.attenuateDocShareReadOnly pkRing sealedTok
   check "sealed token accepted and rejects further attenuation"
     (sealedInfo.isSealed && rSealed.status.toCode == 200 &&
      (match attSealed with | .error _ => true | .ok _ => false))
@@ -173,13 +174,13 @@ private def verifyDelegateAndVerifier (port : UInt16) (dbPath : System.FilePath)
   let delTok ← match ← c.auth.delegate aliceTok with
     | .ok (_, t) => pure t
     | .error e => throw (IO.userError s!"delegate failed: {reprStr e}")
-  let delRo ← unwrapStr "del roTok" (← BiscuitDocs.attenuateReadOnly pkRing delTok)
+  let delRo ← unwrapStr "del roTok" (← BiscuitDocs.attenuateDocShareReadOnly pkRing delTok)
   let delScoped ← unwrapStr "del docTok" (← attenuateDocId pkRing delRo docAId)
   check "delegated attenuated child works before revocation"
     ((← rawBearerReq port .get ["docs", toString docAId] (some delScoped)).status.toCode == 200)
   let vCfg : DocsVerifierConfig :=
     { http := ServerConfig.loopbackEphemeral, dbPath, publicKeyRing := pkRing
-      rateLimitPerWindow := 1000, wallClockSec := wallClock }
+      rateLimit := { limit := 1000 }, wallClockSec := wallClock }
   withDocsVerifierServer vCfg fun vSrv ↦ do
     let vPort ← serverPort vSrv
     let vHealth ← rawBearerReq vPort .get ["health"] none
@@ -206,7 +207,7 @@ private def verifyRotationAndRateLimit (cfgA : DocShareServerConfig)
     | throw (IO.userError "FAIL: rotate? rejected distinct keyId 2")
   let aliceTokB ← withDocShareServer { cfgA with keyRing := krB } fun srv ↦ do
     let port ← serverPort srv
-    DocShareService.withLoopbackClient TokenTextCodec.biscuitToken port fun c ↦ do
+    DocShareService.withLoopbackClient (Tok := BiscuitToken) port fun c ↦ do
       let pkResp ← match ← c.publicKeys with
         | .ok r => pure r
         | .error e => throw (IO.userError s!"publicKeys after rotate: {reprStr e}")
@@ -221,15 +222,14 @@ private def verifyRotationAndRateLimit (cfgA : DocShareServerConfig)
         (pkRingB.activeKid == some 2 && rOld.status.toCode == 200 &&
          rRevoked.status.toCode == 409 && newInfo.rootKeyId == some 2)
       pure newTok
-  withDocShareServer { cfgA with keyRing := GenericKeyRing.single (some 2) kpB } fun srv ↦ do
+  withDocShareServer { cfgA with keyRing := KeyRing.single (some 2) kpB } fun srv ↦ do
     let port ← serverPort srv
     let rK2 ← rawBearerReq port .get ["docs", toString docBId] (some aliceTokB)
     let rK1 ← rawBearerReq port .get ["docs", toString docAId] (some aliceTok)
     check "pruned server accepts k2 and rejects retired k1 (401)"
       (rK2.status.toCode == 200 && rK1.status.toCode == 401)
   let rateCfg := { cfgA with
-    dbPath := dbRatePath, rateLimitPerWindow := 2, authRequestCost := 1
-    rateLimitWindowMs := 60000 }
+    dbPath := dbRatePath, rateLimit := { limit := 2, windowMs := 60000 }, authRequestCost := 1 }
   withDocShareServer rateCfg fun srv ↦ do
     let port ← serverPort srv
     let _ ← rawBearerReq port .get ["auth", "public-keys"] none
@@ -244,14 +244,14 @@ private def verifyZeroSocketTestClients (tmpBase : String) : IO Unit := do
   let dbPath : System.FilePath := s!"{tmpBase}-mem.db"
   let store ← DocStore.openDb dbPath .testFast
   let kp ← genEd25519KeyPair
-  let kr := GenericKeyRing.single (some 1) kp
+  let kr := KeyRing.single (some 1) kp
   let wallClock : IO Nat := pure 1700000000
   let cfg : DocShareServerConfig :=
     { dbPath, keyRing := kr, argon2Params := .testFast, wallClockSec := wallClock }
   let vcfg : DocsVerifierConfig :=
-    { dbPath, publicKeyRing := kr.toVerifyRing, wallClockSec := wallClock }
-  let c ← DocShareService.testClient TokenTextCodec.biscuitToken (docShareApp store cfg)
-  let vc ← DocsVerifierService.testClient TokenTextCodec.biscuitToken (docsVerifierApp store vcfg)
+    { dbPath, publicKeyRing := kr.toPublicRing, wallClockSec := wallClock }
+  let c ← DocShareService.testClient (Tok := BiscuitToken) (docShareApp store cfg)
+  let vc ← DocsVerifierService.testClient (Tok := BiscuitToken) (docsVerifierApp store vcfg)
   check "testClient health" (match ← c.health with | .ok t => t.text == "ok" | _ => false)
   check "testClient register" (match ← c.register ⟨← bnd "eve", ← bnd "eve-pass!"⟩ with
     | .ok (.ok _) => true | _ => false)
@@ -277,15 +277,15 @@ private def verifyFullServerSuite (tmpBase : String) : IO Unit := do
   let (dbPath, dbRatePath) : System.FilePath × System.FilePath :=
     (s!"{tmpBase}.db", s!"{tmpBase}-rate.db")
   let (kpA, kpB) := (← genEd25519KeyPair, ← genEd25519KeyPair)
-  let krA := GenericKeyRing.single (some 1) kpA
+  let krA := KeyRing.single (some 1) kpA
   let nowRef ← IO.mkRef 1700000000
   let wallClock : IO Nat := nowRef.get
   let cfgA : DocShareServerConfig :=
     { http := ServerConfig.loopbackEphemeral, dbPath, keyRing := krA
-      argon2Params := .testFast, rateLimitPerWindow := 1000, wallClockSec := wallClock }
+      argon2Params := .testFast, rateLimit := { limit := 1000 }, wallClockSec := wallClock }
   let (docAId, docBId, aliceTok, scopedDelTok) ← withDocShareServer cfgA fun srv ↦ do
     let port ← serverPort srv
-    DocShareService.withLoopbackClient TokenTextCodec.biscuitToken port fun c ↦ do
+    DocShareService.withLoopbackClient (Tok := BiscuitToken) port fun c ↦ do
       let (pkRing, aliceTok, bobTok) ← verifyPublicAndAuth port c kpA.publicKey
       let (docAId, docBId) ← verifyCrud c aliceTok bobTok
       verifyAttenuation port pkRing aliceTok docAId docBId nowRef

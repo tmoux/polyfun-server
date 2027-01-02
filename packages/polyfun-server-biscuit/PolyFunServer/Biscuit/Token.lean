@@ -1,24 +1,23 @@
 import Biscuit
 import BiscuitExtern
 import PolyFunServer.Seal
-import PolyFunServer.Auth.Effects
 
 /-!
-# Biscuit token backend, AST minting, and generic key-ring rotation
+# Biscuit token backend, AST minting, and key-ring rotation
 
 Integrates `biscuit-lean` as a pluggable asymmetric, offline-attenuatable token backend without
 depending on HTTP or API packages:
 
-* `BiscuitToken` with kernel-verified base64url text codec (`ofText_toText`) and
-  `TokenTextCodec.biscuitToken`.
-* `BiscuitPublicKeyRing` / `BiscuitKeyRing` specializing `PolyFunServer.Seal.GenericKeyRing`
+* `BiscuitToken` with kernel-verified base64url text codec (`ofText_toText`),
+  `BiscuitToken.textCodec` (plus default `TokenTextCodec BiscuitToken` instance), and
+  `BiscuitToken.textCodecBounded`.
+* `BiscuitPublicKeyRing` / `BiscuitKeyRing` specializing `PolyFunServer.Seal.KeyRing`
   via `HasVerifyKey KeyPair PublicKey`.
 * Structured `DatalogValue` (including `.date`) and `DatalogFact` injection without text parsing.
 * AST-based authority block 0 construction in `mintBiscuit`, rejecting Datalog keywords and
   fact- or rule-head spoofing of `claimsPredicate`.
-* Proof-carrying `VerifiedBiscuit`, `BiscuitSessionToken` for single-pass policy+claims handoff,
-  `verifyBiscuitToVerifiedIO` / `verifyBiscuitIO` enforcing `runLimits.maxTimeMs` via
-  `Authorizer.authorizeIO`, `sealBiscuit`, and `inspectBiscuit`.
+* Proof-carrying `VerifiedBiscuit`, `authorizeBiscuit` / `authorizeBiscuitIO`, `sealBiscuit`,
+  and `inspectBiscuit`.
 
 Note: `biscuit-lean` does not use Lean 4 `module` headers, so this package is non-`module`.
 -/
@@ -27,7 +26,7 @@ universe u
 
 namespace PolyFunServer.Biscuit
 
-open PFunctor PolyFunServer.Seal PolyFunServer.Auth
+open PolyFunServer.Seal
 open _root_.Biscuit.Crypto _root_.Biscuit.Datalog _root_.Biscuit.Datalog.Parser
 open _root_.Biscuit.Format _root_.Biscuit.Format.Protobuf
 
@@ -55,24 +54,21 @@ def ofText (s : String) : Except PolyFunServer.Schema.DecodeError BiscuitToken :
   simp [ofText, toText, PolyFunServer.Schema.base64UrlDecode_base64UrlEncode,
     Functor.map, Except.map]
 
-end BiscuitToken
-
-/-- Canonical HTTP header text codec for `BiscuitToken`.
-Callers referencing `TokenTextCodec.biscuitToken` without qualifying
-`PolyFunServer.Seal.TokenTextCodec.biscuitToken` must `open PolyFunServer.Seal`. -/
-def _root_.PolyFunServer.Seal.TokenTextCodec.biscuitToken : TokenTextCodec BiscuitToken where
+/-- Canonical HTTP header text codec for `BiscuitToken`. -/
+@[instance_reducible] def textCodec : TokenTextCodec BiscuitToken where
   toText := BiscuitToken.toText
   ofText s := (BiscuitToken.ofText s).mapError reprStr
 
-instance : _root_.PolyFunServer.Seal.TokenTextCodec.biscuitToken.Lawful where
+instance : TokenTextCodec BiscuitToken := BiscuitToken.textCodec
+
+instance : BiscuitToken.textCodec.Lawful where
   ofText_toText t := by
-    simp [_root_.PolyFunServer.Seal.TokenTextCodec.biscuitToken,
-      BiscuitToken.ofText_toText, Except.mapError]
+    show (BiscuitToken.ofText t.toText).mapError reprStr = .ok t
+    rw [BiscuitToken.ofText_toText]; rfl
 
 /-- Bounded HTTP header text codec for `BiscuitToken`, rejecting oversized text before
 base64url decoding. -/
-def _root_.PolyFunServer.Seal.TokenTextCodec.biscuitTokenBounded (maxTextBytes : Nat) :
-    TokenTextCodec BiscuitToken where
+@[instance_reducible] def textCodecBounded (maxTextBytes : Nat) : TokenTextCodec BiscuitToken where
   toText := BiscuitToken.toText
   ofText s :=
     if s.utf8ByteSize > maxTextBytes then
@@ -80,16 +76,18 @@ def _root_.PolyFunServer.Seal.TokenTextCodec.biscuitTokenBounded (maxTextBytes :
     else
       (BiscuitToken.ofText s).mapError reprStr
 
+end BiscuitToken
+
 instance : HasVerifyKey KeyPair PublicKey where
   verifyKey := KeyPair.publicKey
 
 /-- Public-key-only verification ring for Biscuit tokens. -/
-abbrev BiscuitPublicKeyRing : Type := GenericKeyRing (Option UInt32) PublicKey PublicKey
+abbrev BiscuitPublicKeyRing : Type := KeyRing (Option UInt32) PublicKey PublicKey
 
 /-- Asymmetric root key ring supporting zero-downtime key rotation via Biscuit `rootKeyId`. -/
-abbrev BiscuitKeyRing : Type := GenericKeyRing (Option UInt32) KeyPair PublicKey
+abbrev BiscuitKeyRing : Type := KeyRing (Option UInt32) KeyPair PublicKey
 
-instance : Coe BiscuitKeyRing BiscuitPublicKeyRing := ⟨GenericKeyRing.toVerifyRing⟩
+instance : Coe BiscuitKeyRing BiscuitPublicKeyRing := ⟨KeyRing.toPublicRing⟩
 
 /-- Typed ground Datalog value injected into a Biscuit `Authorizer` without string parsing. -/
 inductive DatalogValue where
@@ -175,7 +173,7 @@ inductive BiscuitError (E : Type u) where
   /-- The token's `rootKeyId` is not present in the configured `BiscuitPublicKeyRing`. -/
   | unknownRootKey (keyId : Option UInt32)
   /-- Signature chain, Protobuf decode, symbol, or Datalog authorization failed. -/
-  | biscuit (err : _root_.Biscuit.AuthError)
+  | auth (err : _root_.Biscuit.AuthError)
   /-- The authority block did not contain a unique well-formed claims fact. -/
   | missingClaims
   /-- Claims bytes from authority block 0 failed codec decoding. -/
@@ -204,7 +202,7 @@ private def authErrorTagStr : _root_.Biscuit.AuthError → String
 instance {E : Type u} [Repr E] : Repr (BiscuitError E) where
   reprPrec err _ := match err with
     | .unknownRootKey kid => f!"BiscuitError.unknownRootKey {repr kid}"
-    | .biscuit e => f!"BiscuitError.biscuit ({authErrorTagStr e})"
+    | .auth e => f!"BiscuitError.auth ({authErrorTagStr e})"
     | .missingClaims => f!"BiscuitError.missingClaims"
     | .badPayload e => f!"BiscuitError.badPayload ({repr e})"
 
@@ -245,23 +243,22 @@ theorem extractAuthorityClaims_eq_ok_iff {E : Type u} (tok : _root_.Biscuit.Toke
         f.predicate.terms.toList = [.bytes bs] := by
   unfold extractAuthorityClaims
   cases tok.blocks[0]? <;> cases tok.symbols.indexOf? predName <;>
-    simp only [Array.toList_filter', Option.some.injEq, exists_and_left, ↓existsAndEq,
-      true_and, exists_eq_left']
+    simp only [Array.toList_filter', Option.some.injEq]
   · simp
   · simp
   · simp
   next authBlk predIdx =>
-    cases authBlk.facts.toList.filter (fun fact ↦ fact.predicate.name == predIdx) with
-    | nil => simp
+    cases hf : authBlk.facts.toList.filter (fun fact ↦ fact.predicate.name == predIdx) with
+    | nil => simp [hf]
     | cons f rest =>
       cases rest with
-      | cons _ _ => simp
+      | cons _ _ => simp [hf]
       | nil =>
         cases ht : f.predicate.terms.toList with
-        | nil => simp [ht]
+        | nil => simp [hf, ht]
         | cons t ts => cases ts with
-          | nil => cases t <;> simp [ht]
-          | cons _ _ => simp [ht]
+          | nil => cases t <;> simp [hf, ht]
+          | cons _ _ => simp [hf, ht]
 
 /-- Parse `cfg.extraAuthorityCode` with empty `Params`, rejecting any fact or rule head named
 `cfg.claimsPredicate`. -/
@@ -313,14 +310,14 @@ and parse its signed blocks. -/
 private def parseWithKeyRing (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
     (cfg : BiscuitConfig) (allowSealed : Bool) (tok : BiscuitToken) :
     Except (BiscuitError E) (RawToken × _root_.Biscuit.Token) := do
-  let raw ← (decodeRawToken tok.bytes cfg.decodeLimits).mapError (.biscuit ∘ .decode)
+  let raw ← (decodeRawToken tok.bytes cfg.decodeLimits).mapError (.auth ∘ .decode)
   let some rootPk := kr.lookup raw.rootKeyId | throw (.unknownRootKey raw.rootKeyId)
   if let .error e := _root_.Biscuit.Crypto.verifyChain suite rootPk raw allowSealed then
-    throw (.biscuit (.crypto e))
+    throw (.auth (.crypto e))
   let (tokenSt, decodedBlocks) ←
     (_root_.Biscuit.parseSignedBlocksLoop cfg.decodeLimits 0
       (raw.authority :: raw.blocks.toList) SymbolTable.empty
-      (Array.mkEmpty (1 + raw.blocks.size))).mapError .biscuit
+      (Array.mkEmpty (1 + raw.blocks.size))).mapError .auth
   pure (raw, { raw, rootAlg := some rootPk.algorithm, symbols := tokenSt,
                blocks := decodedBlocks })
 
@@ -334,7 +331,7 @@ def attenuateBiscuit (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg
     match ← _root_.Biscuit.attenuateToken suite parsed blockCode params
         (sigVersion := cfg.sigVersion) with
     | .ok tok' => pure (.ok ⟨tok'.toBytes⟩)
-    | .error e => pure (.error (.biscuit e))
+    | .error e => pure (.error (.auth e))
 
 /-- Offline client-side sealing of an unsealed `BiscuitToken` using only public keys. -/
 def sealBiscuit (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
@@ -344,7 +341,7 @@ def sealBiscuit (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg : Bi
   | .ok (_, parsed) =>
     match ← _root_.Biscuit.sealToken suite parsed with
     | .ok sealed => pure (.ok ⟨sealed.toBytes⟩)
-    | .error e => pure (.error (.biscuit e))
+    | .error e => pure (.error (.auth e))
 
 /-- Summary produced by `inspectBiscuit` after verifying a token's signature chain. -/
 structure BiscuitInspection (C : Type) where
@@ -371,7 +368,7 @@ def inspectBiscuit (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg :
 /-- Proof-carrying witness that a `BiscuitToken` passed signature-chain verification, Datalog
 authorization, and authority-block-0 claim extraction for `claimsPredicate`. Note: this value
 does **not** encode the verifying key ring, authorizer policy, `allowSealed`, or request facts;
-only feed it directly from `withBiscuitSession` / a matching `biscuitVerifyEffectHandler`. -/
+only feed it directly from `withBiscuitSession` / a matching `biscuitVerifyHandler`. -/
 structure VerifiedBiscuit where
   private mk ::
   /-- Original verified wire token. -/
@@ -393,28 +390,28 @@ private def prepareAuthorizer (suite : SignatureSuite m) (kr : BiscuitPublicKeyR
     Except (BiscuitError E) (_root_.Biscuit.Token × _root_.Biscuit.Authorizer) := do
   let (_, parsed) ← parseWithKeyRing suite kr cfg cfg.allowSealed tok
   let auth ← (_root_.Biscuit.Authorizer.empty.withLimits cfg.runLimits |>.addToken parsed)
-    |>.mapError .biscuit
-  let auth ← (auth.addCode cfg.authorizerCode cfg.authorizerParams).mapError .biscuit
+    |>.mapError .auth
+  let auth ← (auth.addCode cfg.authorizerCode cfg.authorizerParams).mapError .auth
   pure (parsed, addDatalogFacts auth extraFacts)
 
 /-- Purely verify a token and return a `VerifiedBiscuit` witness. -/
-def verifyBiscuitToVerified (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
+def authorizeBiscuit (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
     (cfg : BiscuitConfig) (tok : BiscuitToken) (extraFacts : List DatalogFact := []) :
     Except (BiscuitError E) VerifiedBiscuit := do
   let (parsed, auth) ← prepareAuthorizer suite kr cfg tok extraFacts
   match auth.authorize with
-  | .deny reason => throw (.biscuit reason)
+  | .deny reason => throw (.auth reason)
   | .allow _ => pure ⟨tok, ← extractAuthorityClaims parsed cfg.claimsPredicate, cfg.claimsPredicate⟩
 
 /-- Verify a token in `IO` via `Authorizer.authorizeIO`, enforcing wall-clock `maxTimeMs`. -/
-def verifyBiscuitToVerifiedIO {E : Type} (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
+def authorizeBiscuitIO {E : Type} (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
     (cfg : BiscuitConfig) (tok : BiscuitToken) (extraFacts : List DatalogFact := []) :
     IO (Except (BiscuitError E) VerifiedBiscuit) := do
   match prepareAuthorizer (E := E) suite kr cfg tok extraFacts with
   | .error err => return .error err
   | .ok (parsed, auth) =>
     match ← auth.authorizeIO with
-    | .deny reason => return .error (.biscuit reason)
+    | .deny reason => return .error (.auth reason)
     | .allow _ =>
       return (extractAuthorityClaims parsed cfg.claimsPredicate).map (⟨tok, ·, cfg.claimsPredicate⟩)
 
@@ -422,13 +419,13 @@ def verifyBiscuitToVerifiedIO {E : Type} (suite : SignatureSuite m) (kr : Biscui
 def verifyBiscuitWithFacts (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
     (cfg : BiscuitConfig) (codec : ByteCodec C E) (tok : BiscuitToken)
     (extraFacts : List DatalogFact := []) : Except (BiscuitError E) C :=
-  (verifyBiscuitToVerified suite kr cfg tok extraFacts).bind (·.decodeClaims codec)
+  (authorizeBiscuit suite kr cfg tok extraFacts).bind (·.decodeClaims codec)
 
 /-- Verify a token in `IO` (enforcing `maxTimeMs`) with `extraFacts` and decode claims. -/
 def verifyBiscuitWithFactsIO {E : Type} (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing)
     (cfg : BiscuitConfig) (codec : ByteCodec C E) (tok : BiscuitToken)
     (extraFacts : List DatalogFact := []) : IO (Except (BiscuitError E) C) := do
-  return (← verifyBiscuitToVerifiedIO suite kr cfg tok extraFacts).bind (·.decodeClaims codec)
+  return (← authorizeBiscuitIO suite kr cfg tok extraFacts).bind (·.decodeClaims codec)
 
 /-- Purely verify a token without extra facts and decode authority claims. -/
 def verifyBiscuit (suite : SignatureSuite m) (kr : BiscuitPublicKeyRing) (cfg : BiscuitConfig)
@@ -442,60 +439,5 @@ def verifyBiscuitIO {E : Type} (suite : SignatureSuite m) (kr : BiscuitPublicKey
   verifyBiscuitWithFactsIO suite kr cfg codec tok []
 
 end TokenOps
-
-/-- Token carrier enabling single-pass Biscuit policy + claims verification across `Auth.compile`:
-inbound verified requests carry `.verified`, while newly issued responses carry `.minted`. -/
-inductive BiscuitSessionToken where
-  /-- Inbound token already verified against request facts and Datalog authorizer policies. -/
-  | verified (v : VerifiedBiscuit)
-  /-- Newly minted outbound token returned in response headers. -/
-  | minted (tok : BiscuitToken)
-  deriving DecidableEq
-
-/-- Extract the underlying wire `BiscuitToken`. -/
-def BiscuitSessionToken.toBiscuitToken : BiscuitSessionToken → BiscuitToken
-  | .verified v => v.token
-  | .minted tok => tok
-
-/-- Construct an `IO` `IssueE S Time BiscuitToken` handler using `BiscuitExtern.suite`. -/
-@[simps]
-def biscuitIssueHandler {S Id Time : Type}
-    [PolyFunServer.Schema.HasSchema (TokenClaims S Id Time)]
-    (kr : BiscuitKeyRing) (cfg : BiscuitConfig) (nextId : IO Id)
-    (suite : SignatureSuite IO := BiscuitExtern.suite) :
-    Handler IO (IssueE S Time BiscuitToken) where
-  toFun q := do
-    let claims : TokenClaims S Id Time := ⟨q.1, ← nextId, q.2⟩
-    match ← mintBiscuit suite kr cfg (ByteCodec.binary (TokenClaims S Id Time)) claims with
-    | .ok tok => pure tok
-    | .error _ => throw (IO.userError "failed to mint Biscuit session token")
-
-/-- Construct an `IO` `IssueE S Time BiscuitSessionToken` handler returning `.minted` tokens. -/
-@[simps]
-def biscuitSessionIssueHandler {S Id Time : Type}
-    [PolyFunServer.Schema.HasSchema (TokenClaims S Id Time)]
-    (kr : BiscuitKeyRing) (cfg : BiscuitConfig) (nextId : IO Id)
-    (suite : SignatureSuite IO := BiscuitExtern.suite) :
-    Handler IO (IssueE S Time BiscuitSessionToken) where
-  toFun q := .minted <$> (biscuitIssueHandler kr cfg nextId suite q)
-
-/-- Single-pass `VerifyE` handler decoding `VerifiedBiscuit` claims without re-verifying
-signatures. Fails closed with `.missingClaims` on unverified `.minted` values or when
-`v.claimsPredicate ≠ cfg.claimsPredicate`. Because `VerifiedBiscuit` does not bind the key ring
-or authorizer policy, only pair this handler directly with `withBiscuitSession` and a matching
-`biscuitVerifyEffectHandler`. -/
-@[simps]
-def biscuitSessionVerifyHandler {S Id Time : Type}
-    [PolyFunServer.Schema.HasSchema (TokenClaims S Id Time)]
-    (cfg : BiscuitConfig) :
-    Handler IO
-      (VerifyE S Id Time BiscuitSessionToken (BiscuitError PolyFunServer.Schema.DecodeError)) where
-  toFun
-    | .verified v =>
-      if v.claimsPredicate == cfg.claimsPredicate then
-        pure (v.decodeClaims (ByteCodec.binaryBounded (TokenClaims S Id Time) cfg.binaryLimits))
-      else
-        pure (.error .missingClaims)
-    | .minted _ => pure (.error .missingClaims)
 
 end PolyFunServer.Biscuit

@@ -19,9 +19,9 @@ signing service in production, and by an adversary in security proofs.
   means unspent and allowed; `.spent` means already consumed or revoked).
 * `NullifierOp Id Time` and `NullifierE Id Time`: the store of spent revocation identifiers,
   supporting atomic test-and-set (`burn`) and read-only revocation queries (`check`).
-* `RevocationCheckE Id`: read-only revocation-query effect for verifier-only servers.
-* `ClockE Time`, `IssueE`, `VerifyE`, `TokenE`, `Infra`, `VerifierInfra`.
-* `AuthInfra` and `VerifierAuthInfra`: universe-polymorphic record bundles for full and
+* `NullifierCheckE Id`: read-only revocation-query effect for verifier-only servers.
+* `ClockE Time`, `IssueE`, `VerifyE`, `TokenE`, `AuthInfraE`, `VerifierInfraE`.
+* `AuthInfra` and `VerifierInfra`: universe-polymorphic record bundles for full and
   read-only verifier infrastructure handlers.
 -/
 
@@ -57,12 +57,12 @@ def toTriple (c : TokenClaims S Id Time) : S × Id × Option Time := (c.state, c
 /-- Claims from a triple. -/
 def ofTriple (t : S × Id × Option Time) : TokenClaims S Id Time := ⟨t.1, t.2.1, t.2.2⟩
 
-instance [HasSchema S] [HasSchema Id] [HasSchema Time] : HasSchema (TokenClaims S Id Time) :=
-  HasSchema.ofRetraction toTriple ofTriple
+instance [WireCodec S] [WireCodec Id] [WireCodec Time] : WireCodec (TokenClaims S Id Time) :=
+  WireCodec.ofRetraction toTriple ofTriple
 
-instance [HasSchema S] [LawfulHasSchema S] [HasSchema Id] [LawfulHasSchema Id] [HasSchema Time]
-    [LawfulHasSchema Time] : LawfulHasSchema (TokenClaims S Id Time) :=
-  LawfulHasSchema.ofRetraction toTriple ofTriple fun _ ↦ rfl
+instance [WireCodec S] [LawfulWireCodec S] [WireCodec Id] [LawfulWireCodec Id] [WireCodec Time]
+    [LawfulWireCodec Time] : LawfulWireCodec (TokenClaims S Id Time) :=
+  LawfulWireCodec.ofRetraction toTriple ofTriple fun _ ↦ rfl
 
 end TokenClaims
 
@@ -90,7 +90,7 @@ abbrev NullifierE (Id Time : Type) : PFunctor.{0, 0} where
   B _ := NullifierStatus
 
 /-- Read-only revocation query effect for verifier servers that never burn tokens. -/
-abbrev RevocationCheckE (Id : Type) : PFunctor.{0, 0} where
+abbrev NullifierCheckE (Id : Type) : PFunctor.{0, 0} where
   A := Id
   B _ := NullifierStatus
 
@@ -114,12 +114,12 @@ abbrev ClockE (Time : Type) : PFunctor.{0, 0} :=
   PFunctor.purePower Time
 
 /-- All infrastructure effects of the compiled stateless server. -/
-abbrev Infra (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=
+abbrev AuthInfraE (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=
   ClockE Time + (NullifierE Id Time + TokenE S Id Time Tok TokErr)
 
 /-- Read-only infrastructure effects of a verifier server whose protocol only uses `.borrow`. -/
-abbrev VerifierInfra (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=
-  ClockE Time + (RevocationCheckE Id + VerifyE S Id Time Tok TokErr)
+abbrev VerifierInfraE (S Id Time Tok TokErr : Type) : PFunctor.{0, 0} :=
+  ClockE Time + (NullifierCheckE Id + VerifyE S Id Time Tok TokErr)
 
 /-- Named record packaging the four infrastructure effect handlers required by `compile`
 (`ClockE`, `NullifierE`, `IssueE`, `VerifyE`). -/
@@ -137,9 +137,9 @@ namespace AuthInfra
 
 variable {m : Type → Type v} {n : Type → Type w} {S Id Time Tok TokErr : Type}
 
-/-- Assemble `AuthInfra` into a single `Handler m (Infra S Id Time Tok TokErr)`. -/
+/-- Assemble `AuthInfra` into a single `Handler m (AuthInfraE S Id Time Tok TokErr)`. -/
 def toHandler (infra : AuthInfra m S Id Time Tok TokErr) :
-    Handler m (Infra S Id Time Tok TokErr) :=
+    Handler m (AuthInfraE S Id Time Tok TokErr) :=
   Handler.sum infra.clock (Handler.sum infra.nullifier (Handler.sum infra.issue infra.verify))
 
 /-- Transport every handler in `AuthInfra` across a natural transformation
@@ -154,32 +154,32 @@ def mapTarget (f : ∀ {α}, m α → n α) (infra : AuthInfra m S Id Time Tok T
 end AuthInfra
 
 /-- Named record packaging the three read-only infrastructure handlers required by
-`compileVerifier` (`ClockE`, `RevocationCheckE`, `VerifyE`). -/
-structure VerifierAuthInfra (m : Type → Type v) (S Id Time Tok TokErr : Type) where
+`compileVerifier` (`ClockE`, `NullifierCheckE`, `VerifyE`). -/
+structure VerifierInfra (m : Type → Type v) (S Id Time Tok TokErr : Type) where
   /-- Current-time effect handler. -/
   clock : Handler m (ClockE Time)
   /-- Read-only revocation-ID query handler. -/
-  checkNullifier : Handler m (RevocationCheckE Id)
+  nullifierCheck : Handler m (NullifierCheckE Id)
   /-- Token verification handler (e.g. public-key-only verification). -/
   verify : Handler m (VerifyE S Id Time Tok TokErr)
 
-namespace VerifierAuthInfra
+namespace VerifierInfra
 
 variable {m : Type → Type v} {n : Type → Type w} {S Id Time Tok TokErr : Type}
 
-/-- Assemble `VerifierAuthInfra` into a single `Handler m (VerifierInfra S Id Time Tok TokErr)`. -/
-def toHandler (infra : VerifierAuthInfra m S Id Time Tok TokErr) :
-    Handler m (VerifierInfra S Id Time Tok TokErr) :=
-  Handler.sum infra.clock (Handler.sum infra.checkNullifier infra.verify)
+/-- Assemble `VerifierInfra` into a single `Handler m (VerifierInfraE S Id Time Tok TokErr)`. -/
+def toHandler (infra : VerifierInfra m S Id Time Tok TokErr) :
+    Handler m (VerifierInfraE S Id Time Tok TokErr) :=
+  Handler.sum infra.clock (Handler.sum infra.nullifierCheck infra.verify)
 
-/-- Transport every handler in `VerifierAuthInfra` across a natural transformation
+/-- Transport every handler in `VerifierInfra` across a natural transformation
 `f : ∀ {α}, m α → n α`. -/
-def mapTarget (f : ∀ {α}, m α → n α) (infra : VerifierAuthInfra m S Id Time Tok TokErr) :
-    VerifierAuthInfra n S Id Time Tok TokErr where
+def mapTarget (f : ∀ {α}, m α → n α) (infra : VerifierInfra m S Id Time Tok TokErr) :
+    VerifierInfra n S Id Time Tok TokErr where
   clock := infra.clock.mapTarget @f
-  checkNullifier := infra.checkNullifier.mapTarget @f
+  nullifierCheck := infra.nullifierCheck.mapTarget @f
   verify := infra.verify.mapTarget @f
 
-end VerifierAuthInfra
+end VerifierInfra
 
 end PolyFunServer.Auth

@@ -15,7 +15,7 @@ namespace PolyFunServer.BiscuitTest.Property
 
 open LSpec PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Api
 open PolyFunServer.Biscuit
-open scoped PolyFunServer.Api.Notation
+open scoped PolyFunServer.Api.DSL
 
 open Plausible.Decorations in
 private def checkPlausible (p : Prop) (seed : Nat) (numInst : Nat := 200) (maxSize : Nat := 32)
@@ -32,7 +32,7 @@ private def checkTokenCodec (bytes : List UInt8) (fuzz : String) : Bool :=
   let tok : BiscuitToken := ⟨⟨bytes.toArray⟩⟩
   let roundTrip := (BiscuitToken.ofText tok.toText).toOption == some tok
   let bounded :=
-    match (TokenTextCodec.biscuitTokenBounded defaultMaxBiscuitTextBytes).ofText fuzz with
+    match (BiscuitToken.textCodecBounded defaultMaxBiscuitTextBytes).ofText fuzz with
     | .error _ => true
     | .ok parsed =>
       fuzz.utf8ByteSize ≤ defaultMaxBiscuitTextBytes &&

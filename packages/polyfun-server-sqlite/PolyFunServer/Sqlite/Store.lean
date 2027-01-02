@@ -2,6 +2,7 @@ module
 
 public import Std.Sync.Mutex
 public import SQLite
+public import PolyFunServer.Schema
 public import PolyFunServer.Core
 public import PolyFunServer.Seal
 public import PolyFunServer.Auth
@@ -11,37 +12,21 @@ public import PolyFunServer.Auth
 
 Provides reusable SQLite primitives protected by `Std.Mutex SQLite` with WAL journaling,
 foreign-key enforcement, owner-only (`0600`) file permissions, fail-closed `Int64` and NUL-byte
-guards, and exception-safe prepared-statement reset (`withStmt`):
+guards (reusing `PolyFunServer.Schema.{natToInt64?, hasNoNul}`), and exception-safe
+prepared-statement reset (`withStmt`):
 
-* `natToInt64?`, `hasNoNul`, `isValidIdentifier`.
 * `withStmt`: prepares a statement and always resets it in `finally`.
 * `SqliteStore`: initializes `spent_nullifiers` and `token_counter`, runs serialized actions
-  (`withDb`) and transactions (`withTx`), allocates monotonic token IDs (`nextTokenId`), prunes
-  expired nullifiers fail-closed (`pruneExpiredNullifiers`), and implements `nullifierHandler`,
-  `revocationCheckHandler`, `tokenStore`, and `issueHandler`.
+  (`withDb`) and transactions (`withTx`), allocates monotonic token IDs (`nextNullifierId`),
+  prunes expired nullifiers fail-closed (`pruneExpiredNullifiers`), and implements
+  `nullifierHandler`, `nullifierCheckHandler`, `nullifierStore`, and `issueHandler`.
 -/
 
 @[expose] public section
 
 namespace PolyFunServer.Sqlite
 
-open PFunctor PolyFunServer.Core PolyFunServer.Seal PolyFunServer.Auth
-
-/-- Checked conversion from `Nat` to signed `Int64`, rejecting values `> Int64.maxValue` to
-prevent silent 64-bit wraparound in SQLite integer bindings. -/
-def natToInt64? (n : Nat) : Option Int64 :=
-  if n ≤ Int64.maxValue.toNatClampNeg then some (Int64.ofNat n) else none
-
-/-- Check that `s` contains no NUL (`'\x00'`) byte (which C SQLite text bindings would
-truncate). -/
-def hasNoNul (s : String) : Bool :=
-  !s.any (· == '\x00')
-
-/-- Validate an identifier such as a username: non-empty, bounded UTF-8 byte length, and free
-of ASCII control characters or whitespace (including `'\x00'`, `'\n'`, `'\r'`). -/
-def isValidIdentifier (s : String) (maxBytes : Nat := 128) : Bool :=
-  !s.isEmpty && s.utf8ByteSize ≤ maxBytes &&
-    !s.any fun c ↦ c.toNat ≤ 0x20 || c.toNat == 0x7f
+open PFunctor PolyFunServer.Schema PolyFunServer.Core PolyFunServer.Seal PolyFunServer.Auth
 
 /-- Prepare `sql` against `db`, execute `act`, and always call `stmt.reset` on exit or error. -/
 def withStmt {α : Type} (db : SQLite) (sql : String) (act : SQLite.Stmt → IO α) : IO α := do
@@ -109,8 +94,8 @@ def withTx {α : Type} (store : SqliteStore) (act : SQLite → IO α)
     (mode : SQLite.TransactionMode := .immediate) : IO α :=
   store.withDb fun db ↦ db.transaction (act db) (mode := mode)
 
-/-- Atomically allocate the next monotonic token ID from `token_counter`. -/
-def nextTokenId (store : SqliteStore) : IO Nat :=
+/-- Atomically allocate the next monotonic nullifier ID from `token_counter`. -/
+def nextNullifierId (store : SqliteStore) : IO Nat :=
   store.withDb fun db ↦
     withStmt db
       "UPDATE token_counter SET next_id = next_id + 1
@@ -160,17 +145,17 @@ def nullifierHandler (store : SqliteStore) : Handler IO (NullifierE Nat Nat) whe
           stmt.bindInt64 1 id64
           pure (if (← stmt.step) then .spent else .fresh)
 
-/-- Read-only `RevocationCheckE Nat` handler delegating to `nullifierHandler (.check tokId)`. -/
+/-- Read-only `NullifierCheckE Nat` handler delegating to `nullifierHandler (.check tokId)`. -/
 @[simps]
-def revocationCheckHandler (store : SqliteStore) : Handler IO (RevocationCheckE Nat) where
+def nullifierCheckHandler (store : SqliteStore) : Handler IO (NullifierCheckE Nat) where
   toFun tokId := store.nullifierHandler (.check tokId)
 
-/-- Persistent SQLite `TokenStore Nat Nat` bundling nullifiers, revocation checks, token ID
+/-- Persistent SQLite `NullifierStore Nat Nat` bundling nullifiers, revocation checks, token ID
 allocation, and fail-closed expired nullifier pruning. -/
-def tokenStore (store : SqliteStore) : TokenStore IO Nat Nat where
+def nullifierStore (store : SqliteStore) : NullifierStore IO Nat Nat where
   nullifier := store.nullifierHandler
-  revocationCheck := store.revocationCheckHandler
-  nextId := store.nextTokenId
+  nullifierCheck := store.nullifierCheckHandler
+  nextId := store.nextNullifierId
   pruneExpired := store.pruneExpiredNullifiers
 
 /-- Persistent SQLite `IssueE S Nat Tok` handler: atomically allocates a monotonic token ID,
@@ -179,7 +164,7 @@ samples a fresh seed outside the database lock, and seals `TokenClaims`. -/
 def issueHandler {S Tok Seed TokErr : Type} (store : SqliteStore)
     (sealer : Sealer (TokenClaims S Nat Nat) Tok Seed TokErr) (mkSeed : IO Seed) :
     Handler IO (IssueE S Nat Tok) :=
-  store.tokenStore.issueHandler sealer (fun _ ↦ mkSeed)
+  store.nullifierStore.issueHandler sealer (fun _ ↦ mkSeed)
 
 end SqliteStore
 

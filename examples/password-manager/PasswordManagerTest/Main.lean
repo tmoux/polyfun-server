@@ -71,17 +71,17 @@ private def verifyHealthAndRegister (port : UInt16) (client : VaultClient)
   expect "unauthenticated /vault/entries -> 401 + WWW-Authenticate"
     (unauthRaw.status.toCode == 401 &&
      lookupHeader unauthRaw.headers "www-authenticate" == some "Bearer")
-  let sessWire := (bearerClientMiddleware {} TokenTextCodec.keyedToken).apply
+  let sessWire := (bearerClientMiddleware {} KeyedToken.textCodec).wrap
     ((HttpClient.ofConfig (ClientConfig.loopback port)).toTypedWireHandler
       (AuthErr := AuthError String RouteError))
   let unauthTyped ← ExceptT.run (sessWire ⟨none, ⟨.get, ["vault", "entries"], [], [],
     .empty, none⟩⟩)
-  expect "unauth /vault/entries -> AuthError.badRequest .unauthorized"
-    (match unauthTyped with | .ok (.error (.badRequest .unauthorized)) => true | _ => false)
+  expect "unauth /vault/entries -> AuthError.requestError .unauthorized"
+    (match unauthTyped with | .ok (.error (.requestError .unauthorized)) => true | _ => false)
   let notFoundTyped ← ExceptT.run (sessWire ⟨none, ⟨.get, ["no", "such", "route"], [], [],
     .empty, none⟩⟩)
-  expect "unknown path -> AuthError.badRequest .notFound"
-    (match notFoundTyped with | .ok (.error (.badRequest .notFound)) => true | _ => false)
+  expect "unknown path -> AuthError.requestError .notFound"
+    (match notFoundTyped with | .ok (.error (.requestError .notFound)) => true | _ => false)
 
 private def verifyMfaReplayAndLockout (client : VaultClient) (mfaStep : Nat)
     (aliceCode charlieMfaSecret : String) : IO Unit := do
@@ -102,7 +102,7 @@ private def verifyMfaReplayAndLockout (client : VaultClient) (mfaStep : Nat)
     cTok := nextTok
   let afterLockout ← client.auth.mfa cTok ⟨← bnd (deriveMfaCode charlieMfaSecret mfaStep)⟩
   expect "exhausting MFA attempts closes session (403 forbidden)"
-    (match afterLockout with | .error (.auth (.badRequest .forbidden)) => true | _ => false)
+    (match afterLockout with | .error (.auth (.requestError .forbidden)) => true | _ => false)
 
 private def verifyAuthAndMfa (port : UInt16) (client : VaultClient) (mfaStep : Nat)
     (aliceMfaSecret charlieMfaSecret : String) : IO KeyedToken := do
@@ -121,7 +121,7 @@ private def verifyAuthAndMfa (port : UInt16) (client : VaultClient) (mfaStep : N
     | .error (.auth (.badToken _)) => true | _ => false
   expect "GET /vault/entries in mfaPending -> 403 forbidden" <|
     match ← client.entries.list mfaTok "alice" with
-    | .error (.auth (.badRequest .forbidden)) => true | _ => false
+    | .error (.auth (.requestError .forbidden)) => true | _ => false
   let (badMfa, mfaTok2) ← expectOk "bad mfa"
     (← client.auth.mfa mfaTok ⟨← bnd (pickBadMfaCode aliceMfaSecret mfaStep)⟩)
   expect "bad MFA returns invalidMfa" (badMfa == .error .invalidMfa)
@@ -205,13 +205,13 @@ private def verifyLifecycleAndLogout (client : VaultClient) (aliceTok bobTok : K
     | .error (.auth .replayed) => true | _ => false
   expect "GET /vault/entries while locked -> 403 forbidden" <|
     match ← client.entries.list lockedTok "alice" with
-    | .error (.auth (.badRequest .forbidden)) => true | _ => false
+    | .error (.auth (.requestError .forbidden)) => true | _ => false
   let (unlockRes, aliceTokB) ← expectOk "unlock alice"
     (← client.lifecycle.unlock lockedTok ⟨← bnd "alice-pass!"⟩)
   expect "unlock succeeds" (unlockRes == .ok ())
   expect "POST /vault/export in active -> 403 forbidden" <|
     match ← client.lifecycle.exportVault aliceTokB "alice" with
-    | .error (.auth (.badRequest .forbidden)) => true | _ => false
+    | .error (.auth (.requestError .forbidden)) => true | _ => false
   let (stepUpRes, stepUpTok) ← expectOk "step-up"
     (← client.lifecycle.stepUp aliceTokB ⟨← bnd "alice-pass!"⟩)
   expect "step-up succeeds" (stepUpRes == .ok ())
@@ -230,14 +230,14 @@ private def verifyLifecycleAndLogout (client : VaultClient) (aliceTok bobTok : K
   expect "logout rejects replay (409) and closed token (403)"
     ((match bobReplay with | .error (.auth .replayed) => true | _ => false) &&
      (match bobBorrow with | .error (.auth .replayed) => true | _ => false) &&
-     (match bobClosed with | .error (.auth (.badRequest .forbidden)) => true | _ => false))
+     (match bobClosed with | .error (.auth (.requestError .forbidden)) => true | _ => false))
   pure (aliceTokC, stepUpTok)
 
 private def verifyRotationPruneExpiryAndThrottle (baseCfg : VaultServerConfig)
-    (krB krBOnly : KeyRing) (fixedTimeSec : Nat) (savedActive savedStepUp : KeyedToken)
+    (krB krBOnly : HmacKeyRing) (fixedTimeSec : Nat) (savedActive savedStepUp : KeyedToken)
     (savedEntryId : Nat) : IO Unit := do
   let aliceK2Tok ← withVaultServer { baseCfg with keyRing := krB } fun srvB ↦ do
-    VaultService.withLoopbackClient TokenTextCodec.keyedToken (← getServerPort srvB) fun cB ↦ do
+    VaultService.withLoopbackClient (Tok := KeyedToken) (← getServerPort srvB) fun cB ↦ do
       let got ← expectOk "get entry after rotation"
         (← cB.entries.get savedActive "alice" savedEntryId)
       expect "vault entry & k1 token survive restart + rotation" <|
@@ -253,7 +253,7 @@ private def verifyRotationPruneExpiryAndThrottle (baseCfg : VaultServerConfig)
       pure activeK2
   let prunedCfg : VaultServerConfig := { baseCfg with keyRing := krBOnly }
   withVaultServer prunedCfg fun srvPruned ↦ do
-    let cPruned := VaultService.loopbackClient TokenTextCodec.keyedToken (← getServerPort srvPruned)
+    let cPruned : VaultClient := VaultService.loopbackClient (← getServerPort srvPruned)
     expect "k2 token accepted after pruning k1" <|
       match ← expectOk "k2 read" (← cPruned.entries.get aliceK2Tok "alice" savedEntryId) with
       | .ok ⟨e, _⟩ => e.version == 2 | _ => false
@@ -261,14 +261,14 @@ private def verifyRotationPruneExpiryAndThrottle (baseCfg : VaultServerConfig)
       match ← cPruned.entries.get savedActive "alice" savedEntryId with
       | .error (.auth (.badToken _)) => true | _ => false
   withVaultServer { prunedCfg with wallClockSec := pure (fixedTimeSec + 10_000) } fun srvExp ↦ do
-    let cExp := VaultService.loopbackClient TokenTextCodec.keyedToken (← getServerPort srvExp)
+    let cExp : VaultClient := VaultService.loopbackClient (← getServerPort srvExp)
     expect "expired active token -> AuthError.expired (401)" <|
       match ← cExp.entries.get aliceK2Tok "alice" savedEntryId with
       | .error (.auth .expired) => true | _ => false
   let tightCfg := { prunedCfg with
-    rateLimitPerWindow := 2, authRequestCost := 2, rateLimitWindowMs := 30_000 }
+    rateLimit := { limit := 2, windowMs := 30_000 }, authRequestCost := 2 }
   withVaultServer tightCfg fun srvTight ↦ do
-    let cTight := VaultService.loopbackClient TokenTextCodec.keyedToken (← getServerPort srvTight)
+    let cTight : VaultClient := VaultService.loopbackClient (← getServerPort srvTight)
     let _ ← expectOk "rl req 1" (← cTight.entries.list aliceK2Tok "alice")
     let _ ← expectOk "rl req 2" (← cTight.entries.list aliceK2Tok "alice")
     expect "3rd request returns 429 with numeric Retry-After" <|
@@ -286,7 +286,7 @@ private def verifyZeroSocketTestClient : IO Unit := do
     let cfg : VaultServerConfig :=
       { dbPath, keyRing := KeyRing.single "mem" "in-memory-test-secret-32-bytes!!".toUTF8
         argon2Params := .testFast, wallClockSec := pure fixedTimeSec }
-    let c ← VaultService.testClient TokenTextCodec.keyedToken (vaultApp store cfg)
+    let c : VaultClient ← VaultService.testClient (vaultApp store cfg)
     expect "testClient health" ((← expectOk "mem health" (← c.health)).text == "ok")
     let regRes ← expectOk "mem register"
       (← c.register ⟨← bnd "eve", ← bnd "eve-pass!", ← bnd "eve-mfa"⟩)
@@ -323,10 +323,10 @@ private def verifyFullServerSuite (dbPath : System.FilePath) : IO Unit := do
   let mfaStep : Nat := fixedTimeSec / 30
   let baseCfg : VaultServerConfig :=
     { http := ServerConfig.loopbackEphemeral, dbPath, keyRing := krA, argon2Params := .testFast
-      tokenTtlSeconds := 3600, rateLimitPerWindow := 500
-      rateLimitWindowMs := 60_000, wallClockSec := pure fixedTimeSec }
+      tokenTtlSec := 3600, rateLimit := { limit := 500, windowMs := 60_000 }
+      wallClockSec := pure fixedTimeSec }
   let (savedActive, savedStepUp, savedEntryId) ← withVaultServer baseCfg fun srv ↦ do
-    VaultService.withLoopbackClient TokenTextCodec.keyedToken (← getServerPort srv) fun client ↦ do
+    VaultService.withLoopbackClient (Tok := KeyedToken) (← getServerPort srv) fun client ↦ do
       let aliceTok ← verifyAuthAndMfa (← getServerPort srv) client mfaStep
         "alice-mfa-secret" "charlie-mfa-secret"
       let entryA ← verifyCrud client aliceTok

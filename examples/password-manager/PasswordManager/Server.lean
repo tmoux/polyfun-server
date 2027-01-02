@@ -12,14 +12,15 @@ namespace PasswordManager
 open PolyFunServer.Seal PolyFunServer.Api PolyFunServer.Auth
 open PolyFunServer.Throttle PolyFunServer.Http PolyFunServer.Crypto
 /-- Runtime configuration for the password manager HTTP server. -/
-structure VaultServerConfig extends ServiceRuntimeConfig, RateLimitConfig where
+structure VaultServerConfig extends SessionServerConfig where
+  /-- Rate-limit configuration. -/ rateLimit : RateLimitConfig := {}
   /-- SQLite database path. -/ dbPath : System.FilePath := "vault.db"
-  /-- HMAC token key ring. -/ keyRing : KeyRing
+  /-- HMAC token key ring. -/ keyRing : HmacKeyRing
   /-- Argon2id password-hash cost. -/ argon2Params : Sodium.Argon2Params := .interactive
   /-- Rate-limit cost for auth routes. -/ authRequestCost : Nat := 10
 /-- Per-state token time-to-live policy. -/
-def vaultAuthConfig (ttl : Nat) : AuthConfig SessionState Nat :=
-  AuthConfig.ofTtl fun
+def vaultAuthConfig (ttl : Nat) : TokenPolicy SessionState Nat :=
+  TokenPolicy.ofTtl fun
     | .mfaPending _ _ => some (min ttl 300) | .stepUp _ => some (min ttl 120)
     | .closed => some 60 | _ => some ttl
 /-- Verify `r.masterPassword` for `u`. -/
@@ -41,9 +42,9 @@ def vaultHandlers (s : VaultStore) (clock : IO Nat) : VaultService.Server IO :=
 /-- Build the composable `HttpApp` for `VaultService`. -/
 def vaultApp (store : VaultStore) (cfg : VaultServerConfig) : HttpApp :=
   HttpApp.ofService VaultService (vaultHandlers store cfg.wallClockSec)
-      (store.sql.hmacAuth (vaultAuthConfig cfg.tokenTtlSeconds) cfg.keyRing
-        cfg.wallClockSec cfg.bearer)
-    |>.withRateLimit cfg.toRateLimitConfig [("auth", some cfg.authRequestCost)]
+      (SessionAuth.hmac (vaultAuthConfig cfg.tokenTtlSec) cfg.keyRing store.sql.nullifierStore
+        (mac := .sodiumHmacSha256) (clock := cfg.wallClockSec) (bearer := cfg.bearer))
+    |>.withRateLimit cfg.rateLimit [("auth", .units cfg.authRequestCost)]
         (clock := cfg.monoClockMs)
     |>.withSecurityHeaders
 /-- Open `cfg.dbPath`, build `vaultApp`, and serve blocking until shutdown. -/

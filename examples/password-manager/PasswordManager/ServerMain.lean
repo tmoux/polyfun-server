@@ -4,8 +4,8 @@ import PasswordManager
 /-!
 # `vault_server` executable
 
-Starts the persistent SQLite-backed password manager HTTP/1.1 server with `KeyRing` signing-key
-rotation using `Cli` v4.37.0.
+Starts the persistent SQLite-backed password manager HTTP/1.1 server with `HmacKeyRing`
+signing-key rotation using `Cli` v4.37.0.
 -/
 
 open Cli PasswordManager PolyFunServer.Seal PolyFunServer.Http
@@ -36,17 +36,13 @@ private def parseRetiredSecret (raw : String) : Except String (String × ByteArr
       .ok (kid, bytes)
 
 private def buildKeyRing (activeKid : String) (activeKey : ByteArray)
-    (retired : List (String × ByteArray)) : Except String KeyRing :=
-  let rec go (seen : KeyRing) (acc : List (String × ByteArray)) :
-      List (String × ByteArray) → Except String KeyRing
-    | [] => .ok { seen with retiredKeys := acc.reverse }
-    | (kid, key) :: rest =>
-      if seen.containsKid kid then .error s!"duplicate signing key ID '{kid}'"
-      else go { seen with retiredKeys := (kid, key) :: seen.retiredKeys } ((kid, key) :: acc) rest
-  go (KeyRing.single activeKid activeKey) [] retired
+    (retired : List (String × ByteArray)) : Except String HmacKeyRing :=
+  match KeyRing.ofEntries? activeKid activeKey retired with
+  | some kr => .ok kr
+  | none => .error "duplicate signing key ID in key ring"
 
 private def resolveKeyRing (keyId : String) (secret? : Option String) (ephemeral : Bool)
-    (retired : List (String × ByteArray)) : IO (Except String KeyRing) := do
+    (retired : List (String × ByteArray)) : IO (Except String HmacKeyRing) := do
   if !isValidKeyId keyId then
     return .error "--key-id must be non-empty without control characters"
   let envSecret? ← IO.getEnv "VAULT_SIGNING_SECRET"
@@ -98,8 +94,8 @@ private def runVaultServer (p : Parsed) : IO UInt32 := do
     }
     dbPath := dbPath
     keyRing := keyRing
-    tokenTtlSeconds := ttl
-    rateLimitPerWindow := rateLimit
+    tokenTtlSec := ttl
+    rateLimit := { limit := rateLimit }
   }
   IO.println (s!"vault_server listening on 127.0.0.1:{port} " ++
     s!"(db: {dbPath}, kid: {keyRing.activeKid})")

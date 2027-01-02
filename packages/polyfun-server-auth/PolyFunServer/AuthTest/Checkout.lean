@@ -13,7 +13,8 @@ Exercises the full stateless compilation pipeline on a checkout workflow:
 
 Checks session equivalence, replay rejection, borrow returning no token, tampered token
 rejection, expiry rejection, wrong-state request rejection, spawn reuse, and proof
-instantiations of `runRemote_compile`, `compile_atMostOneAppCall`, and `ideal_run_safe`.
+instantiations of `runSessionExcept_authBridge`, `compile_atMostOneAppCall`, and
+`Safety.safeGhost_runIdealTrace`.
 -/
 
 namespace PolyFunServer.AuthTest.Checkout
@@ -30,7 +31,7 @@ inductive CheckoutState : Type where
   | paid (user : String) (total : Nat)
   deriving DecidableEq, Repr
 
-/-- Encoding `CheckoutState` into a sum of products for `HasSchema`. -/
+/-- Encoding `CheckoutState` into a sum of products for `WireCodec`. -/
 def CheckoutState.toWireSum : CheckoutState → Unit ⊕ (String × List String) ⊕ (String × Nat)
   | .anon => .inl ()
   | .cart u items => .inr (.inl (u, items))
@@ -42,11 +43,11 @@ def CheckoutState.ofWireSum : Unit ⊕ (String × List String) ⊕ (String × Na
   | .inr (.inl (u, items)) => .cart u items
   | .inr (.inr (u, total)) => .paid u total
 
-instance : HasSchema CheckoutState :=
-  HasSchema.ofRetraction CheckoutState.toWireSum CheckoutState.ofWireSum
+instance : WireCodec CheckoutState :=
+  WireCodec.ofRetraction CheckoutState.toWireSum CheckoutState.ofWireSum
 
-instance : LawfulHasSchema CheckoutState :=
-  LawfulHasSchema.ofRetraction CheckoutState.toWireSum CheckoutState.ofWireSum fun
+instance : LawfulWireCodec CheckoutState :=
+  LawfulWireCodec.ofRetraction CheckoutState.toWireSum CheckoutState.ofWireSum fun
     | .anon => rfl
     | .cart _ _ => rfl
     | .paid _ _ => rfl
@@ -72,11 +73,11 @@ def encodeAnonReq : CheckoutReq .anon → String
 /-- Wire decoding of `CheckoutReq .anon`. -/
 def decodeAnonReq (u : String) : CheckoutReq .anon := .login u
 
-instance : HasSchema (CheckoutReq .anon) :=
-  HasSchema.ofRetraction encodeAnonReq decodeAnonReq
+instance : WireCodec (CheckoutReq .anon) :=
+  WireCodec.ofRetraction encodeAnonReq decodeAnonReq
 
-instance : LawfulHasSchema (CheckoutReq .anon) :=
-  LawfulHasSchema.ofRetraction encodeAnonReq decodeAnonReq fun | .login _ => rfl
+instance : LawfulWireCodec (CheckoutReq .anon) :=
+  LawfulWireCodec.ofRetraction encodeAnonReq decodeAnonReq fun | .login _ => rfl
 
 /-- Wire encoding of `CheckoutReq (.cart u items)`. -/
 def encodeCartReq {u : String} {items : List String} :
@@ -92,11 +93,11 @@ def decodeCartReq {u : String} {items : List String} :
   | .inr (.inl item) => .addItem item
   | .inr (.inr ()) => .pay
 
-instance (u : String) (items : List String) : HasSchema (CheckoutReq (.cart u items)) :=
-  HasSchema.ofRetraction encodeCartReq decodeCartReq
+instance (u : String) (items : List String) : WireCodec (CheckoutReq (.cart u items)) :=
+  WireCodec.ofRetraction encodeCartReq decodeCartReq
 
-instance (u : String) (items : List String) : LawfulHasSchema (CheckoutReq (.cart u items)) :=
-  LawfulHasSchema.ofRetraction encodeCartReq decodeCartReq fun
+instance (u : String) (items : List String) : LawfulWireCodec (CheckoutReq (.cart u items)) :=
+  LawfulWireCodec.ofRetraction encodeCartReq decodeCartReq fun
     | .viewCart => rfl
     | .addItem _ => rfl
     | .pay => rfl
@@ -109,19 +110,19 @@ def encodePaidReq {u : String} {total : Nat} : CheckoutReq (.paid u total) → U
 def decodePaidReq {u : String} {total : Nat} (_ : Unit) : CheckoutReq (.paid u total) :=
   .receipt
 
-instance (u : String) (total : Nat) : HasSchema (CheckoutReq (.paid u total)) :=
-  HasSchema.ofRetraction encodePaidReq decodePaidReq
+instance (u : String) (total : Nat) : WireCodec (CheckoutReq (.paid u total)) :=
+  WireCodec.ofRetraction encodePaidReq decodePaidReq
 
-instance (u : String) (total : Nat) : LawfulHasSchema (CheckoutReq (.paid u total)) :=
-  LawfulHasSchema.ofRetraction encodePaidReq decodePaidReq fun | .receipt => rfl
+instance (u : String) (total : Nat) : LawfulWireCodec (CheckoutReq (.paid u total)) :=
+  LawfulWireCodec.ofRetraction encodePaidReq decodePaidReq fun | .receipt => rfl
 
-instance (s : CheckoutState) : HasSchema (CheckoutReq s) := by
+instance (s : CheckoutState) : WireCodec (CheckoutReq s) := by
   cases s with
   | anon => exact inferInstance
   | cart u items => exact inferInstance
   | paid u total => exact inferInstance
 
-instance (s : CheckoutState) : LawfulHasSchema (CheckoutReq s) := by
+instance (s : CheckoutState) : LawfulWireCodec (CheckoutReq s) := by
   cases s with
   | anon => exact inferInstance
   | cart u items => exact inferInstance
@@ -135,21 +136,21 @@ instance (s : CheckoutState) : LawfulHasSchema (CheckoutReq s) := by
   | .cart _ _, .pay => Nat
   | .paid _ _, .receipt => Nat
 
-instance (s : CheckoutState) (r : CheckoutReq s) : HasSchema (checkoutResp s r) := by
+instance (s : CheckoutState) (r : CheckoutReq s) : WireCodec (checkoutResp s r) := by
   cases r with
-  | login _ => exact inferInstanceAs (HasSchema String)
-  | viewCart => exact inferInstanceAs (HasSchema (List String))
-  | addItem _ => exact inferInstanceAs (HasSchema Nat)
-  | pay => exact inferInstanceAs (HasSchema Nat)
-  | receipt => exact inferInstanceAs (HasSchema Nat)
+  | login _ => exact inferInstanceAs (WireCodec String)
+  | viewCart => exact inferInstanceAs (WireCodec (List String))
+  | addItem _ => exact inferInstanceAs (WireCodec Nat)
+  | pay => exact inferInstanceAs (WireCodec Nat)
+  | receipt => exact inferInstanceAs (WireCodec Nat)
 
-instance (s : CheckoutState) (r : CheckoutReq s) : LawfulHasSchema (checkoutResp s r) := by
+instance (s : CheckoutState) (r : CheckoutReq s) : LawfulWireCodec (checkoutResp s r) := by
   cases r with
-  | login _ => exact inferInstanceAs (LawfulHasSchema String)
-  | viewCart => exact inferInstanceAs (LawfulHasSchema (List String))
-  | addItem _ => exact inferInstanceAs (LawfulHasSchema Nat)
-  | pay => exact inferInstanceAs (LawfulHasSchema Nat)
-  | receipt => exact inferInstanceAs (LawfulHasSchema Nat)
+  | login _ => exact inferInstanceAs (LawfulWireCodec String)
+  | viewCart => exact inferInstanceAs (LawfulWireCodec (List String))
+  | addItem _ => exact inferInstanceAs (LawfulWireCodec Nat)
+  | pay => exact inferInstanceAs (LawfulWireCodec Nat)
+  | receipt => exact inferInstanceAs (LawfulWireCodec Nat)
 
 /-- The checkout session protocol. -/
 abbrev checkoutProtocol : Protocol CheckoutState where
@@ -170,9 +171,9 @@ abbrev checkoutProtocol : Protocol CheckoutState where
     | .cart _ _, .addItem _ => .spawn
     | .cart _ _, .pay => .consume
     | .paid _ _, .receipt => .borrow
-  borrow_stays := by
+  next_eq_of_borrow := by
     intro s r resp hu
-    cases r <;> simp_all
+    cases r <;> simp_all [OpenProtocol.next]
 
 /-- Application server implementing the checkout protocol. -/
 def checkoutServer : checkoutProtocol.Server Id where
@@ -183,7 +184,7 @@ def checkoutServer : checkoutProtocol.Server Id where
     | ⟨.cart _ items, .pay⟩ => pure (items.length * 10)
     | ⟨.paid _ total, .receipt⟩ => pure total
 
-/-- Codec encoding requests and responses as JSON through `HasSchema`. -/
+/-- Codec encoding requests and responses as JSON through `WireCodec`. -/
 abbrev checkoutCodec : ProtocolCodec checkoutProtocol Lean.Json Lean.Json DecodeError :=
   ProtocolCodec.json checkoutProtocol
 
@@ -193,11 +194,11 @@ def checkoutSealer :
   Sealer.hmac "checkout-secret".toUTF8 (ByteCodec.json (TokenClaims CheckoutState Nat Nat))
 
 /-- Auth configuration issuing tokens valid for 60 time units. -/
-def checkoutCfg : AuthConfig CheckoutState Nat :=
-  AuthConfig.ofTtl fun _ ↦ some 60
+def checkoutCfg : TokenPolicy CheckoutState Nat :=
+  TokenPolicy.ofTtl fun _ ↦ some 60
 
 /-- A full client session: login → addItem → viewCart → addItem → pay → receipt. -/
-def checkoutClient : Client checkoutProtocol .anon (List String × Nat) :=
+def checkoutClient : Session checkoutProtocol .anon (List String × Nat) :=
   IPFunctor.IFreeM.liftBind (.login "alice") fun _ ↦
     IPFunctor.IFreeM.liftBind (.addItem "book") fun _ ↦
       IPFunctor.IFreeM.liftBind .viewCart fun items ↦
@@ -207,24 +208,24 @@ def checkoutClient : Client checkoutProtocol .anon (List String × Nat) :=
               IPFunctor.IFreeM.pure (items, total)
 
 /-- Helper running a single wire envelope against `checkoutCfg` at time `now`. -/
-def callWire (now : Nat) (env : Envelope SealedToken Lean.Json) (st : RefStore) :
-    Except (AuthError (SealError DecodeError) DecodeError) (Accepted SealedToken Lean.Json) ×
-      RefStore :=
-  Id.run <| ((compile checkoutCfg checkoutCodec).apply
+def callWire (now : Nat) (env : TokenEnvelope SealedToken Lean.Json) (st : RefNullifierState) :
+    Except (AuthError (SealError DecodeError) DecodeError) (TokenReply SealedToken Lean.Json) ×
+      RefNullifierState :=
+  Id.run <| ((compile checkoutCfg checkoutCodec).wrap
     (refBackend checkoutServer (pure now) checkoutSealer (fun _ ↦ ())) env).run st
 
-/-- Helper running the full client session remotely through `authAdapter`. -/
+/-- Helper running the full client session remotely through `authBridge`. -/
 def remoteResult :
-    Except (RemoteError (SealError DecodeError) DecodeError)
+    Except (ProtocolClientError (SealError DecodeError) DecodeError)
       (Σ _ : CheckoutState, List String × Nat) :=
   Prod.fst <| Id.run <|
-    (runSessionExcept
-      ((authAdapter checkoutCfg checkoutCodec).link
+    (ISession.runExcept
+      ((authBridge checkoutCfg checkoutCodec).link
         (refBackend checkoutServer (pure 100) checkoutSealer (fun _ ↦ ())))
       checkoutClient).run (none, {})
 
-private def loginAndCart (now : Nat := 100) : Option (SealedToken × RefStore) :=
-  let loginEnv : Envelope SealedToken Lean.Json :=
+private def loginAndCart (now : Nat := 100) : Option (SealedToken × RefNullifierState) :=
+  let loginEnv : TokenEnvelope SealedToken Lean.Json :=
     ⟨none, checkoutCodec.encodeReq .anon (.login "alice")⟩
   let (r1, st1) := callWire now loginEnv {}
   match r1 with
@@ -233,20 +234,20 @@ private def loginAndCart (now : Nat := 100) : Option (SealedToken × RefStore) :
 
 private def checkoutCoreSpec : Spec :=
   describe "Session equivalence, replay, borrow, tamper, and expiry" do
-    it "matches local runSession result" do
-      expect (match remoteResult, Id.run (runSession checkoutServer checkoutClient) with
+    it "matches local ISession.run result" do
+      expect (match remoteResult, Id.run (ISession.run checkoutServer checkoutClient) with
         | .ok ⟨s₁, v₁⟩, ⟨s₂, v₂⟩ => s₁ == s₂ && v₁ == v₂
         | _, _ => false)
     it "rejects replayed pay with .replayed and returns none on borrow" do
       match loginAndCart with
       | none => fail "login failed"
       | some (cartTok, st1) =>
-        let payEnv : Envelope SealedToken Lean.Json :=
+        let payEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
         let (r2, st2) := callWire 105 payEnv st1
         let (r3, _) := callWire 106 payEnv st2
         expect ((r2 matches .ok _) && (r3 matches .error .replayed))
-        let viewEnv : Envelope SealedToken Lean.Json :=
+        let viewEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
         let (rv, _) := callWire 105 viewEnv st1
         expect (rv matches .ok ⟨_, none⟩)
@@ -255,15 +256,15 @@ private def checkoutCoreSpec : Spec :=
       | none => fail "login failed"
       | some (cartTok, st1) =>
         let badTok : SealedToken := { cartTok with payload := "tampered".toUTF8 }
-        let badEnv : Envelope SealedToken Lean.Json :=
+        let badEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some badTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
         expect ((callWire 105 badEnv st1).1 matches .error (.badToken .badTag))
-        let expEnv : Envelope SealedToken Lean.Json :=
+        let expEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
         expect ((callWire 160 expEnv st1).1 matches .error .expired)
-        let payEnv : Envelope SealedToken Lean.Json :=
+        let payEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨none, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
-        expect ((callWire 100 payEnv {}).1 matches .error (.badRequest _))
+        expect ((callWire 100 payEnv {}).1 matches .error (.requestError _))
 
 private def checkoutLifecycleSpec : Spec :=
   describe "Spawn reuse and borrow/spawn revocation checks" do
@@ -271,9 +272,9 @@ private def checkoutLifecycleSpec : Spec :=
       match loginAndCart with
       | none => fail "login failed"
       | some (cartTok, st1) =>
-        let addEnv1 : Envelope SealedToken Lean.Json :=
+        let addEnv1 : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "book")⟩
-        let addEnv2 : Envelope SealedToken Lean.Json :=
+        let addEnv2 : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "pen")⟩
         let (r2, st2) := callWire 105 addEnv1 st1
         let (r3, _) := callWire 106 addEnv2 st2
@@ -282,19 +283,19 @@ private def checkoutLifecycleSpec : Spec :=
       match loginAndCart with
       | none => fail "login failed"
       | some (cartTok, st1) =>
-        let payEnv : Envelope SealedToken Lean.Json :=
+        let payEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .pay⟩
         let (r2, st2) := callWire 105 payEnv st1
-        let viewEnv : Envelope SealedToken Lean.Json :=
+        let viewEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) .viewCart⟩
-        let spawnEnv : Envelope SealedToken Lean.Json :=
+        let spawnEnv : TokenEnvelope SealedToken Lean.Json :=
           ⟨some cartTok, checkoutCodec.encodeReq (.cart "alice" []) (.addItem "post-pay")⟩
         let (rBorrowStrict, _) := callWire 106 viewEnv st2
         let (rSpawnStrict, _) := callWire 106 spawnEnv st2
-        let looseCfg : AuthConfig CheckoutState Nat :=
-          AuthConfig.ofTtl (fun _ ↦ some 60) (checkRevocationOnBorrow := false)
-        let runLoose (env : Envelope SealedToken Lean.Json) :=
-          (Id.run <| ((compile looseCfg checkoutCodec).apply
+        let looseCfg : TokenPolicy CheckoutState Nat :=
+          TokenPolicy.ofTtl (fun _ ↦ some 60) (checkRevocationOnBorrow := false)
+        let runLoose (env : TokenEnvelope SealedToken Lean.Json) :=
+          (Id.run <| ((compile looseCfg checkoutCodec).wrap
             (refBackend checkoutServer (pure 106) checkoutSealer (fun _ ↦ ())) env).run st2).1
         expect ((r2 matches .ok _) && (rBorrowStrict matches .error .replayed) &&
           (rSpawnStrict matches .error .replayed) &&
@@ -310,36 +311,36 @@ def spec : Spec :=
 example {Tok Seed TokErr : Type}
     (B : Sealer (TokenClaims CheckoutState Nat Nat) Tok Seed TokErr) [B.Lawful]
     (seed : Nat → Seed) (now : Nat) :
-    Prod.fst <$> (runSessionExcept
-        ((authAdapter checkoutCfg checkoutCodec).link
+    Prod.fst <$> (ISession.runExcept
+        ((authBridge checkoutCfg checkoutCodec).link
           (refBackend checkoutServer (pure now) B seed))
         checkoutClient).run (none, {}) =
-      Except.ok <$> runSession checkoutServer checkoutClient :=
-  runRemote_compile checkoutServer checkoutCfg checkoutCodec B seed now
+      Except.ok <$> ISession.run checkoutServer checkoutClient :=
+  runSessionExcept_authBridge checkoutServer checkoutCfg checkoutCodec B seed now
     (fun _ e he ↦ by
-      simp only [checkoutCfg, AuthConfig.ofTtl_expiry, Option.map_some, Option.some.injEq] at he
+      simp only [checkoutCfg, TokenPolicy.ofTtl_expiry, Option.map_some, Option.some.injEq] at he
       omega)
     checkoutClient
 
 -- Proof instantiation: at most one application call per wire request.
 example :
     (compile (Id := Nat) (Tok := SealedToken) (TokErr := SealError DecodeError)
-      checkoutCfg checkoutCodec).WithinCharge appCallCharge (fun _ ↦ 1) :=
+      checkoutCfg checkoutCodec).WithinCharge Compile.appCallCharge (fun _ ↦ 1) :=
   compile_atMostOneAppCall checkoutCfg checkoutCodec
 
 -- Proof instantiation: ideal-world safety across any sequence of envelopes.
-example (oracle : IdealOracle checkoutProtocol Nat Nat SealedToken (SealError DecodeError))
-    (envs : List (Envelope SealedToken Lean.Json)) :
-    SafeGhost checkoutCfg.checkRevocationOnBorrow
-      (runIdealTrace checkoutCfg checkoutCodec oracle envs {}) :=
-  ideal_run_safe checkoutCfg checkoutCodec oracle envs
+example (oracle : Safety.IdealOracle checkoutProtocol Nat Nat SealedToken (SealError DecodeError))
+    (envs : List (TokenEnvelope SealedToken Lean.Json)) :
+    Safety.SafeGhost checkoutCfg.checkRevocationOnBorrow
+      (Safety.runIdealTrace checkoutCfg checkoutCodec oracle envs {}) :=
+  Safety.safeGhost_runIdealTrace checkoutCfg checkoutCodec oracle envs
 
 /-- Minimal `.borrow`-only protocol exercising `compileVerifier` and zero-charge bounds. -/
 abbrev readOnlyProto : Protocol PUnit where
   init := PUnit.unit
   toIPFunctor := { A := fun _ ↦ String, B := fun _ _ ↦ String, src := fun _ _ _ ↦ PUnit.unit }
   usage _ _ := .borrow
-  borrow_stays _ _ _ _ := rfl
+  next_eq_of_borrow _ _ _ _ := rfl
 
 theorem readOnlyProto_allBorrow : readOnlyProto.AllBorrow := fun _ _ ↦ rfl
 
@@ -349,42 +350,42 @@ abbrev readOnlyCodec : ProtocolCodec readOnlyProto String String String where
   encodeResp _ _ b := b
   decodeResp _ _ s := .ok s
 
-example (cfg : AuthConfig PUnit Nat) :
+example (cfg : TokenPolicy PUnit Nat) :
     (compile (Id := Nat) (Tok := SealedToken) (TokErr := SealError DecodeError)
-      cfg readOnlyCodec).WithinCharge issueCallCharge (fun _ ↦ 0) :=
+      cfg readOnlyCodec).WithinCharge Compile.issueCallCharge (fun _ ↦ 0) :=
   compile_noIssue_of_allBorrow readOnlyProto_allBorrow cfg readOnlyCodec
 
-example (cfg : AuthConfig PUnit Nat) :
+example (cfg : TokenPolicy PUnit Nat) :
     (compile (Id := Nat) (Tok := SealedToken) (TokErr := SealError DecodeError)
-      cfg readOnlyCodec).WithinCharge burnCallCharge (fun _ ↦ 0) :=
+      cfg readOnlyCodec).WithinCharge Compile.burnCallCharge (fun _ ↦ 0) :=
   compile_noBurn_of_allBorrow readOnlyProto_allBorrow cfg readOnlyCodec
 
-example (cfg : AuthConfig PUnit Nat) :
+example (cfg : TokenPolicy PUnit Nat) :
     (compileVerifier (Id := Nat) (Tok := SealedToken) (TokErr := SealError DecodeError)
       readOnlyProto_allBorrow cfg readOnlyCodec).WithinCharge
-      verifierAppCallCharge (fun _ ↦ 1) :=
+      Compile.verifierAppCallCharge (fun _ ↦ 1) :=
   compileVerifier_atMostOneAppCall readOnlyProto_allBorrow cfg readOnlyCodec
 
-example (cfg : AuthConfig PUnit Nat)
-    (app : Handler Id (WithCtx (Option (TokenClaims PUnit Nat Nat))
-      readOnlyProto.toIPFunctor.sigmaPFunctor))
-    (vInfra : VerifierAuthInfra Id PUnit Nat Nat SealedToken (SealError DecodeError))
+example (cfg : TokenPolicy PUnit Nat)
+    (app : Handler Id (readOnlyProto.toIPFunctor.sigmaPFunctor.withContext
+      (Option (TokenClaims PUnit Nat Nat))))
+    (vInfra : VerifierInfra Id PUnit Nat Nat SealedToken (SealError DecodeError))
     (fullInfra : AuthInfra Id PUnit Nat Nat SealedToken (SealError DecodeError))
     (hClock : fullInfra.clock PUnit.unit = vInfra.clock PUnit.unit)
-    (hCheck : ∀ id, fullInfra.nullifier (.check id) = vInfra.checkNullifier id)
+    (hCheck : ∀ id, fullInfra.nullifier (.check id) = vInfra.nullifierCheck id)
     (hVerify : ∀ tok, fullInfra.verify tok = vInfra.verify tok)
-    (env : Envelope SealedToken String) :
-    (compileVerifier readOnlyProto_allBorrow cfg readOnlyCodec).apply (vInfra.withApp app) env =
-      (compile cfg readOnlyCodec).apply (fullInfra.withApp app) env :=
-  compileVerifier_apply_eq readOnlyProto_allBorrow cfg readOnlyCodec app vInfra fullInfra
+    (env : TokenEnvelope SealedToken String) :
+    (compileVerifier readOnlyProto_allBorrow cfg readOnlyCodec).wrap (vInfra.withApp app) env =
+      (compile cfg readOnlyCodec).wrap (fullInfra.withApp app) env :=
+  compileVerifier_wrap_eq readOnlyProto_allBorrow cfg readOnlyCodec app vInfra fullInfra
     hClock hCheck hVerify env
 
--- Typecheck relocated concurrentRef / VerifierAuthInfra.concurrentRef in pure Auth package.
-def makeConcurrentBackends (store : Std.Mutex RefStore)
+-- Typecheck relocated concurrentRef / VerifierInfra.concurrentRef in pure Auth package.
+def makeConcurrentBackends (store : Std.Mutex RefNullifierState)
     (B : Sealer (TokenClaims CheckoutState Nat Nat) SealedToken Unit (SealError DecodeError)) :
     AuthInfra IO CheckoutState Nat Nat SealedToken (SealError DecodeError) ×
-      VerifierAuthInfra IO CheckoutState Nat Nat SealedToken (SealError DecodeError) :=
+      VerifierInfra IO CheckoutState Nat Nat SealedToken (SealError DecodeError) :=
   (AuthInfra.concurrentRef store (pure 10) B (fun _ ↦ ()),
-   VerifierAuthInfra.concurrentRef store (pure 10) B)
+   VerifierInfra.concurrentRef store (pure 10) B)
 
 end PolyFunServer.AuthTest.Checkout

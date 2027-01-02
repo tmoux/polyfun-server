@@ -8,7 +8,8 @@ namespace BiscuitDocs
 open PolyFunServer.Api PolyFunServer.Auth PolyFunServer.Throttle
 open PolyFunServer.Http PolyFunServer.Biscuit PolyFunServer.Crypto
 /-- Shared server runtime settings for full and verifier-only BiscuitDocs deployments. -/
-structure CommonServerConfig extends ServiceRuntimeConfig, RateLimitConfig where
+structure CommonServerConfig extends SessionServerConfig where
+  /-- Rate-limit configuration. -/ rateLimit : RateLimitConfig := {}
   /-- SQLite database path. -/ dbPath : System.FilePath := "docshare.db"
   /-- Biscuit verification limits. -/ biscuit : BiscuitConfig := docShareBiscuitConfig
 /-- Runtime configuration for the full BiscuitDocs issuer + workspace server. -/
@@ -20,10 +21,10 @@ structure DocShareServerConfig extends CommonServerConfig where
 structure DocsVerifierConfig extends CommonServerConfig where
   /-- Public-key-only verify ring. -/ publicKeyRing : BiscuitPublicKeyRing
 /-- Per-state Biscuit token time-to-live policy. -/
-def docShareAuthConfig (ttl : Nat) : AuthConfig DocSessionState Nat :=
-  AuthConfig.ofTtl (fun | .closed => some 60 | _ => some ttl) (checkRevocationOnBorrow := true)
+def docShareAuthConfig (ttl : Nat) : TokenPolicy DocSessionState Nat :=
+  TokenPolicy.ofTtl (fun | .closed => some 60 | _ => some ttl) (checkRevocationOnBorrow := true)
 /-- Shared document CRUD handlers for both servers. -/
-def docsHandlers (s : DocStore) : ApiGroup.Server IO DocsRoutes.routes :=
+def docsHandlers (s : DocStore) : DocsRoutes.Server IO :=
   { list := s.listDocs, create := s.createDoc, get := s.getDoc
     update := s.updateDoc, delete := s.deleteDoc }
 /-- Unified flat handlers for the full BiscuitDocs server. -/
@@ -39,17 +40,17 @@ def docsVerifierHandlers (store : DocStore) : DocsVerifierService.Server IO :=
   { health := pure "ok", docs := docsHandlers store }
 /-- Build the composable `HttpApp` for the full BiscuitDocs server. -/
 def docShareApp (store : DocStore) (cfg : DocShareServerConfig) : HttpApp :=
-  HttpApp.ofService DocShareService (docShareHandlers store cfg.keyRing.toVerifyRing)
-      (SessionAuth.biscuit (docShareAuthConfig cfg.tokenTtlSeconds) cfg.keyRing
-        store.sql.tokenStore cfg.biscuit cfg.wallClockSec (bearer := cfg.bearer))
-    |>.withRateLimit cfg.toRateLimitConfig [("auth", some cfg.authRequestCost)]
+  HttpApp.ofService DocShareService (docShareHandlers store cfg.keyRing.toPublicRing)
+      (SessionAuth.biscuit (docShareAuthConfig cfg.tokenTtlSec) cfg.keyRing
+        store.sql.nullifierStore cfg.biscuit cfg.wallClockSec (bearer := cfg.bearer))
+    |>.withRateLimit cfg.rateLimit [("auth", .units cfg.authRequestCost)]
         (clock := cfg.monoClockMs) |>.withSecurityHeaders
 /-- Build the composable `HttpApp` for the public-key-only verifier microservice. -/
 def docsVerifierApp (s : DocStore) (c : DocsVerifierConfig) : HttpApp :=
   HttpApp.ofService DocsVerifierService (docsVerifierHandlers s)
-      (SessionAuth.biscuitVerifier (docShareAuthConfig c.tokenTtlSeconds) c.publicKeyRing
-        s.sql.revocationCheckHandler c.biscuit (clock := c.wallClockSec) (bearer := c.bearer))
-    |>.withRateLimit c.toRateLimitConfig (clock := c.monoClockMs) |>.withSecurityHeaders
+      (SessionAuth.biscuitVerifier (docShareAuthConfig c.tokenTtlSec) c.publicKeyRing
+        s.sql.nullifierCheckHandler c.biscuit (clock := c.wallClockSec) (bearer := c.bearer))
+    |>.withRateLimit c.rateLimit (clock := c.monoClockMs) |>.withSecurityHeaders
 /-- Open `c.dbPath`, build `docShareApp`, and serve until shutdown. -/
 def serveDocShare (c : DocShareServerConfig) : IO Unit := do
   (docShareApp (← DocStore.openDb c.dbPath c.argon2Params) c).serve c.http

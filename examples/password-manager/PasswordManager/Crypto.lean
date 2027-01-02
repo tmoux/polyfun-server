@@ -1,15 +1,14 @@
 module
 
-public import PolyFunServer.Seal
 public import PolyFunServer.Crypto
 public import PasswordManager.Model
 
 /-!
 # Password hashing and RFC 6238 TOTP-SHA256
 
-Reuses `PolyFunServer.Crypto.Sodium` for Argon2id password hashing and
-`PolyFunServer.Seal` for constant-time comparison and HMAC-SHA256:
-* `constantTimeStrEq`: constant-time UTF-8 string comparison.
+Uses `PolyFunServer.Crypto.Sodium` for Argon2id password hashing, constant-time comparison,
+and RFC 2104 HMAC-SHA256:
+* `constantTimeStrEq`: constant-time UTF-8 string comparison via `Sodium.constantTimeEq`.
 * `u64BeBytes` / `totpSha256` / `deriveMfaCode` / `verifyMfaCodeStep` / `verifyMfaCode`:
   RFC 6238 TOTP-SHA256 with RFC 4226 §5.3 dynamic truncation.
 -/
@@ -18,7 +17,7 @@ Reuses `PolyFunServer.Crypto.Sodium` for Argon2id password hashing and
 
 namespace PasswordManager
 
-open PolyFunServer.Schema PolyFunServer.Seal PolyFunServer.Crypto
+open PolyFunServer.Schema PolyFunServer.Crypto
 
 /-- Upper bound on password byte length to prevent unbounded KDF work. -/
 def maxPasswordBytes : Nat := 1024
@@ -32,9 +31,9 @@ def maxFieldBytes : Nat := 512
 /-- Upper bound on client-encrypted entry ciphertext payload. -/
 def maxCiphertextBytes : Nat := 65536
 
-/-- Constant-time comparison for UTF-8 strings via `PolyFunServer.Seal.constantTimeEq`. -/
+/-- Constant-time comparison for UTF-8 strings via `Sodium.constantTimeEq`. -/
 def constantTimeStrEq (a b : String) : Bool :=
-  constantTimeEq a.toUTF8 b.toUTF8
+  Sodium.constantTimeEq a.toUTF8 b.toUTF8
 
 /-- Encode the lower 64 bits of `n` as an 8-byte big-endian counter per RFC 4226 §5.3. -/
 def u64BeBytes (n : Nat) : ByteArray :=
@@ -51,9 +50,9 @@ def u64BeBytes (n : Nat) : ByteArray :=
   ]
 
 /-- Compute an RFC 6238 TOTP-SHA256 code of length `digits` (default `6`) for `secret` and
-counter `timeStep` using RFC 4226 §5.3 dynamic truncation. -/
+counter `timeStep` using `Sodium.hmacSha256` and RFC 4226 §5.3 dynamic truncation. -/
 def totpSha256 (secret : ByteArray) (timeStep : Nat) (digits : Nat := 6) : String :=
-  let hs := hmacSha256 secret (u64BeBytes timeStep)
+  let hs := Sodium.hmacSha256 secret (u64BeBytes timeStep)
   if h : hs.size ≥ 20 then
     let off := (hs[hs.size - 1] &&& 0x0f).toNat
     if h2 : off + 3 < hs.size then

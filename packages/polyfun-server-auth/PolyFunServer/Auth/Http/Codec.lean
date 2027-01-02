@@ -11,11 +11,10 @@ Bridges stateful `PolyFunServer.Api.ApiSpec S S` specifications and `PolyFunServ
 tokens (`SealedToken`, `KeyedToken`) onto HTTP wire types:
 
 * Trie-backed `ApiSpec.toProtocolCodec`, `ApiSpec.toProtocolCodec_lawful`,
+  `VerifiedServiceSpec.toProtocolCodec`, `VerifiedServiceSpec.instLawfulProtocolCodec`,
   `VerifiedService.toProtocolCodec`, and `VerifiedService.instLawfulProtocolCodec`.
 * `ApiSpec.toProtocol_allBorrow` connecting `ApiSpec.allBorrow` to `Protocol.AllBorrow`.
-* Re-exported `PolyFunServer.Seal.TokenTextCodec` (note: callers using dot-names such as
-  `TokenTextCodec.sealedToken` or `TokenTextCodec.keyedToken` must also `open PolyFunServer.Seal`
-  or qualify `PolyFunServer.Seal.TokenTextCodec.*`).
+* Re-exported `PolyFunServer.Seal.TokenTextCodec` typeclass.
 * `formatAuthScheme`, `stripAuthScheme`, `stripAuthScheme_formatAuthScheme`, and
   `extractHeader_eq_none_of_lookupHeader_none`.
 -/
@@ -45,7 +44,7 @@ protocol state (permitting the same path/method in disjoint states). -/
 theorem toProtocolCodec_lawful {S : Type} (api : ApiSpec S S) (init : S)
     (hb : api.borrowSafe = true := by decide)
     (hl : api.Lawful := by api_lawful)
-    (hwf : ∀ s, api.WellFormedAt s = true := by
+    (hwf : ∀ s, api.wellFormedAt s = true := by
       intro s
       exact PolyFunServer.Api.ApiSpec.wellFormedAt_of_globallyWellFormed _ (by decide) s) :
     (api.toProtocolCodec init hb).Lawful where
@@ -62,46 +61,46 @@ theorem toProtocol_allBorrow {S : Type} (api : ApiSpec S S) (init : S)
     (hall : api.allBorrow = true := by decide)
     (hb : api.borrowSafe = true := by decide) :
     (api.toProtocol init hb).AllBorrow :=
-  api.allBorrow_toTransitionSpec hall
+  api.toOpenProtocol_usage_of_allBorrow hall
 
 end PolyFunServer.Api.ApiSpec
+
+namespace PolyFunServer.Api.VerifiedServiceSpec
+
+open PolyFunServer.Core PolyFunServer.Auth
+
+/-- Compile the session half of a `VerifiedServiceSpec` into a trie-backed `ProtocolCodec`. -/
+def toProtocolCodec {S : Type} (svc : VerifiedServiceSpec S) :
+    ProtocolCodec svc.protocol (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
+  svc.sessionApi.toProtocolCodec svc.init svc.sessionBorrowSafe
+
+/-- Every `VerifiedServiceSpec` automatically provides a lawful `ProtocolCodec`. -/
+instance instLawfulProtocolCodec {S : Type} (svc : VerifiedServiceSpec S) :
+    svc.toProtocolCodec.Lawful :=
+  svc.sessionApi.toProtocolCodec_lawful svc.init
+    (hb := svc.sessionBorrowSafe) (hl := svc.sessionLawful) (hwf := svc.sessionWF)
+
+end PolyFunServer.Api.VerifiedServiceSpec
 
 namespace PolyFunServer.Api.VerifiedService
 
 open PolyFunServer.Core PolyFunServer.Auth
 
 /-- Compile the session half of a `VerifiedService` into a trie-backed `ProtocolCodec`. -/
-def toProtocolCodec {S : Type} (svc : VerifiedService S) :
-    ProtocolCodec svc.protocol (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
-  svc.sessionApi.toProtocolCodec svc.init svc.sessionBorrowSafe
-
-/-- Every `VerifiedService` automatically provides a lawful `ProtocolCodec`. -/
-instance instLawfulProtocolCodec {S : Type} (svc : VerifiedService S) :
-    svc.toProtocolCodec.Lawful :=
-  svc.sessionApi.toProtocolCodec_lawful svc.init
-    (hb := svc.sessionBorrowSafe) (hl := svc.sessionLawful) (hwf := svc.sessionWF)
-
-end PolyFunServer.Api.VerifiedService
-
-namespace PolyFunServer.Api.VerifiedServiceGroup
-
-open PolyFunServer.Core PolyFunServer.Auth
-
-/-- Compile the session half of a `VerifiedServiceGroup` into a trie-backed `ProtocolCodec`. -/
 def toProtocolCodec {S : Type} {G₁ G₂ : Type 1}
     [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
-    (svc : VerifiedServiceGroup S pubRoutes sessRoutes) :
+    (svc : VerifiedService S pubRoutes sessRoutes) :
     ProtocolCodec svc.protocol (HttpRequest HttpBody) (HttpResponse HttpBody) RouteError :=
-  svc.toVerifiedService.toProtocolCodec
+  svc.toSpec.toProtocolCodec
 
-/-- Every `VerifiedServiceGroup` automatically provides a lawful `ProtocolCodec`. -/
+/-- Every `VerifiedService` automatically provides a lawful `ProtocolCodec`. -/
 instance instLawfulProtocolCodec {S : Type} {G₁ G₂ : Type 1}
     [HasApiSpec G₁ PUnit PUnit] [HasApiSpec G₂ S S] {pubRoutes : G₁} {sessRoutes : G₂}
-    (svc : VerifiedServiceGroup S pubRoutes sessRoutes) :
+    (svc : VerifiedService S pubRoutes sessRoutes) :
     svc.toProtocolCodec.Lawful :=
-  svc.toVerifiedService.instLawfulProtocolCodec
+  svc.toSpec.instLawfulProtocolCodec
 
-end PolyFunServer.Api.VerifiedServiceGroup
+end PolyFunServer.Api.VerifiedService
 
 namespace PolyFunServer.Auth
 

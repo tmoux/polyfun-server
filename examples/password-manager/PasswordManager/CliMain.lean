@@ -14,14 +14,14 @@ private def reqBnd {lo hi : Nat} (p : Parsed) (name : String) :
     Except String (BoundedString lo hi) := do
   let s ← reqArg (α := String) p name
   (BoundedString.ofString? s).elim (.error s!"<{name}> length must be {lo}..{hi}") .ok
-private abbrev VaultSessionClient : Type := VaultService.SessionClient KeyedToken
+private abbrev VaultStoredClient : Type := VaultService.StoredClient KeyedToken
 private structure CliCtx where
   port : UInt16
   tf : System.FilePath
-  pairStore : SessionStore IO (String × KeyedToken)
+  pairJar : TokenJar IO (String × KeyedToken)
   uidRef : IO.Ref String
-  client : VaultSessionClient
-private def pairCodec : TokenTextCodec (String × KeyedToken) where
+  client : VaultStoredClient
+private local instance pairCodec : TokenTextCodec (String × KeyedToken) where
   toText := fun (uid, tok) ↦ s!"{uid}\n{tok.toText}\n"
   ofText raw := match raw.trimAscii.toString.splitOn "\n" with
     | [uid, tokText] =>
@@ -38,18 +38,18 @@ private def withClient (p : Parsed) (f : CliCtx → IO UInt32) : IO UInt32 := do
   match parsed with
   | .error msg => IO.eprintln s!"vault_cli: {msg}"; return 2
   | .ok (port, tf) =>
-    let pairStore := SessionStore.atomicFile tf pairCodec
+    let pairJar : TokenJar IO (String × KeyedToken) := TokenJar.atomicFile tf
     let uidRef ← IO.mkRef ""
-    let tokStore : SessionStore IO KeyedToken :=
-      { load := (·.map Prod.snd) <$> pairStore.load
-        save := fun tok ↦ do pairStore.save (← uidRef.get, tok)
-        clear := pairStore.clear }
-    try f { port, tf, pairStore, uidRef
-            client := VaultService.loopbackSessionClient TokenTextCodec.keyedToken tokStore port }
+    let tokJar : TokenJar IO KeyedToken :=
+      { load := (·.map Prod.snd) <$> pairJar.load
+        save := fun tok ↦ do pairJar.save (← uidRef.get, tok)
+        clear := pairJar.clear }
+    try f { port, tf, pairJar, uidRef
+            client := VaultService.loopbackStoredClient tokJar port }
     catch err => do IO.eprintln s!"vault_cli: {err}"; return 1
 private def withSession (p : Parsed) (f : CliCtx → String → IO UInt32) : IO UInt32 :=
   withClient p fun ctx ↦ do
-    match ← ctx.pairStore.load with
+    match ← ctx.pairJar.load with
     | none => IO.eprintln s!"no session file found at {ctx.tf}; run `login` first"; return 1
     | some (uid, _) => ctx.uidRef.set uid; f ctx uid
 private def printEntry (e : VaultEntry) : IO Unit :=
@@ -79,13 +79,13 @@ private def runRegister (p : Parsed) : IO UInt32 :=
 private def runLogin (p : Parsed) : IO UInt32 :=
   withClient p fun ctx ↦ withParsed
     (do pure (← reqBnd p "user", ← reqBnd p "password")) fun (u, pw) ↦ do
-      let mem ← SessionStore.memory (Tok := KeyedToken) none
-      let cli := VaultService.loopbackSessionClient TokenTextCodec.keyedToken mem ctx.port
+      let mem ← TokenJar.memory (Tok := KeyedToken) none
+      let cli := VaultService.loopbackStoredClient mem ctx.port
       match ← cli.auth.login ⟨u, pw⟩ with
       | .ok (.ok resp) =>
         let some tok ← mem.load
           | IO.eprintln "client error: login succeeded without session token"; return 1
-        ctx.pairStore.save (resp.userId, tok)
+        ctx.pairJar.save (resp.userId, tok)
         IO.println s!"password verified for {resp.userId}; run `mfa <code>` next"; return 0
       | .ok (.error err) => IO.eprintln s!"login failed: {reprStr err}"; return 1
       | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
@@ -115,7 +115,7 @@ private def runLock (p : Parsed) : IO UInt32 :=
   withSession p fun ctx _ ↦ do
     handleRes "client error" (← ctx.client.lifecycle.lock) fun () ↦ IO.println "vault locked"
 private def runPwTrans (lbl : String) (p : Parsed)
-    (call : VaultSessionClient → UnlockReq → IO (Except AuthClientError (Except VaultError Unit))) :
+    (call : VaultStoredClient → UnlockReq → IO (Except AuthClientError (Except VaultError Unit))) :
     IO UInt32 :=
   withSession p fun ctx _ ↦ withParsed (reqBnd p "password") fun pw ↦ do
     handleVault (← call ctx.client ⟨pw⟩) (fun () ↦ IO.println s!"{lbl} succeeded") s!"{lbl} failed"
@@ -126,10 +126,10 @@ private def runExport (p : Parsed) : IO UInt32 :=
       ex.entries.forM printEntry
 private def runLogout (p : Parsed) : IO UInt32 :=
   withSession p fun ctx _ ↦ do
-    let mem ← SessionStore.memory (Tok := KeyedToken) ((← ctx.pairStore.load).map Prod.snd)
-    let cli := VaultService.loopbackSessionClient TokenTextCodec.keyedToken mem ctx.port
+    let mem ← TokenJar.memory (Tok := KeyedToken) ((← ctx.pairJar.load).map Prod.snd)
+    let cli := VaultService.loopbackStoredClient mem ctx.port
     match ← cli.auth.logout with
-    | .ok () => ctx.pairStore.clear; IO.println "logged out"; return 0
+    | .ok () => ctx.pairJar.clear; IO.println "logged out"; return 0
     | .error e => IO.eprintln s!"client error: {reprStr e}"; return 1
 private def withSharedFlags (c : Cmd) : Cmd :=
   let flags : Array Cli.Flag :=
